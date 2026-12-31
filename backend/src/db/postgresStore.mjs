@@ -8,9 +8,36 @@ const MIGRATION_001_PATH = path.resolve(__dirname, '../../migrations/001_initial
 const MIGRATION_002_PATH = path.resolve(__dirname, '../../migrations/002_guest_abuse_controls_postgres.sql');
 const MIGRATION_003_PATH = path.resolve(__dirname, '../../migrations/003_token_reservations_postgres.sql');
 
+export function resolvePgSslOption(databaseUrl, sslMode = 'auto') {
+  const mode = (sslMode || 'auto').trim().toLowerCase();
+  if (mode === 'disable') return false;
+  if (mode === 'no-verify') return { rejectUnauthorized: false };
+  if (mode === 'require' || mode === 'verify-full') return { rejectUnauthorized: true };
+
+  let parsed = null;
+  try {
+    parsed = new URL(databaseUrl);
+  } catch {
+    return undefined;
+  }
+  const urlSslMode = parsed.searchParams.get('sslmode')?.toLowerCase() ?? '';
+  if (urlSslMode === 'disable') return false;
+  if (urlSslMode === 'no-verify' || urlSslMode === 'allow') return { rejectUnauthorized: false };
+  if (urlSslMode === 'require' || urlSslMode === 'verify-full' || urlSslMode === 'verify-ca') {
+    return { rejectUnauthorized: true };
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (host === '127.0.0.1' || host === 'localhost' || host === '::1') {
+    return false;
+  }
+  return undefined;
+}
+
 export class PostgresStore {
-  constructor(databaseUrl) {
+  constructor(databaseUrl, { sslMode = 'auto', statementTimeoutMs = 30_000 } = {}) {
     this.databaseUrl = databaseUrl;
+    this.sslMode = sslMode;
+    this.statementTimeoutMs = statementTimeoutMs;
     this.pool = null;
   }
 
@@ -25,12 +52,37 @@ export class PostgresStore {
       );
     }
     const { Pool } = pg.default ?? pg;
+    const ssl = resolvePgSslOption(this.databaseUrl, this.sslMode);
     this.pool = new Pool({
       connectionString: this.databaseUrl,
       max: 10,
       idleTimeoutMillis: 30_000,
+      connectionTimeoutMillis: 10_000,
+      statement_timeout: this.statementTimeoutMs,
+      ...(ssl !== undefined ? { ssl } : {}),
+    });
+    this.pool.on('error', (err) => {
+      console.error('[sypher-cloud] PostgreSQL pool idle client error:', err?.code || err?.message || 'unknown');
     });
     return this.pool;
+  }
+
+  async ping(timeoutMs = 3000) {
+    const pool = await this.ensurePool();
+    let timer;
+    try {
+      await Promise.race([
+        pool.query('SELECT 1'),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error('Database ping timeout')), timeoutMs);
+        }),
+      ]);
+      return true;
+    } catch {
+      return false;
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   async withTransaction(fn) {

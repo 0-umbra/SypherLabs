@@ -181,7 +181,7 @@ export async function handleChatStream(req, res, { store, config, rateLimiter, c
       throw new UpstreamGatewayError('CLIENT_CANCELLED', 'Client disconnected before stream start.', 499, false);
     }
 
-    setSecurityHeaders(res);
+    setSecurityHeaders(res, config, req);
     res.writeHead(200, {
       'Content-Type': 'text/event-stream; charset=utf-8',
       'Cache-Control': 'no-store, no-transform',

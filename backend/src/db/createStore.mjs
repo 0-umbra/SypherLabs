@@ -3,7 +3,10 @@ import { SqliteStore } from './sqliteStore.mjs';
 
 export function createStore(config) {
   if (config.databaseUrl) {
-    return new PostgresStore(config.databaseUrl);
+    return new PostgresStore(config.databaseUrl, {
+      sslMode: config.pgSslMode,
+      statementTimeoutMs: config.databaseStatementTimeoutMs,
+    });
   }
   return new SqliteStore(config.sqlitePath);
 }

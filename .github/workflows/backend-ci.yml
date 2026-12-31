@@ -48,6 +48,9 @@ jobs:
       - name: Run backend security test suite
         run: npm run security-check
 
+      - name: Run live provider integration checks (reports BLOCKED if keys absent)
+        run: npm run test:live
+
   postgres-integration:
     name: Sypher Cloud PostgreSQL Integration Tests
     runs-on: ubuntu-latest

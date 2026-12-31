@@ -7,7 +7,6 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flowOf
-import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import labs.sypher.app.domain.model.ActiveChatSelection
@@ -39,6 +38,7 @@ data class ChatUiState(
     val isStreaming: Boolean = false,
     val showModelPicker: Boolean = false,
     val cloudAuthState: CloudAuthState = CloudAuthState.Guest(),
+    val cloudCatalogState: CloudCatalogState = CloudCatalogState.Unconfigured,
     val cloudModels: List<ModelDescriptor> = emptyList(),
     val savedConversations: List<CloudConversationSummary> = emptyList(),
     val hasMoreConversations: Boolean = false,
@@ -78,6 +78,7 @@ class ChatViewModel(
 
     private data class CloudSnapshot(
         val authState: CloudAuthState = CloudAuthState.Guest(),
+        val cloudCatalogState: CloudCatalogState = CloudCatalogState.Unconfigured,
         val cloudModels: List<ModelDescriptor> = emptyList(),
         val savedConversations: List<CloudConversationSummary> = emptyList(),
         val hasMoreConversations: Boolean = false,
@@ -105,16 +106,15 @@ class ChatViewModel(
         combine(
             combine(
                 sypherCloudRepository.authState,
-                sypherCloudRepository.cloudCatalogState.map {
-                    (it as? CloudCatalogState.Ready)?.models.orEmpty()
-                },
+                sypherCloudRepository.cloudCatalogState,
                 sypherCloudRepository.savedConversations,
                 sypherCloudRepository.hasMoreConversations,
                 sypherCloudRepository.activeConversationId,
-            ) { auth, models, convs, hasMoreConvs, activeId ->
+            ) { auth, catalogState, convs, hasMoreConvs, activeId ->
                 CloudSnapshot(
                     authState = auth,
-                    cloudModels = models,
+                    cloudCatalogState = catalogState,
+                    cloudModels = (catalogState as? CloudCatalogState.Ready)?.models.orEmpty(),
                     savedConversations = convs,
                     hasMoreConversations = hasMoreConvs,
                     activeConversationId = activeId,
@@ -170,6 +170,7 @@ class ChatViewModel(
             isStreaming = streaming,
             showModelPicker = local.picker,
             cloudAuthState = cloud.authState,
+            cloudCatalogState = cloud.cloudCatalogState,
             cloudModels = cloud.cloudModels,
             savedConversations = cloud.savedConversations,
             hasMoreConversations = cloud.hasMoreConversations,
@@ -334,5 +335,11 @@ class ChatViewModel(
 
     fun dismissGuestBanner() {
         sypherCloudRepository?.dismissGuestBanner()
+    }
+
+    fun retryCloudCatalog() {
+        viewModelScope.launch {
+            sypherCloudRepository?.refreshModels(force = true)
+        }
     }
 }

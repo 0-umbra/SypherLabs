@@ -81,6 +81,16 @@ async function discoverGeminiModels(cfg) {
       const rawName = typeof item?.name === 'string' ? item.name.trim() : '';
       const id = rawName.startsWith('models/') ? rawName.slice('models/'.length) : rawName;
       if (!id) continue;
+      const lower = id.toLowerCase();
+      if (
+        lower.includes('embedding') ||
+        lower.includes('aqa') ||
+        lower.includes('imagen') ||
+        lower.includes('-tts') ||
+        lower.includes('veo')
+      ) {
+        continue;
+      }
       models.push({
         id,
         displayName: (typeof item.displayName === 'string' && item.displayName.trim()) || id,
@@ -112,7 +122,16 @@ async function discoverOpenAiModels(cfg) {
       lower.includes('whisper') ||
       lower.includes('tts') ||
       lower.includes('dall-e') ||
-      lower.includes('moderation')
+      lower.includes('gpt-image') ||
+      lower.includes('chatgpt-image') ||
+      lower.includes('moderation') ||
+      lower.includes('realtime') ||
+      lower.includes('transcribe') ||
+      lower.includes('sora') ||
+      lower.includes('audio-preview') ||
+      lower.includes('search-api') ||
+      lower === 'babbage-002' ||
+      lower === 'davinci-002'
     ) {
       continue;
     }

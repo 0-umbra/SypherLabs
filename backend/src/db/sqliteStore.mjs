@@ -1047,6 +1047,15 @@ export class SqliteStore {
     });
   }
 
+  async ping() {
+    try {
+      const row = this.db.prepare('SELECT 1 AS ok').get();
+      return Number(row?.ok) === 1;
+    } catch {
+      return false;
+    }
+  }
+
   async close() {
     this.db.close();
   }

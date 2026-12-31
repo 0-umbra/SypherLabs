@@ -501,9 +501,16 @@ internal class SypherCloudApiClient(
                                     dto?.message ?: "Sypher Cloud returned an upstream streaming error.",
                                 )
                                 val failure = when (dto?.code) {
-                                    "RATE_LIMITED", "UPSTREAM_RATE_LIMITED", "DAILY_REQUEST_QUOTA_EXCEEDED", "DAILY_TOKEN_QUOTA_EXCEEDED" ->
-                                        GatewayFailure.RateLimited(userMessage = safeMsg)
+                                    "RATE_LIMITED",
+                                    "UPSTREAM_RATE_LIMITED",
+                                    "DAILY_REQUEST_QUOTA_EXCEEDED",
+                                    "DAILY_TOKEN_QUOTA_EXCEEDED",
+                                    "GUEST_NETWORK_QUOTA_EXCEEDED",
+                                    "GUEST_NETWORK_TOKEN_QUOTA_EXCEEDED",
+                                    "GUEST_ISSUANCE_LIMIT_EXCEEDED",
+                                    -> GatewayFailure.RateLimited(userMessage = safeMsg)
                                     "UPSTREAM_TIMEOUT" -> GatewayFailure.Timeout(safeMsg)
+                                    "UPSTREAM_CONTENT_BLOCKED" -> GatewayFailure.Http(422, dto?.code, safeMsg)
                                     else -> GatewayFailure.Http(502, dto?.code, safeMsg)
                                 }
                                 emit(CloudStreamEvent.GatewayEvent(GatewayStreamEvent.Failed(failure)))
@@ -600,7 +607,7 @@ internal class SypherCloudApiClient(
             allowPrivateOrLocal = validated.classification.isPrivateOrLocal,
             loopbackOnly = validated.classification.isLoopback,
             allowCleartext = validated.classification.isCleartextHttp,
-            callTimeoutSeconds = 20L,
+            callTimeoutSeconds = 45L,
         )
         val call = client.newCall(reqBuilder.build())
         val handle = currentCoroutineContext().job.invokeOnCompletion { cause ->

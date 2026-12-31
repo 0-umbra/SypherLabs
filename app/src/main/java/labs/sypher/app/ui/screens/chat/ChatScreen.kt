@@ -68,6 +68,7 @@ import labs.sypher.app.domain.model.ChatMessage
 import labs.sypher.app.domain.model.ChatMessageStatus
 import labs.sypher.app.domain.model.ChatRole
 import labs.sypher.app.domain.model.CloudAuthState
+import labs.sypher.app.domain.model.CloudCatalogState
 import labs.sypher.app.domain.model.CloudConversationSummary
 import labs.sypher.app.domain.model.ModelDescriptor
 import labs.sypher.app.domain.model.PromptStarter
@@ -106,6 +107,7 @@ fun ChatScreen(
     onDeleteConversation: (String) -> Unit = {},
     onOpenAccountAccess: () -> Unit = {},
     onDismissGuestBanner: () -> Unit = {},
+    onRetryCloudCatalog: () -> Unit = {},
 ) {
     val tokens = LocalSypherTokens.current
     val spacing = LocalSypherSpacing.current
@@ -361,16 +363,39 @@ fun ChatScreen(
                 }
             } else if (uiState.messages.isEmpty()) {
                 if (unavailableSelection != null) {
-                    item {
-                        EmptyStatePanel(
-                            icon = Icons.Outlined.CloudOff,
-                            title = unavailableSelection.headline,
-                            description = unavailableSelection.explanation,
-                            primaryActionLabel = "Open Connections",
-                            onPrimaryAction = onNavigateToConnections,
-                            secondaryActionLabel = if (auth is CloudAuthState.Guest) "Sypher Cloud Setup" else null,
-                            onSecondaryAction = if (auth is CloudAuthState.Guest) onOpenAccountAccess else null,
-                        )
+                    val cloudState = uiState.cloudCatalogState
+                    if (cloudState is CloudCatalogState.Loading) {
+                        item {
+                            NoticeBanner(
+                                icon = Icons.Outlined.Cloud,
+                                title = unavailableSelection.headline,
+                                message = unavailableSelection.explanation,
+                            )
+                        }
+                    } else if (cloudState is CloudCatalogState.Error || cloudState is CloudCatalogState.Empty) {
+                        item {
+                            EmptyStatePanel(
+                                icon = Icons.Outlined.CloudOff,
+                                title = unavailableSelection.headline,
+                                description = unavailableSelection.explanation,
+                                primaryActionLabel = "Retry Sypher Cloud",
+                                onPrimaryAction = onRetryCloudCatalog,
+                                secondaryActionLabel = "Open Connections",
+                                onSecondaryAction = onNavigateToConnections,
+                            )
+                        }
+                    } else {
+                        item {
+                            EmptyStatePanel(
+                                icon = Icons.Outlined.CloudOff,
+                                title = unavailableSelection.headline,
+                                description = unavailableSelection.explanation,
+                                primaryActionLabel = "Open Connections",
+                                onPrimaryAction = onNavigateToConnections,
+                                secondaryActionLabel = if (auth is CloudAuthState.Guest) "Sypher Cloud Setup" else null,
+                                onSecondaryAction = if (auth is CloudAuthState.Guest) onOpenAccountAccess else null,
+                            )
+                        }
                     }
                 } else if (cloudSelection != null) {
                     item {

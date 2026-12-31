@@ -213,4 +213,31 @@ class WorkspaceMigrationAndCacheTest {
             dsScope.cancel()
         }
     }
+
+    @Test
+    fun `workspace migrator v5 upgrades v4 datastore non-destructively`() = runTest {
+        val dsScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val ds = createDataStore("upgrade_v4_to_v5", dsScope)
+            ds.edit { prefs ->
+                prefs[intPreferencesKey("workspace_schema_version")] = 4
+                prefs[stringPreferencesKey("theme_mode")] = "LIGHT"
+                prefs[stringPreferencesKey("active_connection_id")] = "__sypher_cloud__"
+                prefs[stringPreferencesKey("active_model_id")] = "gemini-2.5-flash"
+                prefs[stringPreferencesKey("cloud_endpoint_override_v4")] = "https://cloud.sypherlabs.example"
+                prefs[stringPreferencesKey("connection_profiles_v1")] = """[{"id":"byok-1"}]"""
+                prefs[stringPreferencesKey("chat_session_messages_v1")] = """[{"id":"old-1"}]"""
+            }
+
+            WorkspaceDataMigrator.migrateIfNeeded(ds)
+
+            val raw = ds.data.first()
+            assertEquals(5, raw[intPreferencesKey("workspace_schema_version")])
+            assertEquals("https://cloud.sypherlabs.example", raw[stringPreferencesKey("cloud_endpoint_override_v4")])
+            assertEquals("""[{"id":"byok-1"}]""", raw[stringPreferencesKey("connection_profiles_v1")])
+            assertEquals("""[{"id":"old-1"}]""", raw[stringPreferencesKey("chat_session_messages_v1")])
+        } finally {
+            dsScope.cancel()
+        }
+    }
 }

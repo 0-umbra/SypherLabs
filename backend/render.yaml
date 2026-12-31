@@ -1,3 +1,11 @@
+# Render Blueprint for Sypher Cloud Gateway (v0.5.0)
+# NOTE ON FREE TIER RELIABILITY:
+#   - Render Free web services spin down after 15 minutes of inactivity (~30–60s cold starts).
+#   - Render Free PostgreSQL databases expire and are deleted after 30 days and have strict CPU/RAM/connection limits.
+#   - For always-on public availability and persistent accounts, upgrade both services to `plan: starter` or higher.
+#   - Paid Render plans execute `preDeployCommand` automatically; `node src/index.mjs` also runs idempotent
+#     migrations at startup so Free plans remain migration-safe.
+
 services:
   - type: web
     name: sypher-cloud-gateway
@@ -5,6 +13,7 @@ services:
     plan: free
     rootDir: backend
     buildCommand: npm install --omit=dev
+    preDeployCommand: node src/migrate.mjs
     startCommand: node src/index.mjs
     healthCheckPath: /health
     envVars:
@@ -12,12 +21,22 @@ services:
         value: production
       - key: SYPHER_TRUST_PROXY
         value: "true"
+      - key: SYPHER_TRUST_PROXY_HOPS
+        value: "1"
+      - key: SYPHER_PG_SSL_MODE
+        value: auto
+      - key: SYPHER_CORS_ALLOWED_ORIGINS
+        value: ""
       - key: DATABASE_URL
         fromDatabase:
           name: sypher-cloud-db
           property: connectionString
       - key: SYPHER_ACCESS_TOKEN_SECRET
         generateValue: true
+      - key: SYPHER_ABUSE_HMAC_SECRET
+        generateValue: true
+      - key: SYPHER_CLOUD_ALLOWED_MODELS
+        sync: false
       - key: ANTHROPIC_API_KEY
         sync: false
       - key: GEMINI_API_KEY

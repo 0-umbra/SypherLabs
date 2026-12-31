@@ -16,6 +16,7 @@ import labs.sypher.app.domain.model.ChatMessageStatus
 import labs.sypher.app.domain.model.ChatRole
 import labs.sypher.app.domain.model.CloudAuthResult
 import labs.sypher.app.domain.model.CloudAuthState
+import labs.sypher.app.domain.model.CloudCatalogState
 import labs.sypher.app.domain.model.CloudConversationSummary
 import labs.sypher.app.domain.model.CloudEndpointInfo
 import labs.sypher.app.domain.model.CloudQuotaStatus
@@ -409,5 +410,70 @@ class Phase4CloudAndAccountUiTest {
 
         composeRule.onNodeWithText("Sypher Cloud & Account").assertIsDisplayed()
         composeRule.onNodeWithText("Signed In · @alice").assertIsDisplayed()
+    }
+
+    @Test
+    fun chatScreen_cloudErrorDisplaysRetryButtonAndTriggersCallback() {
+        var retried = false
+        composeRule.setContent {
+            SypherTheme {
+                ChatScreen(
+                    uiState = ChatUiState(
+                        activeSelection = ActiveChatSelection.Unavailable(
+                            headline = "Sypher Cloud Unavailable",
+                            explanation = "Unable to reach Sypher Cloud. Check your connection.",
+                            configuredDraftCount = 0,
+                            verifiedCount = 0,
+                        ),
+                        cloudAuthState = CloudAuthState.Guest(),
+                        cloudCatalogState = CloudCatalogState.Error(
+                            message = "Unable to reach Sypher Cloud. Check your connection.",
+                            isOffline = true,
+                        ),
+                    ),
+                    onComposerTextChange = {},
+                    onApplyStarter = {},
+                    onSendPrompt = {},
+                    onCancelResponse = {},
+                    onRetryLastTurn = {},
+                    onClearSession = {},
+                    onOpenModelPicker = {},
+                    onDismissModelPicker = {},
+                    onSelectConnectionAndModel = { _, _ -> },
+                    onNavigateToConnections = {},
+                    onRetryCloudCatalog = { retried = true },
+                )
+            }
+        }
+
+        composeRule.onNodeWithText("Sypher Cloud Unavailable").assertIsDisplayed()
+        composeRule.onNodeWithText("Retry Sypher Cloud").performClick()
+        assertTrue(retried)
+    }
+
+    @Test
+    fun accountAccessDialog_displaysGuestRequestsAndTokenQuota() {
+        composeRule.setContent {
+            SypherTheme {
+                AccountAccessDialog(
+                    authState = CloudAuthState.Guest(
+                        quota = CloudQuotaStatus("2026-12-31", 3, 20, 450, 40000, 6),
+                    ),
+                    endpointInfo = CloudEndpointInfo(
+                        effectiveUrl = "https://cloud.sypherlabs.example",
+                        buildConfiguredUrl = "https://cloud.sypherlabs.example",
+                        isConfigured = true,
+                    ),
+                    onContinueAsGuest = {},
+                    onSignIn = { _, _ -> CloudAuthResult.Success },
+                    onRegister = { _, _ -> CloudAuthResult.Success },
+                    onSignOut = {},
+                    onSaveCloudEndpoint = { Result.success(Unit) },
+                    onDismiss = {},
+                )
+            }
+        }
+
+        composeRule.onNodeWithText("3/20 requests · 450/40000 tokens · 6 req/min").assertIsDisplayed()
     }
 }

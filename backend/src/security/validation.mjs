@@ -107,6 +107,13 @@ export function validateChatStreamBody(body, limits) {
     };
   });
 
+  if (!normalizedMessages.some((msg) => msg.role === 'user' || msg.role === 'assistant')) {
+    throw new ValidationError(
+      'NO_USER_MESSAGES',
+      'At least one user or assistant message is required.',
+    );
+  }
+
   const conversationId =
     body.conversationId !== undefined && body.conversationId !== null
       ? validateId(body.conversationId, 'conversationId')

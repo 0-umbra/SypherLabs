@@ -1,14 +1,18 @@
 # Sypher Cloud Gateway (`backend/`)
 
-Self-contained Node.js 22+ managed AI gateway, session authentication service, quota enforcer, and user-isolated conversation persistence API for **Sypher Labs v0.4.0**.
+Self-contained Node.js 22+ managed AI gateway, session authentication service, quota enforcer, and user-isolated conversation persistence API for **Sypher Labs v0.5.0**.
 
 ## What It Implements
 
 - **Server-Side Managed AI Gateway** (`src/upstream/providerCatalog.mjs`, `src/upstream/providerRouter.mjs`):
   - Holds `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, and `OPENAI_API_KEY` strictly server-side (`process.env`).
-  - Probes only configured upstream providers (`/v1/models`, `/v1beta/models`, `/models`) and optionally filters by `SYPHER_CLOUD_ALLOWED_MODELS`.
+  - Probes only configured upstream providers (`/v1/models`, `/v1beta/models`, `/models`), filters out non-chat models (embeddings, image/audio/realtime/TTS/Veo/moderation), and optionally restricts models via `SYPHER_CLOUD_ALLOWED_MODELS`.
   - If no upstream provider keys are configured, `/v1/models` honestly returns `models: []` with `status: "no_upstream_providers_configured"` rather than fabricating models.
-  - Streams unified SSE frames (`start`, `delta`, `usage`, `done`, `error`) over `POST /v1/chat/stream` and propagates client disconnect cancellation immediately to the upstream HTTP request via `AbortController`.
+  - Streams unified SSE frames (`start`, `delta`, `usage`, `done`, `error`) over `POST /v1/chat/stream` (including Anthropic cache token accounting, Gemini safety block error surfacing, and system+turn validation) and propagates client disconnect cancellation immediately to the upstream HTTP request via `AbortController`.
+- **Operational Readiness & HTTP Hardening** (`src/routes/health.mjs`, `src/httpHelpers.mjs`, `src/server.mjs`, `src/db/postgresStore.mjs`):
+  - `GET /health` executes a live `store.ping()` database check (`200 ok` when healthy, `503 degraded` when unreachable).
+  - Strict default-deny CORS (`SYPHER_CORS_ALLOWED_ORIGINS`), `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'`, `Cross-Origin-Resource-Policy: same-site`, and production `Strict-Transport-Security`.
+  - Configurable PostgreSQL TLS mode (`SYPHER_PG_SSL_MODE`), pool `connectionTimeoutMillis` / idle error handler, and statement timeout (`SYPHER_DATABASE_STATEMENT_TIMEOUT_MS`).
 - **Authentication & Sessions** (`src/routes/auth.mjs`, `src/crypto/`):
   - `POST /v1/auth/guest`: issues a session-backed short-lived guest JWT (`15m` default) + opaque refresh token (`7d` default). Guest sessions can discover models and chat within guest quotas, and are rejected (`403`) on all saved-chat endpoints.
   - `POST /v1/auth/register` & `POST /v1/auth/login`: `scrypt` (`N=16384, r=8, p=1`) per-user 16-byte salted password hashing + constant-time verification; collects only username + password (minimal PII).
@@ -52,12 +56,14 @@ npm run migrate
 npm start
 ```
 
-Run verification suites (uses Node 22 built-in test runner + local mock upstream):
+Run verification suites (uses Node 22 built-in test runner):
 
 ```bash
 cd backend
 npm test           # SQLite unit, integration, and concurrency tests
 npm run security-check
+# Bounded real-provider verification (reports BLOCKED per provider if API key is missing):
+OPENAI_API_KEY=... ANTHROPIC_API_KEY=... GEMINI_API_KEY=... npm run test:live
 # With a live temporary PostgreSQL database & `npm install` (for `pg`):
 DATABASE_URL=postgresql://user:pass@127.0.0.1:5432/sypher_test npm run migrate
 DATABASE_URL=postgresql://user:pass@127.0.0.1:5432/sypher_test npm run test:postgres
@@ -65,14 +71,17 @@ DATABASE_URL=postgresql://user:pass@127.0.0.1:5432/sypher_test npm run test:post
 
 ## Production Deployment
 
-1. **Database**: Provision a managed PostgreSQL instance (e.g., Neon, Supabase Postgres, or Render Postgres) and set `DATABASE_URL` (install `pg` with `npm install --omit=dev`). For single-node hosting, mount persistent disk storage and set `SQLITE_PATH`.
+See [`docs/DEPLOYMENT.md`](../docs/DEPLOYMENT.md) for the complete deployment & verification guide, environment variable matrix, free-tier trade-offs, and external prerequisites checklist.
+
+1. **Database**: Provision a managed PostgreSQL instance (e.g., Neon, Supabase Postgres, or Render Postgres) and set `DATABASE_URL` (`SYPHER_PG_SSL_MODE=require` or `auto`, `npm install --omit=dev`).
 2. **Required Secrets**:
    - `NODE_ENV=production`
    - `SYPHER_ACCESS_TOKEN_SECRET`: minimum 32 random characters (`node -e "console.log(require('crypto').randomBytes(48).toString('base64url'))"`).
+   - `SYPHER_ABUSE_HMAC_SECRET`: minimum 32 random characters for network HMAC hashing.
    - Upstream keys for the providers you want enabled: `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, and/or `OPENAI_API_KEY`.
-   - Optional: `SYPHER_CLOUD_ALLOWED_MODELS` to pin specific model IDs.
+   - Optional: `SYPHER_CLOUD_ALLOWED_MODELS` to pin specific model IDs and `SYPHER_CORS_ALLOWED_ORIGINS` if browser origins require CORS.
 3. **Host Options**:
-   - **Render**: Use `backend/render.yaml` (Blueprint for Web Service + Free PostgreSQL).
-   - **Container / Fly.io / Cloud Run**: Build and run `backend/Dockerfile` with `PORT=8787` and `SYPHER_TRUST_PROXY=true` behind TLS termination.
+   - **Render**: Use `backend/render.yaml` (Blueprint for Web Service + PostgreSQL).
+   - **Container / Fly.io / Cloud Run**: Build and run `backend/Dockerfile` with `PORT=8787`, non-root `node` user, and `SYPHER_TRUST_PROXY=true` behind TLS termination.
 4. **Android Build Wiring**:
-   - Point the Android build to your HTTPS gateway via Gradle property `-PSYPHER_CLOUD_BASE_URL=https://your-gateway.example.com` or environment variable `SYPHER_CLOUD_BASE_URL` (leave empty if unconfigured; developers can also set a self-hosted endpoint in Settings).
+   - Point the Android build to your HTTPS gateway via Gradle property `-PSYPHER_CLOUD_BASE_URL=https://your-gateway.example.com` or environment variable `SYPHER_CLOUD_BASE_URL` (leave empty if unconfigured; users can also set a self-hosted HTTPS endpoint in Account/Settings).

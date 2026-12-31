@@ -16,6 +16,7 @@ export async function startMockUpstreamServer() {
     nextAnthropicUsage: null,
     nextMidStreamError: false,
     omitNextOpenAiUsage: false,
+    nextGeminiSafetyBlock: false,
     streamBarrier: null, // optional () => Promise<void>
   };
 
@@ -105,8 +106,19 @@ export async function startMockUpstreamServer() {
       state.nextAnthropicUsage = null;
       const inTok = usageCfg?.inputTokens ?? 18;
       const outTok = usageCfg?.outputTokens ?? 12;
+      const cacheCreate = usageCfg?.cacheCreationTokens ?? 0;
+      const cacheRead = usageCfg?.cacheReadTokens ?? 0;
 
-      writeFrame('message_start', { type: 'message_start', message: { usage: { input_tokens: inTok } } });
+      writeFrame('message_start', {
+        type: 'message_start',
+        message: {
+          usage: {
+            input_tokens: inTok,
+            ...(cacheCreate > 0 ? { cache_creation_input_tokens: cacheCreate } : {}),
+            ...(cacheRead > 0 ? { cache_read_input_tokens: cacheRead } : {}),
+          },
+        },
+      });
       writeFrame('content_block_delta', { type: 'content_block_delta', delta: { text: 'Hello ' } });
 
       if (typeof state.streamBarrier === 'function') {
@@ -148,6 +160,11 @@ export async function startMockUpstreamServer() {
               inputTokenLimit: 1000000,
             },
             {
+              name: 'models/gemini-2.5-flash-preview-tts',
+              displayName: 'Gemini 2.5 Flash TTS',
+              supportedGenerationMethods: ['generateContent'],
+            },
+            {
               name: 'models/text-embedding-004',
               displayName: 'Embedding',
               supportedGenerationMethods: ['embedContent'],
@@ -161,6 +178,19 @@ export async function startMockUpstreamServer() {
     if (req.method === 'POST' && url.pathname.startsWith('/v1beta/models/') && url.pathname.endsWith(':streamGenerateContent')) {
       state.geminiRequests.push({ headers: req.headers, body: bodyJson });
       res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      const block = state.nextGeminiSafetyBlock;
+      state.nextGeminiSafetyBlock = false;
+      if (block) {
+        res.write(
+          `data: ${JSON.stringify({
+            promptFeedback: { blockReason: 'SAFETY' },
+            candidates: [{ finishReason: 'SAFETY', content: { parts: [] } }],
+            usageMetadata: { promptTokenCount: 12, totalTokenCount: 12 },
+          })}\n\n`,
+        );
+        res.end();
+        return;
+      }
       res.write(
         `data: ${JSON.stringify({
           candidates: [{ content: { parts: [{ text: 'Gemini reply' }] }, finishReason: 'STOP' }],
@@ -178,6 +208,8 @@ export async function startMockUpstreamServer() {
         JSON.stringify({
           data: [
             { id: 'gpt-4o-mini', owned_by: 'openai' },
+            { id: 'gpt-image-1', owned_by: 'openai' },
+            { id: 'gpt-4o-realtime-preview', owned_by: 'openai' },
             { id: 'text-embedding-3-small', owned_by: 'openai' },
           ],
         }),

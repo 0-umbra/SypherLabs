@@ -60,7 +60,7 @@ class DashboardViewModel(
             statusLabel = "Done",
         ),
         RoadmapMilestone(
-            phase = "v0.4.0",
+            phase = "v0.5.0",
             title = "Sypher Cloud & Account Persistence",
             summary = "Managed server-side AI gateway, session auth (Guest & Signed-In), cross-device saved chats, and BYOK coexistence.",
             statusLabel = "Active",

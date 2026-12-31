@@ -184,7 +184,7 @@ fun AccountAccessDialog(
                                     color = tokens.primaryText,
                                 )
                                 Text(
-                                    text = "${quota.requestsUsedToday}/${quota.requestsLimitToday} requests · ${quota.rpmLimit} req/min",
+                                    text = "${quota.requestsUsedToday}/${quota.requestsLimitToday} requests · ${quota.tokensUsedToday}/${quota.tokensLimitToday} tokens · ${quota.rpmLimit} req/min",
                                     style = MonoCodeStyle,
                                     color = tokens.secondaryText,
                                 )

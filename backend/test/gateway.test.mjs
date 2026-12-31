@@ -203,3 +203,81 @@ test('client cancellation aborts upstream SSE request and server enforces quotas
     await upstream.close();
   }
 });
+
+test('health checks verify live database connectivity, discovery filters non-chat models, Anthropic sums cache tokens, and Gemini blocks safety cleanly', async () => {
+  const upstream = await startMockUpstreamServer();
+  const srv = await startTestCloudServer({
+    anthropicApiKey: 'sk-ant-filter-test-123',
+    anthropicBaseUrl: upstream.baseUrl,
+    geminiApiKey: 'AIzaFilterTestKey123456',
+    geminiBaseUrl: upstream.baseUrl,
+    openaiApiKey: 'sk-openai-filter-test-123',
+    openaiBaseUrl: `${upstream.baseUrl}/v1/openai`,
+  });
+
+  try {
+    // 1. /health reports database ok when healthy and 503 degraded when DB ping fails
+    const healthy = await apiJson(srv.baseUrl, '/health');
+    assert.equal(healthy.status, 200);
+    assert.equal(healthy.json.status, 'ok');
+    assert.equal(healthy.json.version, '0.5.0');
+    assert.equal(healthy.json.database.ok, true);
+
+    const originalPing = srv.app.store.ping.bind(srv.app.store);
+    srv.app.store.ping = async () => false;
+    const degraded = await apiJson(srv.baseUrl, '/health');
+    assert.equal(degraded.status, 503);
+    assert.equal(degraded.json.status, 'degraded');
+    assert.equal(degraded.json.database.ok, false);
+    srv.app.store.ping = originalPing;
+
+    // 2. Model discovery filters non-chat OpenAI & Gemini models
+    const guest = await apiJson(srv.baseUrl, '/v1/auth/guest', { method: 'POST', body: {} });
+    const token = guest.json.accessToken;
+    const catalog = await apiJson(srv.baseUrl, '/v1/models', { token });
+    assert.equal(catalog.status, 200);
+    const ids = catalog.json.models.map((m) => m.id);
+    assert.deepEqual(ids, ['claude-sonnet-4', 'claude-haiku-3-5', 'gemini-2.5-flash', 'gpt-4o-mini']);
+
+    // 3. System-only message payload rejected cleanly before upstream
+    const sysOnly = await apiJson(srv.baseUrl, '/v1/chat/stream', {
+      method: 'POST',
+      token,
+      body: { modelId: 'claude-sonnet-4', messages: [{ role: 'system', content: 'Only sys' }] },
+    });
+    assert.equal(sysOnly.status, 400);
+    assert.equal(sysOnly.json.error.code, 'NO_USER_MESSAGES');
+
+    // 4. Anthropic cache token counting
+    upstream.state.nextAnthropicUsage = {
+      inputTokens: 10,
+      cacheCreationTokens: 25,
+      cacheReadTokens: 15,
+      outputTokens: 8,
+    };
+    const cacheRes = await fetch(`${srv.baseUrl}/v1/chat/stream`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ modelId: 'claude-sonnet-4', messages: [{ role: 'user', content: 'cache usage' }] }),
+    });
+    const cacheEvents = await collectSseEvents(cacheRes);
+    const cacheDone = cacheEvents.find((e) => e.event === 'done');
+    assert.equal(cacheDone.data.usage.inputTokens, 50);
+    assert.equal(cacheDone.data.usage.totalTokens, 58);
+
+    // 5. Gemini safety block emits typed error event instead of empty silent message
+    upstream.state.nextGeminiSafetyBlock = true;
+    const gemBlockRes = await fetch(`${srv.baseUrl}/v1/chat/stream`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ modelId: 'gemini-2.5-flash', messages: [{ role: 'user', content: 'blocked' }] }),
+    });
+    const gemEvents = await collectSseEvents(gemBlockRes);
+    const gemErr = gemEvents.find((e) => e.event === 'error');
+    assert.ok(gemErr);
+    assert.equal(gemErr.data.code, 'UPSTREAM_CONTENT_BLOCKED');
+  } finally {
+    await srv.close();
+    await upstream.close();
+  }
+});

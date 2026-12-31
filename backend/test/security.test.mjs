@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
-import { PostgresStore } from '../src/db/postgresStore.mjs';
+import { PostgresStore, resolvePgSslOption } from '../src/db/postgresStore.mjs';
 import { SqliteStore } from '../src/db/sqliteStore.mjs';
 import { normalizeClientIp } from '../src/security/rateLimiter.mjs';
 import { apiJson, startMockUpstreamServer, startTestCloudServer } from './helpers.mjs';
@@ -867,4 +867,52 @@ test('concurrent token budget reservation blocks excess parallel streams, reconc
     await srv.close();
     await upstream.close();
   }
+});
+
+test('CORS denies unconfigured origins by default, permits explicit allowlist only, emits HSTS/CSP/CORP headers, and resolves PostgreSQL SSL safely', async () => {
+  // 1. Default CORS denies arbitrary cross-origin preflight and omits ACAO header
+  const srvDefault = await startTestCloudServer({ nodeEnv: 'production' });
+  try {
+    const deniedPreflight = await fetch(`${srvDefault.baseUrl}/v1/models`, {
+      method: 'OPTIONS',
+      headers: { Origin: 'https://evil.attacker.example' },
+    });
+    assert.equal(deniedPreflight.status, 403);
+    assert.equal(deniedPreflight.headers.get('access-control-allow-origin'), null);
+    assert.equal(deniedPreflight.headers.get('strict-transport-security'), 'max-age=31536000; includeSubDomains');
+    assert.equal(deniedPreflight.headers.get('cross-origin-resource-policy'), 'same-site');
+    assert.equal(deniedPreflight.headers.get('content-security-policy'), "default-src 'none'; frame-ancestors 'none'");
+  } finally {
+    await srvDefault.close();
+  }
+
+  // 2. Explicit allowlist permits only matching origin
+  const srvCors = await startTestCloudServer({
+    corsAllowedOrigins: 'https://console.sypherlabs.example',
+  });
+  try {
+    const allowedPreflight = await fetch(`${srvCors.baseUrl}/health`, {
+      method: 'OPTIONS',
+      headers: { Origin: 'https://console.sypherlabs.example' },
+    });
+    assert.equal(allowedPreflight.status, 204);
+    assert.equal(allowedPreflight.headers.get('access-control-allow-origin'), 'https://console.sypherlabs.example');
+    assert.equal(allowedPreflight.headers.get('vary'), 'Origin');
+
+    const otherOrigin = await fetch(`${srvCors.baseUrl}/health`, {
+      method: 'GET',
+      headers: { Origin: 'https://other.example' },
+    });
+    assert.equal(otherOrigin.status, 200);
+    assert.equal(otherOrigin.headers.get('access-control-allow-origin'), null);
+  } finally {
+    await srvCors.close();
+  }
+
+  // 3. PostgreSQL SSL mode resolution
+  assert.equal(resolvePgSslOption('postgresql://u:p@127.0.0.1:5432/db', 'auto'), false);
+  assert.equal(resolvePgSslOption('postgresql://u:p@db.host:5432/db', 'disable'), false);
+  assert.deepEqual(resolvePgSslOption('postgresql://u:p@db.host:5432/db', 'no-verify'), { rejectUnauthorized: false });
+  assert.deepEqual(resolvePgSslOption('postgresql://u:p@db.host:5432/db?sslmode=require', 'auto'), { rejectUnauthorized: true });
+  assert.equal(resolvePgSslOption('postgresql://u:p@dpg-internal:5432/db', 'auto'), undefined);
 });
