@@ -436,9 +436,14 @@ class Phase3MultiProviderIntegrationTest {
                 }.catalogState as ModelCatalogState.Ready
             }
 
+            assertEquals(4, readyCatalog.models.size)
             assertEquals(
-                listOf("claude-page-1", "claude-page-2", "gemini-page-1", "gemini-page-2"),
-                readyCatalog.models.map { it.id },
+                listOf("claude-page-1", "claude-page-2"),
+                readyCatalog.models.filter { it.sourceConnectionId == claudeSave.profile.id }.map { it.id },
+            )
+            assertEquals(
+                listOf("gemini-page-1", "gemini-page-2"),
+                readyCatalog.models.filter { it.sourceConnectionId == geminiSave.profile.id }.map { it.id },
             )
             assertEquals("/v1/models?limit=100", claudeServer.takeRequest().path)
             assertEquals("/v1/models?limit=100&after_id=cur-1", claudeServer.takeRequest().path)
