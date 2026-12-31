@@ -22,8 +22,9 @@ import {
 import { handleHealth } from './routes/health.mjs';
 import { handleModels } from './routes/models.mjs';
 import { SlidingWindowRateLimiter } from './security/rateLimiter.mjs';
-import { collectKnownSecrets } from './security/sanitize.mjs';
+import { collectKnownSecrets, sanitizeMessage } from './security/sanitize.mjs';
 import { ProviderCatalogService } from './upstream/providerCatalog.mjs';
+import { SourceCooldownRegistry } from './upstream/sourceCooldownRegistry.mjs';
 
 export async function createSypherCloudServer(config, { store: injectedStore } = {}) {
   const store = injectedStore ?? createStore(config);
@@ -35,15 +36,20 @@ export async function createSypherCloudServer(config, { store: injectedStore } =
     });
   }
 
-  const rateLimiter = new SlidingWindowRateLimiter();
-  const catalogService = new ProviderCatalogService(config);
   const knownSecrets = collectKnownSecrets(config);
+  const sanitizeFn = (raw) => sanitizeMessage(raw, knownSecrets);
+  const cooldownRegistry = new SourceCooldownRegistry({ store, config });
+  await cooldownRegistry.loadFromStore();
+
+  const rateLimiter = new SlidingWindowRateLimiter();
+  const catalogService = new ProviderCatalogService(config, sanitizeFn, cooldownRegistry);
 
   const ctx = {
     store,
     config,
     rateLimiter,
     catalogService,
+    cooldownRegistry,
   };
 
   const server = http.createServer(async (req, res) => {
@@ -172,6 +178,7 @@ export async function createSypherCloudServer(config, { store: injectedStore } =
     server,
     store,
     catalogService,
+    cooldownRegistry,
     async listen(port = config.port, host = config.host) {
       await new Promise((resolve, reject) => {
         server.once('error', reject);

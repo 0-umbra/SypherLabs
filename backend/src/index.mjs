@@ -10,9 +10,14 @@ if (config.ephemeralSecret) {
     '[sypher-cloud] Using ephemeral development signing secret (set SYPHER_ACCESS_TOKEN_SECRET in production).',
   );
 }
+for (const warning of config.billingStatus?.warnings ?? []) {
+  console.warn(`[sypher-cloud] Billing guard: ${warning}`);
+}
 const providers = app.catalogService.configuredProviderNames();
 console.log(
-  `[sypher-cloud] Listening on http://${addr.host}:${addr.port} | driver=${
+  `[sypher-cloud] Listening on http://${addr.host}:${addr.port} | billingMode=${
+    config.billingMode
+  } | driver=${
     config.databaseUrl ? 'postgres' : 'sqlite'
   } | configuredProviders=${providers.length > 0 ? providers.join(',') : 'none'}`,
 );

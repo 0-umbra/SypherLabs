@@ -8,7 +8,9 @@ export async function handleModels(req, res, { store, config, catalogService, ur
 
   return sendJson(res, 200, {
     status: catalog.status,
+    billingMode: catalog.billingMode,
     configuredProviders: catalog.configuredProviders,
+    sources: catalog.sources,
     models: catalog.models,
     warnings: catalog.warnings,
     refreshedAtEpochMs: catalog.refreshedAtEpochMs,

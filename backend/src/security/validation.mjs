@@ -1,4 +1,5 @@
 const USERNAME_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9._-]{2,31}$/;
+const SOURCE_ID_REGEX = /^[a-z0-9_-]{1,40}$/;
 const VALID_ROLES = new Set(['system', 'user', 'assistant', 'error']);
 const VALID_CHAT_REQUEST_ROLES = new Set(['system', 'user', 'assistant']);
 const VALID_STATUSES = new Set(['COMPLETED', 'CANCELLED', 'FAILED', 'STREAMING', 'PENDING']);
@@ -69,8 +70,29 @@ export function validateChatStreamBody(body, limits) {
   }
 
   const modelId = typeof body.modelId === 'string' ? body.modelId.trim() : '';
-  if (!modelId || modelId.length > 160) {
+  if (
+    !modelId ||
+    modelId.length > 160 ||
+    /[?#\s\\\u0000-\u001F\u007F]/.test(modelId) ||
+    modelId.includes('..')
+  ) {
     throw new ValidationError('INVALID_MODEL', 'A valid modelId is required.');
+  }
+
+  let sourceId = null;
+  if (body.sourceId !== undefined && body.sourceId !== null && body.sourceId !== '') {
+    if (typeof body.sourceId !== 'string' || !SOURCE_ID_REGEX.test(body.sourceId.trim())) {
+      throw new ValidationError('INVALID_SOURCE_ID', 'Invalid sourceId.');
+    }
+    sourceId = body.sourceId.trim();
+  }
+
+  let allowFallback = true;
+  if (body.allowFallback !== undefined && body.allowFallback !== null) {
+    if (typeof body.allowFallback !== 'boolean') {
+      throw new ValidationError('INVALID_PAYLOAD', 'allowFallback must be a boolean.');
+    }
+    allowFallback = body.allowFallback;
   }
 
   if (!Array.isArray(body.messages) || body.messages.length === 0) {
@@ -134,6 +156,8 @@ export function validateChatStreamBody(body, limits) {
 
   return {
     modelId,
+    sourceId,
+    allowFallback,
     messages: normalizedMessages,
     systemDirective,
     conversationId,
@@ -179,6 +203,12 @@ export function validateStoredMessageInput(msg, index, limits) {
   const toNullableInt = (val) =>
     typeof val === 'number' && Number.isFinite(val) && val >= 0 ? Math.trunc(val) : null;
 
+  const billingTierRaw = typeof msg.billingTier === 'string' ? msg.billingTier.trim().toUpperCase() : 'UNKNOWN';
+  const billingTier =
+    billingTierRaw === 'FREE' || billingTierRaw === 'PAID' || billingTierRaw === 'UNKNOWN'
+      ? billingTierRaw
+      : 'UNKNOWN';
+
   return {
     clientMessageId,
     role,
@@ -187,6 +217,8 @@ export function validateStoredMessageInput(msg, index, limits) {
     statusLabel,
     modelId: typeof msg.modelId === 'string' ? msg.modelId.slice(0, 160) : null,
     providerId: typeof msg.providerId === 'string' ? msg.providerId.slice(0, 80) : null,
+    sourceId: typeof msg.sourceId === 'string' && SOURCE_ID_REGEX.test(msg.sourceId.trim()) ? msg.sourceId.trim() : null,
+    billingTier,
     errorDetail: typeof msg.errorDetail === 'string' ? msg.errorDetail.slice(0, 500) : null,
     retryable: Boolean(msg.retryable),
     inputTokens: toNullableInt(msg.inputTokens),

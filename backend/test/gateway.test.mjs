@@ -40,6 +40,7 @@ test('honest model catalog returns empty list when no upstream keys are configur
 test('gateway discovers paginated upstream models, enforces allowlist, streams SSE across providers, and persists attached turns', async () => {
   const upstream = await startMockUpstreamServer();
   const srv = await startTestCloudServer({
+    billingMode: 'ALLOW_PAID',
     anthropicApiKey: 'sk-ant-secret-key-999',
     anthropicBaseUrl: upstream.baseUrl,
     geminiApiKey: 'AIzaSecretGeminiKey999999',
@@ -143,6 +144,7 @@ test('gateway discovers paginated upstream models, enforces allowlist, streams S
 test('client cancellation aborts upstream SSE request and server enforces quotas, rate limits, and secret redaction', async () => {
   const upstream = await startMockUpstreamServer();
   const srv = await startTestCloudServer({
+    billingMode: 'ALLOW_PAID',
     anthropicApiKey: 'sk-ant-topsecret-never-leak-123',
     anthropicBaseUrl: upstream.baseUrl,
     guestDailyRequests: 2,
@@ -209,6 +211,7 @@ test('client cancellation aborts upstream SSE request and server enforces quotas
 test('health checks verify live database connectivity, discovery filters non-chat models, Anthropic sums cache tokens, and Gemini blocks safety cleanly', async () => {
   const upstream = await startMockUpstreamServer();
   const srv = await startTestCloudServer({
+    billingMode: 'ALLOW_PAID',
     anthropicApiKey: 'sk-ant-filter-test-123',
     anthropicBaseUrl: upstream.baseUrl,
     geminiApiKey: 'AIzaFilterTestKey123456',
@@ -283,21 +286,24 @@ test('health checks verify live database connectivity, discovery filters non-cha
     const gemmaCfg = loadConfig(
       { NODE_ENV: 'test', SQLITE_PATH: ':memory:' },
       {
+        billingMode: 'FREE_ONLY',
         accessTokenSecret: 'gemma-test-secret-minimum-32-chars-0123456789',
         geminiApiKey: 'AIzaFilterTestKey123456',
         geminiBaseUrl: upstream.baseUrl,
+        geminiBillingDisabledConfirmed: true,
+        geminiFreeModels: 'gemma-3-27b-it',
       },
     );
     const beforeCount = upstream.state.geminiRequests.length;
-    for await (const _ev of streamUpstreamChat({
+    await streamUpstreamChat({
       provider: 'gemini',
       modelId: 'gemma-3-27b-it',
       messages: [{ role: 'user', content: 'Hi Gemma' }],
       systemDirective: 'Be concise.',
       config: gemmaCfg,
-    })) {
-      // consume
-    }
+      knownSecrets: ['AIzaFilterTestKey123456'],
+      onDelta() {},
+    });
     const gemmaReq = upstream.state.geminiRequests[beforeCount];
     assert.equal(gemmaReq.body.systemInstruction, undefined);
     assert.equal(gemmaReq.body.contents[0].parts[0].text, 'Be concise.\n\nHi Gemma');
