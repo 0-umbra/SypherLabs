@@ -7,6 +7,7 @@ import labs.sypher.app.data.network.ProviderHttpClientFactory
 import labs.sypher.app.domain.gateway.CredentialVault
 import labs.sypher.app.domain.gateway.ProviderGateway
 import labs.sypher.app.domain.gateway.ProviderGatewayRegistry
+import labs.sypher.app.domain.model.DiscoveryCategory
 import labs.sypher.app.domain.model.GatewayCapabilities
 import labs.sypher.app.domain.model.GatewayChatRequest
 import labs.sypher.app.domain.model.GatewayChatResponse
@@ -200,7 +201,7 @@ class Phase2ProviderGatewayRegistry(
         localDescriptor,
     )
 
-    override fun descriptorFor(kind: ProviderKind): ProviderDescriptor =
+    fun descriptorFor(kind: ProviderKind): ProviderDescriptor =
         gatewaysByKind.getValue(kind).descriptor
 
     override fun gatewayFor(kind: ProviderKind): ProviderGateway =
@@ -212,24 +213,28 @@ class Phase2ProviderGatewayRegistry(
                 id = "src-anthropic",
                 title = "Anthropic Claude Messages API",
                 mechanism = "Queries GET /v1/models with Keystore-sealed x-api-key and anthropic-version headers.",
+                category = DiscoveryCategory.CLOUD,
                 readinessLabel = "Active · v0.3.0",
             ),
             PlannedCatalogSource(
                 id = "src-gemini",
                 title = "Google Gemini GenerateContent API",
                 mechanism = "Queries GET /v1beta/models with Keystore-sealed x-goog-api-key headers and indexes generateContent models.",
+                category = DiscoveryCategory.CLOUD,
                 readinessLabel = "Active · v0.3.0",
             ),
             PlannedCatalogSource(
                 id = "src-openai-compat",
                 title = "OpenAI-Compatible Endpoints",
                 mechanism = "Queries GET /v1/models on verified OpenAI-compatible gateways and self-hosted endpoints.",
+                category = DiscoveryCategory.CLOUD,
                 readinessLabel = "Active · v0.3.0",
             ),
             PlannedCatalogSource(
                 id = "src-local",
                 title = "On-Device Inference Runtime",
                 mechanism = "Direct hardware-accelerated local:// model execution and indexing.",
+                category = DiscoveryCategory.ON_DEVICE,
                 readinessLabel = "Phase 4",
             ),
         )
