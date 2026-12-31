@@ -13,11 +13,21 @@ export class HttpError extends Error {
   }
 }
 
-export function setSecurityHeaders(res) {
+export function setSecurityHeaders(res, config = null, req = null) {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('X-Frame-Options', 'DENY');
   res.setHeader('Cache-Control', 'no-store');
   res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('Cross-Origin-Resource-Policy', 'same-site');
+  res.setHeader('Content-Security-Policy', "default-src 'none'; frame-ancestors 'none'");
+  if (config?.nodeEnv === 'production') {
+    res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+  }
+  const origin = typeof req?.headers?.origin === 'string' ? req.headers.origin.trim() : '';
+  if (origin && config?.corsAllowedOrigins instanceof Set && config.corsAllowedOrigins.has(origin)) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Vary', 'Origin');
+  }
 }
 
 export function sendJson(res, status, payload, headers = {}) {

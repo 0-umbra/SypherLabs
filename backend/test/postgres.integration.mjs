@@ -53,12 +53,13 @@ async function resetTestDatabaseTables(store) {
   );
 }
 
-test('PostgreSQL migrations are applied cleanly and idempotently', async () => {
+test('PostgreSQL migrations and live ping work cleanly and idempotently', async () => {
   assertLivePostgresConfigured();
   const store = new PostgresStore(DATABASE_URL);
   try {
     await store.migrate();
     await store.migrate();
+    assert.equal(await store.ping(), true);
     const pool = await store.ensurePool();
     const migRes = await pool.query(
       `SELECT version, name FROM schema_migrations ORDER BY version ASC`,

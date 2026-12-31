@@ -1,8 +1,8 @@
-# Sypher Labs — Architecture (`v0.4.0`)
+# Sypher Labs — Architecture (`v0.5.0`)
 
 ## Overview
 
-Sypher Labs `v0.4.0` extends the Phase 1–3 monochrome workspace and hardened multi-provider BYOK engine with **Sypher Cloud** — a managed server-side AI gateway (`backend/`), Guest & Signed-In authentication, Keystore-sealed session rotation, strict user-isolated saved conversations, and non-destructive v4 DataStore migration (`WorkspaceDataMigrator`), while preserving 100% compatibility with direct **Anthropic Claude**, **Google Gemini**, and **OpenAI-compatible** BYOK connections.
+Sypher Labs `v0.5.0` builds on the Phase 1–4 monochrome workspace, hardened multi-provider BYOK engine, and **Sypher Cloud** gateway with public deployment readiness hardening (`backend/` health DB checks, strict CORS allowlists, HSTS/CSP/CORP headers, PostgreSQL SSL & timeout config, filtered chat discovery, and real-provider integration harness) and Android client resilience (`WorkspaceDataMigrator` v5 non-destructive upgrade, cold-start REST timeout tuning, `Retry Sypher Cloud` empty-state recovery, and guest token quota visibility), while preserving 100% compatibility with direct **Anthropic Claude**, **Google Gemini**, and **OpenAI-compatible** BYOK connections.
 
 ---
 
@@ -26,7 +26,7 @@ labs.sypher.app
 │   ├── gateway/                            # AndroidKeystoreCredentialVault, AnthropicClaudeGateway, GoogleGeminiGateway, OpenAiCompatibleGateway, Phase2ProviderGatewayRegistry
 │   ├── network/                            # GatewayResponseLimits, HardenedProviderTransport, ProviderErrorSanitizer, SsrfGuardedDns, SseStreamParser, ProviderHttpClientFactory
 │   ├── preferences/
-│   │   └── DataStorePreferencesRepository.kt  # Persisted preferences + WorkspaceDataMigrator (v1–v3 -> v4)
+│   │   └── DataStorePreferencesRepository.kt  # Persisted preferences + WorkspaceDataMigrator (v1–v4 -> v5)
 │   └── repository/
 │       ├── AccountScopedChatCacheStore.kt  # Strict per-userId local conversation & message DataStore cache (account_chat_cache_v4_<userId>)
 │       ├── SypherWorkspaceCoordinator.kt   # Unified SypherCloudRepository + ChatRepository coordinator (Guest ephemeral, Signed-In sync, token refresh, guest transfer, BYOK routing)
@@ -62,12 +62,12 @@ backend/
 │   ├── security/                           # rateLimiter.mjs, sanitize.mjs, validation.mjs
 │   ├── upstream/                           # providerCatalog.mjs, providerRouter.mjs (Anthropic, Gemini, OpenAI)
 │   └── routes/                             # health.mjs, auth.mjs, models.mjs, chat.mjs, conversations.mjs
-└── test/                                   # auth.test.mjs, conversations.test.mjs, gateway.test.mjs, security.test.mjs, helpers.mjs
+└── test/                                   # auth.test.mjs, conversations.test.mjs, gateway.test.mjs, security.test.mjs, postgres.integration.mjs, liveProviders.integration.mjs, helpers.mjs
 ```
 
 ---
 
-## Key Security & Isolation Invariants (`v0.4.0`)
+## Key Security & Isolation Invariants (`v0.5.0`)
 
 1. **Key-Free Managed Client & Sealed Tokens:** Upstream AI keys live solely in `backend/` environment variables. The Android client holds only short-lived access JWTs and rotating opaque refresh tokens sealed inside `AndroidKeystoreCredentialVault` (`AES-256-GCM` + AAD) via `CloudSessionVault`.
 2. **Single-Flight Session Refresh & Revocation:** `SypherWorkspaceCoordinator` serializes token checks, refresh rotations, and guest session initialization under `tokenMutex`. On server `401`, REST calls and SSE streams attempt one refresh rotation before failing cleanly and clearing invalid signed-in state. Server-side `rotateRefreshSession()` assigns DB `expires_at` strictly from the session's `subject_type` (`guestRefreshTtlSeconds` vs `userRefreshTtlSeconds`) and enforces both `auth_sessions` and `guest_sessions` revocation/expiry.

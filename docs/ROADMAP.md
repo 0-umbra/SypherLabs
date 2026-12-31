@@ -33,17 +33,26 @@ Sypher Labs is built incrementally around real, verified capabilities rather tha
 
 ---
 
-## Phase 4 — `v0.4.0` Sypher Cloud & Account Persistence *(Current Release)*
+## Phase 4 — `v0.4.0` Sypher Cloud & Account Persistence *(Completed)*
 
 - [x] **Managed Server-Side Sypher Cloud Gateway (`backend/`):** Node.js 22 ESM HTTP/SSE gateway keeping `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, and `OPENAI_API_KEY` strictly server-side, exposing honest `/v1/models` introspection, SSE streaming with upstream abort propagation, sliding-window rate limiting, and atomic daily request/token quotas
 - [x] **Guest & Signed-In Authentication:** Minimal-PII username + `scrypt` password registration/login, rate-limited `POST /v1/auth/guest` issuance, short-lived HMAC-SHA256 JWTs, SHA-256 single-use rotating refresh tokens with family replay detection, immediate logout revocation, and Android Keystore session sealing (`CloudSessionVault`)
 - [x] **User-Isolated Saved Conversations & Sync:** Cursor-paginated `GET /v1/conversations` & `GET /v1/conversations/:id/messages`, strict `WHERE id = ? AND user_id = ?` isolation, rename/delete, idempotent `POST /v1/conversations/import`, `AccountScopedChatCacheStore` (`account_chat_cache_v4_<userId>`), and safe Guest-to-Account transfer offer
 - [x] **Non-Destructive v4 Migration & Coexistence:** `WorkspaceDataMigrator` preserving `v0.1.0`–`v0.3.0` BYOK data alongside unified Cloud + BYOK discovery and chat switching
-- [x] **Dual CI Workflows & Automated Verification:** Backend CI (`npm run migrate`, `npm test`, `npm run security-check`) and Android CI (`testDebugUnitTest`, `lintDebug`, `assembleDebug`)
+- [x] **Dual CI Workflows & Automated Verification:** Backend CI (`npm run migrate`, `npm test`, `npm run security-check`, `npm run test:postgres`) and Android CI (`testDebugUnitTest`, `lintDebug`, `assembleDebug`)
 
 ---
 
-## Phase 5 — Agent Execution, Workflows & Optional On-Device Inference *(Planned)*
+## Phase 5 — `v0.5.0` Public Deployment Readiness & Real AI Verification *(Code/CI Complete; External Deployment & Provider Keys Required for Live Sign-Off)*
+
+- [x] **Production Gateway Operational Hardening:** Live database `ping()` in `GET /health` (`200`/`503`), strict default-deny CORS (`SYPHER_CORS_ALLOWED_ORIGINS`), HSTS/CSP/CORP security headers, configurable PostgreSQL SSL (`SYPHER_PG_SSL_MODE`) + statement timeouts (`SYPHER_DATABASE_STATEMENT_TIMEOUT_MS`), non-root fail-fast container (`backend/Dockerfile`), and hardened `backend/render.yaml`
+- [x] **Provider Fidelity & Live Integration Harness:** Filtered chat-only OpenAI/Gemini model discovery, Anthropic cache token usage counting, Gemini safety-block surfacing, strict non-system message validation, and bounded per-provider integration test runner (`npm run test:live`)
+- [x] **Android `v0.5.0` (`versionCode = 5`) Client Resilience:** Non-destructive `v4 -> v5` `WorkspaceDataMigrator`, 45s cold-start tolerant JSON timeouts, expanded SSE quota/safety error mappings, `Retry Sypher Cloud` empty-state recovery, guest token quota telemetry, and CI `apksigner` + `aapt2` artifact checks
+- [ ] **External Prerequisites Pending Operator Setup:** Provision public HTTPS host + durable PostgreSQL `DATABASE_URL`, supply server-side provider keys (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`) to execute unblocked `npm run test:live`, and inject `SYPHER_CLOUD_BASE_URL` + authorized release keystore for public APK release (see [`docs/DEPLOYMENT.md`](DEPLOYMENT.md))
+
+---
+
+## Phase 6 — Agent Execution, Workflows & Optional On-Device Inference *(Planned)*
 
 - [ ] **Agent Execution Engine:** Multi-step workflow pipelines executing saved `AgentBlueprint` definitions
 - [ ] **Tool Calling & Confirmation:** User-approved tool invocations with audit logs

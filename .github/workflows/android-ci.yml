@@ -52,6 +52,25 @@ jobs:
           set -o pipefail
           ./gradlew testDebugUnitTest lintDebug assembleDebug --no-daemon --stacktrace 2>&1 | tee gradle-ci.log
 
+      - name: Verify APK signature and package metadata
+        if: success()
+        run: |
+          set -e
+          APK_PATH="app/build/outputs/apk/debug/app-debug.apk"
+          BUILD_TOOLS_DIR="$ANDROID_HOME/build-tools/35.0.0"
+          echo "=== Verifying APK Signature (apksigner) ==="
+          "$BUILD_TOOLS_DIR/apksigner" verify --verbose --print-certs "$APK_PATH"
+          echo "=== Verifying Package & Version Metadata (aapt2) ==="
+          BADGING=$("$BUILD_TOOLS_DIR/aapt2" dump badging "$APK_PATH" | head -n 3)
+          echo "$BADGING"
+          echo "$BADGING" | grep -q "name='labs.sypher.app'"
+          echo "$BADGING" | grep -q "versionCode='5'"
+          echo "$BADGING" | grep -q "versionName='0.5.0'"
+          if [ -z "${SYPHER_CLOUD_BASE_URL:-}" ]; then
+            echo "::notice::SYPHER_CLOUD_BASE_URL is unset in CI environment; APK builds with empty build default (runtime self-hosted override and BYOK supported)."
+          fi
+          echo "::notice::Release keystore signing is NOT synthesized in CI; debug artifact uses debug keystore identity."
+
       - name: Summarize build failures in annotations
         if: failure()
         run: |
@@ -160,6 +179,6 @@ jobs:
         if: success()
         uses: actions/upload-artifact@v7
         with:
-          name: sypher-labs-v0.4.0-debug-apk
+          name: sypher-labs-v0.5.0-debug-apk
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error

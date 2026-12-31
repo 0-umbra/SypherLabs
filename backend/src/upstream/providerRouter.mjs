@@ -247,6 +247,8 @@ export async function* streamUpstreamChat({
     let outputTokens = null;
     let totalTokens = null;
     let finishReason = 'stop';
+    let emittedAnyDelta = false;
+    let geminiBlockReason = null;
 
     for await (const frame of parseSseStream(response.body)) {
       if (frame.data === '[DONE]') break;
@@ -263,10 +265,15 @@ export async function* streamUpstreamChat({
           throw new UpstreamGatewayError('UPSTREAM_STREAM_ERROR', msg, 502, true);
         }
         if (parsed?.type === 'message_start' && parsed?.message?.usage) {
-          inputTokens = Number.isFinite(parsed.message.usage.input_tokens)
-            ? parsed.message.usage.input_tokens
-            : inputTokens;
+          const u = parsed.message.usage;
+          const baseIn = Number.isFinite(u.input_tokens) ? u.input_tokens : 0;
+          const cacheCreate = Number.isFinite(u.cache_creation_input_tokens) ? u.cache_creation_input_tokens : 0;
+          const cacheRead = Number.isFinite(u.cache_read_input_tokens) ? u.cache_read_input_tokens : 0;
+          if (Number.isFinite(u.input_tokens) || cacheCreate > 0 || cacheRead > 0) {
+            inputTokens = baseIn + cacheCreate + cacheRead;
+          }
         } else if (parsed?.type === 'content_block_delta' && typeof parsed?.delta?.text === 'string') {
+          emittedAnyDelta = true;
           yield { type: 'delta', text: parsed.delta.text };
         } else if (parsed?.type === 'message_delta') {
           if (typeof parsed?.delta?.stop_reason === 'string') {
@@ -281,16 +288,23 @@ export async function* streamUpstreamChat({
           const msg = sanitizeMessage(parsed.error.message ?? 'Upstream error.', knownSecrets);
           throw new UpstreamGatewayError('UPSTREAM_STREAM_ERROR', msg, 502, true);
         }
+        if (typeof parsed?.promptFeedback?.blockReason === 'string' && parsed.promptFeedback.blockReason) {
+          geminiBlockReason = parsed.promptFeedback.blockReason;
+        }
         const candidates = Array.isArray(parsed?.candidates) ? parsed.candidates : [];
         const first = candidates[0];
         const parts = Array.isArray(first?.content?.parts) ? first.content.parts : [];
         for (const part of parts) {
           if (typeof part?.text === 'string' && part.text.length > 0) {
+            emittedAnyDelta = true;
             yield { type: 'delta', text: part.text };
           }
         }
         if (typeof first?.finishReason === 'string') {
           finishReason = first.finishReason.toLowerCase();
+          if ((finishReason === 'safety' || finishReason === 'recitation' || finishReason === 'prohibited_content') && !emittedAnyDelta) {
+            geminiBlockReason = first.finishReason;
+          }
         }
         if (parsed?.usageMetadata) {
           if (Number.isFinite(parsed.usageMetadata.promptTokenCount)) {
@@ -310,6 +324,7 @@ export async function* streamUpstreamChat({
         }
         const choice = Array.isArray(parsed?.choices) ? parsed.choices[0] : null;
         if (typeof choice?.delta?.content === 'string' && choice.delta.content.length > 0) {
+          emittedAnyDelta = true;
           yield { type: 'delta', text: choice.delta.content };
         }
         if (typeof choice?.finish_reason === 'string') {
@@ -321,6 +336,15 @@ export async function* streamUpstreamChat({
           if (Number.isFinite(parsed.usage.total_tokens)) totalTokens = parsed.usage.total_tokens;
         }
       }
+    }
+
+    if (provider === 'gemini' && !emittedAnyDelta && geminiBlockReason) {
+      throw new UpstreamGatewayError(
+        'UPSTREAM_CONTENT_BLOCKED',
+        `Response blocked by Gemini safety policy (${geminiBlockReason}).`,
+        502,
+        false,
+      );
     }
 
     if (totalTokens == null && (inputTokens != null || outputTokens != null)) {

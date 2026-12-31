@@ -144,12 +144,12 @@ class DataStorePreferencesRepository(
 }
 
 /**
- * Performs non-destructive, idempotent workspace migrations from v0.1.0/v0.2.0/v0.3.0
- * DataStore layouts to v0.4.0 while preserving all existing connections, preferences,
- * Keystore vault references, agent blueprints, and legacy local BYOK chat history.
+ * Performs non-destructive, idempotent workspace migrations from v0.1.0/v0.2.0/v0.3.0/v0.4.0
+ * DataStore layouts to v0.5.0 while preserving all existing connections, preferences,
+ * Keystore vault references, agent blueprints, cloud preferences, and legacy local BYOK chat history.
  */
 object WorkspaceDataMigrator {
-    const val CURRENT_SCHEMA_VERSION = 4
+    const val CURRENT_SCHEMA_VERSION = 5
 
     private val KEY_SCHEMA_VERSION = intPreferencesKey("workspace_schema_version")
     private val KEY_LEGACY_CHAT_HISTORY = stringPreferencesKey("chat_session_messages_v1")
@@ -162,9 +162,10 @@ object WorkspaceDataMigrator {
                 return@edit
             }
 
-            // Preserve all legacy v0.1.0–v0.3.0 keys untouched:
+            // Preserve all legacy v0.1.0–v0.4.0 keys untouched:
             // - theme_mode, compact_density, show_technical_details
             // - completed_onboarding_steps, active_connection_id, active_model_id
+            // - has_chosen_access_mode_v4, cloud_endpoint_override_v4
             // - connection_profiles_v1 (plus any v0.2.0 legacy entries decoded automatically)
             // - agent_blueprints_v1
             // - chat_session_messages_v1 (preserved intact for BYOK/local history continuity)

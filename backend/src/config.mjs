@@ -50,6 +50,32 @@ export function loadConfig(env = process.env, overrides = {}) {
     .map((item) => item.trim())
     .filter(Boolean);
 
+  const corsAllowedRaw = overrides.corsAllowedOrigins ?? env.SYPHER_CORS_ALLOWED_ORIGINS ?? '';
+  const corsAllowedOrigins = new Set(
+    corsAllowedRaw
+      .split(',')
+      .map((item) => item.trim().replace(/\/+$/, ''))
+      .filter((item) => {
+        if (!item) return false;
+        try {
+          const parsed = new URL(item);
+          return (parsed.protocol === 'https:' || parsed.protocol === 'http:') && parsed.origin === item;
+        } catch {
+          return false;
+        }
+      }),
+  );
+
+  const pgSslMode = (overrides.pgSslMode ?? env.SYPHER_PG_SSL_MODE ?? 'auto').trim().toLowerCase();
+  if (!['auto', 'disable', 'require', 'verify-full', 'no-verify'].includes(pgSslMode)) {
+    throw new Error(
+      `Invalid SYPHER_PG_SSL_MODE '${pgSslMode}'. Expected one of: auto, disable, require, verify-full, no-verify.`,
+    );
+  }
+  const databaseStatementTimeoutMs =
+    overrides.databaseStatementTimeoutMs ??
+    intEnv(env, 'SYPHER_DATABASE_STATEMENT_TIMEOUT_MS', 30_000, 1000, 300_000);
+
   const anthropicKey = (overrides.anthropicApiKey ?? env.ANTHROPIC_API_KEY ?? '').trim();
   const geminiKey = (overrides.geminiApiKey ?? env.GEMINI_API_KEY ?? '').trim();
   const openaiKey = (overrides.openaiApiKey ?? env.OPENAI_API_KEY ?? '').trim();
@@ -75,10 +101,13 @@ export function loadConfig(env = process.env, overrides = {}) {
     trustProxy: (overrides.trustProxy ?? env.SYPHER_TRUST_PROXY ?? 'false').toLowerCase() === 'true',
     trustProxyHops: overrides.trustProxyHops ?? intEnv(env, 'SYPHER_TRUST_PROXY_HOPS', 1, 1, 10),
     databaseUrl,
+    pgSslMode,
+    databaseStatementTimeoutMs,
     sqlitePath,
     accessTokenSecret,
     abuseHmacSecret,
     ephemeralSecret,
+    corsAllowedOrigins,
     accessTtlSeconds: overrides.accessTtlSeconds ?? intEnv(env, 'SYPHER_ACCESS_TTL_SECONDS', 900, 1, 86400),
     userRefreshTtlSeconds:
       overrides.userRefreshTtlSeconds ?? intEnv(env, 'SYPHER_USER_REFRESH_TTL_SECONDS', 2_592_000, 60, 31_536_000),

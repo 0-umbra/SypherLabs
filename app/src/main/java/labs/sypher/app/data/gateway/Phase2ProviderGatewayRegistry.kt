@@ -142,7 +142,7 @@ class Phase2ProviderGatewayRegistry(
         override suspend fun probeConnection(profile: ProviderConnectionProfile): GatewayProbeResult =
             GatewayProbeResult.GatewayUnavailable(
                 summary = "On-device runtime scheduled for a future release",
-                detail = "Sypher Labs v0.4.0 supports Sypher Cloud, native BYOK cloud APIs, and self-hosted adapters. Local GGUF/NNAPI inference arrives in a future release.",
+                detail = "Sypher Labs v0.5.0 supports Sypher Cloud, native BYOK cloud APIs, and self-hosted adapters. Local GGUF/NNAPI inference arrives in a future release.",
             )
 
         override suspend fun fetchCatalog(profile: ProviderConnectionProfile): ModelCatalogState =
@@ -157,7 +157,7 @@ class Phase2ProviderGatewayRegistry(
         ): Flow<GatewayStreamEvent> = flowOf(
             GatewayStreamEvent.Failed(
                 GatewayFailure.UnsupportedProvider(
-                    "On-device local:// inference is not implemented in v0.4.0 (scheduled for a future release).",
+                    "On-device local:// inference is not implemented in v0.5.0 (scheduled for a future release).",
                 ),
             ),
         )
@@ -220,7 +220,7 @@ class Phase2ProviderGatewayRegistry(
                 title = "Sypher Cloud Managed Gateway",
                 mechanism = "Queries GET /v1/models on the managed Sypher Cloud gateway with Guest or Signed-In session auth.",
                 category = DiscoveryCategory.SYPHER_CLOUD,
-                readinessLabel = "Active · v0.4.0",
+                readinessLabel = "Active · v0.5.0",
             ),
             PlannedCatalogSource(
                 id = "src-anthropic",

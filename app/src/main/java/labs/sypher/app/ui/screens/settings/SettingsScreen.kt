@@ -359,10 +359,10 @@ fun SettingsScreen(
             containerColor = tokens.cardSurface,
             titleContentColor = tokens.primaryText,
             textContentColor = tokens.secondaryText,
-            title = { Text("Sypher Labs v${uiState.appVersionName} · Phase 4") },
+            title = { Text("Sypher Labs v${uiState.appVersionName} · Phase 5") },
             text = {
                 Text(
-                    "Phase 4 introduces Sypher Cloud — a managed server-side AI gateway with Guest " +
+                    "Sypher Labs provides Sypher Cloud — a managed server-side AI gateway with Guest " +
                         "Mode (temporary session-scoped chats) and Signed-In accounts (user-isolated saved " +
                         "conversations, cross-device sync, rename/delete, and safe guest-to-account transfer), " +
                         "while keeping native BYOK Claude, Gemini, and OpenAI-compatible gateways fully operational.\n\n" +

@@ -1,6 +1,6 @@
 import http from 'node:http';
 import { createStore } from './db/createStore.mjs';
-import { HttpError, sendError, sendJson } from './httpHelpers.mjs';
+import { HttpError, sendError, sendJson, setSecurityHeaders } from './httpHelpers.mjs';
 import {
   handleGuestAuth,
   handleLogin,
@@ -48,12 +48,37 @@ export async function createSypherCloudServer(config, { store: injectedStore } =
 
   const server = http.createServer(async (req, res) => {
     try {
+      setSecurityHeaders(res, config, req);
       const method = (req.method ?? 'GET').toUpperCase();
       const url = new URL(req.url ?? '/', 'http://localhost');
       const path = url.pathname;
 
+      if (method === 'OPTIONS') {
+        const origin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+        if (origin && !config.corsAllowedOrigins.has(origin)) {
+          return sendJson(res, 403, {
+            error: {
+              code: 'CORS_ORIGIN_DENIED',
+              message: 'Origin is not permitted by CORS policy.',
+            },
+          });
+        }
+        const headers = origin
+          ? {
+              'Access-Control-Allow-Methods': 'GET, POST, PATCH, DELETE, OPTIONS',
+              'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+              'Access-Control-Max-Age': '600',
+            }
+          : {};
+        for (const [k, v] of Object.entries(headers)) {
+          res.setHeader(k, v);
+        }
+        res.writeHead(204);
+        return res.end();
+      }
+
       if (method === 'GET' && path === '/health') {
-        return handleHealth(req, res, ctx);
+        return await handleHealth(req, res, ctx);
       }
 
       if (method === 'POST' && path === '/v1/auth/guest') {
