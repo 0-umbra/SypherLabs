@@ -572,17 +572,29 @@ class Phase2RepositoriesAndViewModelsTest {
     fun `connections viewmodel clears apiKeyInput when switching to NONE_LOCAL`() = runBlocking {
         val registry = Phase2ProviderGatewayRegistry(vault)
         val connectionsVm = ConnectionsViewModel(connectionRepo, registry, vault, prefsRepo)
-
-        connectionsVm.openNewConnection(ProviderKind.SELF_HOSTED)
-        connectionsVm.updateEditor {
-            it.copy(
-                authScheme = AuthScheme.BEARER_KEYSTORE,
-                apiKeyInput = "sk-temporary",
-            )
+        val collectJob = launch(start = CoroutineStart.UNDISPATCHED) {
+            connectionsVm.uiState.collect {}
         }
-        assertEquals("sk-temporary", connectionsVm.uiState.value.editor?.apiKeyInput)
+        try {
+            connectionsVm.openNewConnection(ProviderKind.SELF_HOSTED)
+            connectionsVm.updateEditor {
+                it.copy(
+                    authScheme = AuthScheme.BEARER_KEYSTORE,
+                    apiKeyInput = "sk-temporary",
+                )
+            }
+            val populated = withTimeout(5_000) {
+                connectionsVm.uiState.first { it.editor?.apiKeyInput == "sk-temporary" }
+            }
+            assertEquals("sk-temporary", populated.editor?.apiKeyInput)
 
-        connectionsVm.updateEditor { it.copy(authScheme = AuthScheme.NONE_LOCAL) }
-        assertEquals("", connectionsVm.uiState.value.editor?.apiKeyInput)
+            connectionsVm.updateEditor { it.copy(authScheme = AuthScheme.NONE_LOCAL) }
+            val cleared = withTimeout(5_000) {
+                connectionsVm.uiState.first { it.editor?.authScheme == AuthScheme.NONE_LOCAL }
+            }
+            assertEquals("", cleared.editor?.apiKeyInput)
+        } finally {
+            collectJob.cancel()
+        }
     }
 }

@@ -295,6 +295,16 @@ object EndpointValidator {
         ) {
             return true
         }
+        if (host.contains(':')) {
+            val rawIpv6 = parseIpv6BytesOrNull(host) ?: return false
+            if (isAlwaysDisallowedIpv6Bytes(rawIpv6)) return true
+            val embeddedOffset = embeddedIpv4Offset(rawIpv6)
+            if (embeddedOffset >= 0 &&
+                (isAlwaysDisallowedIpv4Bytes(rawIpv6, embeddedOffset) || isPrivateOrLocalIpv4Bytes(rawIpv6, embeddedOffset))
+            ) {
+                return true
+            }
+        }
         val literalAddr = parseIpLiteralOrNull(host) ?: return false
         return isAlwaysDisallowedAddress(literalAddr)
     }
@@ -335,8 +345,13 @@ object EndpointValidator {
         if (bytes.size == 16) {
             if (isAlwaysDisallowedIpv6Bytes(bytes)) return true
             val embeddedOffset = embeddedIpv4Offset(bytes)
-            if (embeddedOffset >= 0 && isAlwaysDisallowedIpv4Bytes(bytes, embeddedOffset)) {
-                return true
+            if (embeddedOffset >= 0) {
+                if (isAlwaysDisallowedIpv4Bytes(bytes, embeddedOffset)) return true
+                if ((isNat64Bytes(bytes) || isIpv4CompatibleBytes(bytes)) &&
+                    isPrivateOrLocalIpv4Bytes(bytes, embeddedOffset)
+                ) {
+                    return true
+                }
             }
         }
         return false
@@ -424,6 +439,17 @@ object EndpointValidator {
         return false
     }
 
+    private fun isIpv4CompatibleBytes(bytes: ByteArray): Boolean =
+        (0..11).all { bytes[it].toInt() == 0 } &&
+            ((bytes[12].toInt() != 0) || (bytes[13].toInt() != 0) || (bytes[14].toInt() != 0))
+
+    private fun isNat64Bytes(bytes: ByteArray): Boolean =
+        (bytes[0].toInt() and 0xFF) == 0x00 &&
+            (bytes[1].toInt() and 0xFF) == 0x64 &&
+            (bytes[2].toInt() and 0xFF) == 0xFF &&
+            (bytes[3].toInt() and 0xFF) == 0x9B &&
+            (4..11).all { bytes[it].toInt() == 0 }
+
     /**
      * Detects IPv4-mapped (::ffff:0:0/96), IPv4-compatible (::/96 non-loopback),
      * and well-known NAT64 (64:ff9b::/96) IPv6 addresses, returning the 4-byte IPv4 offset (12),
@@ -434,18 +460,8 @@ object EndpointValidator {
             (bytes[10].toInt() and 0xFF) == 0xFF &&
             (bytes[11].toInt() and 0xFF) == 0xFF
         if (isIpv4Mapped) return 12
-
-        val isIpv4Compatible = (0..11).all { bytes[it].toInt() == 0 } &&
-            ((bytes[12].toInt() != 0) || (bytes[13].toInt() != 0) || (bytes[14].toInt() != 0))
-        if (isIpv4Compatible) return 12
-
-        val isNat64 = (bytes[0].toInt() and 0xFF) == 0x00 &&
-            (bytes[1].toInt() and 0xFF) == 0x64 &&
-            (bytes[2].toInt() and 0xFF) == 0xFF &&
-            (bytes[3].toInt() and 0xFF) == 0x9B &&
-            (4..11).all { bytes[it].toInt() == 0 }
-        if (isNat64) return 12
-
+        if (isIpv4CompatibleBytes(bytes)) return 12
+        if (isNat64Bytes(bytes)) return 12
         return -1
     }
 

@@ -361,6 +361,17 @@ class EndpointValidatorTest {
                 expectedHost = "10.0.2.2",
             ),
         )
+
+        // NAT64: allow DNS64 global IPv4 synthesis while always blocking NAT64 private/loopback/metadata
+        val nat64Public = InetAddress.getByAddress(
+            byteArrayOf(0x00, 0x64, 0xFF.toByte(), 0x9B.toByte(), 0, 0, 0, 0, 0, 0, 0, 0, 93, 184.toByte(), 216.toByte(), 34),
+        )
+        val nat64Loopback = InetAddress.getByAddress(
+            byteArrayOf(0x00, 0x64, 0xFF.toByte(), 0x9B.toByte(), 0, 0, 0, 0, 0, 0, 0, 0, 127, 0, 0, 1),
+        )
+        assertFalse(EndpointValidator.isDisallowedResolvedAddress(nat64Public, allowPrivateOrLocal = false))
+        assertTrue(EndpointValidator.isDisallowedResolvedAddress(nat64Loopback, allowPrivateOrLocal = false))
+        assertTrue(EndpointValidator.isDisallowedResolvedAddress(nat64Loopback, allowPrivateOrLocal = true))
     }
 
     @Test
