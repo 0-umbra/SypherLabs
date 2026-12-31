@@ -27,4 +27,6 @@ data class UserPreferences(
     val compactDensity: Boolean = false,
     val showTechnicalDetails: Boolean = true,
     val completedSteps: Set<OnboardingStepId> = emptySet(),
+    val activeConnectionId: String? = null,
+    val activeModelId: String? = null,
 )

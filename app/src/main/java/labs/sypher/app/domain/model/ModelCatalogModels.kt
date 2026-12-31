@@ -20,9 +20,12 @@ data class ModelDescriptor(
     val id: String,
     val displayName: String,
     val sourceConnectionId: String,
-    val contextWindowTokens: Int?,
-    val supportsStreaming: Boolean,
-    val supportsTools: Boolean,
+    val sourceConnectionName: String = "",
+    val ownedBy: String? = null,
+    val category: DiscoveryCategory = DiscoveryCategory.CLOUD,
+    val contextWindowTokens: Int? = null,
+    val supportsStreaming: Boolean = true,
+    val supportsTools: Boolean = false,
 )
 
 sealed interface ModelCatalogState {
