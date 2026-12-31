@@ -160,6 +160,11 @@ export async function startMockUpstreamServer() {
               inputTokenLimit: 1000000,
             },
             {
+              name: 'models/gemini-2.0-flash-exp-image-generation',
+              displayName: 'Gemini Image Gen',
+              supportedGenerationMethods: ['generateContent'],
+            },
+            {
               name: 'models/gemini-2.5-flash-preview-tts',
               displayName: 'Gemini 2.5 Flash TTS',
               supportedGenerationMethods: ['generateContent'],
@@ -210,6 +215,11 @@ export async function startMockUpstreamServer() {
             { id: 'gpt-4o-mini', owned_by: 'openai' },
             { id: 'gpt-image-1', owned_by: 'openai' },
             { id: 'gpt-4o-realtime-preview', owned_by: 'openai' },
+            { id: 'gpt-3.5-turbo-instruct', owned_by: 'openai' },
+            { id: 'o3-pro', owned_by: 'openai' },
+            { id: 'o3-deep-research', owned_by: 'openai' },
+            { id: 'codex-mini-latest', owned_by: 'openai' },
+            { id: 'computer-use-preview', owned_by: 'openai' },
             { id: 'text-embedding-3-small', owned_by: 'openai' },
           ],
         }),

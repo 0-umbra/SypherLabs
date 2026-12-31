@@ -493,4 +493,33 @@ class SypherWorkspaceCoordinatorTest {
         assertEquals("cloud-model", cloudSel.model.id)
         assertEquals(ModelDescriptor.SYPHER_CLOUD_CONNECTION_ID, cloudSel.model.sourceConnectionId)
     }
+
+    @Test
+    fun `guest session failure preserves upstream and offline errors instead of masking as 401`() = runBlocking {
+        cloudServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                return MockResponse()
+                    .setResponseCode(503)
+                    .setBody("""{"error":{"code":"GATEWAY_STARTING","message":"Sypher Cloud gateway is waking up."}}""")
+            }
+        }
+        val coordinator = createCoordinator()
+        val initialErr = withTimeout(5_000) {
+            coordinator.cloudCatalogState.first { it is CloudCatalogState.Error } as CloudCatalogState.Error
+        }
+        assertTrue(initialErr.message.contains("waking up", ignoreCase = true))
+        assertFalse(initialErr.isOffline)
+
+        // When the endpoint is unreachable / drops connections, offline status is preserved
+        cloudServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                return MockResponse().setSocketPolicy(okhttp3.mockwebserver.SocketPolicy.DISCONNECT_AFTER_REQUEST)
+            }
+        }
+        coordinator.refreshModels(force = true)
+        val offlineErr = withTimeout(5_000) {
+            coordinator.cloudCatalogState.first { it is CloudCatalogState.Error && it.isOffline } as CloudCatalogState.Error
+        }
+        assertTrue(offlineErr.isOffline)
+    }
 }

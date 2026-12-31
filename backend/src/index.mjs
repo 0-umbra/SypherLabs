@@ -17,7 +17,10 @@ console.log(
   } | configuredProviders=${providers.length > 0 ? providers.join(',') : 'none'}`,
 );
 
+let shuttingDown = false;
 const shutdown = async () => {
+  if (shuttingDown) return;
+  shuttingDown = true;
   await app.close();
   process.exit(0);
 };

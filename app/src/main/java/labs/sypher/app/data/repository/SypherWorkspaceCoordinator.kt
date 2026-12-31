@@ -301,14 +301,14 @@ internal class SypherWorkspaceCoordinator(
         }
         val baseUrl = endpointInfo.value.effectiveUrl
             ?: return CloudAuthResult.Success
-        val token = ensureAccessToken(baseUrl)
-        return if (token != null) {
-            refreshModels(force = false)
-            CloudAuthResult.Success
-        } else {
-            CloudAuthResult.Failure(
-                code = "GUEST_INIT_FAILED",
-                message = "Unable to initialize a Sypher Cloud guest session right now.",
+        return when (val tokenOutcome = ensureAccessToken(baseUrl)) {
+            is CloudApiOutcome.Success -> {
+                refreshModels(force = false)
+                CloudAuthResult.Success
+            }
+            is CloudApiOutcome.Error -> CloudAuthResult.Failure(
+                code = tokenOutcome.code,
+                message = tokenOutcome.message,
             )
         }
     }
@@ -903,11 +903,13 @@ internal class SypherWorkspaceCoordinator(
                     "Configure a Sypher Cloud gateway URL or verify a BYOK connection.",
                 )
 
-            val accessToken = ensureAccessToken(baseUrl)
-                ?: return@withLock ChatDispatchResult.ProviderUnavailable(
+            val accessToken = when (val tokenOutcome = ensureAccessToken(baseUrl)) {
+                is CloudApiOutcome.Success -> tokenOutcome.data
+                is CloudApiOutcome.Error -> return@withLock ChatDispatchResult.ProviderUnavailable(
                     "Session Unavailable",
-                    authNoticeState.value ?: "Unable to establish an authenticated Sypher Cloud session.",
+                    tokenOutcome.message,
                 )
+            }
 
             val now = clock()
             val userMsgId = UUID.randomUUID().toString()
@@ -1011,8 +1013,13 @@ internal class SypherWorkspaceCoordinator(
 
             val baseUrl = endpointInfo.value.effectiveUrl
                 ?: return@withLock ChatDispatchResult.ProviderUnavailable("Sypher Cloud Not Configured", "Missing endpoint.")
-            val token = ensureAccessToken(baseUrl)
-                ?: return@withLock ChatDispatchResult.ProviderUnavailable("Session Unavailable", "Authenticate first.")
+            val token = when (val tokenOutcome = ensureAccessToken(baseUrl)) {
+                is CloudApiOutcome.Success -> tokenOutcome.data
+                is CloudApiOutcome.Error -> return@withLock ChatDispatchResult.ProviderUnavailable(
+                    "Session Unavailable",
+                    tokenOutcome.message,
+                )
+            }
 
             if (signedInUserId != null) {
                 signedInMessagesMutable.value = trimmedHistory
@@ -1194,24 +1201,30 @@ internal class SypherWorkspaceCoordinator(
                     }
 
                     if (needsRefreshRetry && !finalized) {
-                        val refreshed = forceRefreshSession(baseUrl)
-                        if (refreshed != null) {
-                            tokenToUse = refreshed
-                            continue
-                        } else {
-                            finalized = true
-                            val failed = ChatMessage(
-                                id = assistantId,
-                                role = ChatRole.ERROR,
-                                content = authNoticeState.value ?: "Session expired. Please sign in again.",
-                                status = ChatMessageStatus.FAILED,
-                                statusLabel = "$modelId · Session Expired",
-                                timestampEpochMs = clock(),
-                                modelId = modelId,
-                                connectionId = ModelDescriptor.SYPHER_CLOUD_CONNECTION_ID,
-                                retryable = false,
-                            )
-                            finalizeStreamMessage(signedInUserIdAtStart, conversationId, failed)
+                        when (val refreshedOutcome = forceRefreshSession(baseUrl)) {
+                            is CloudApiOutcome.Success -> {
+                                tokenToUse = refreshedOutcome.data
+                                continue
+                            }
+                            is CloudApiOutcome.Error -> {
+                                finalized = true
+                                val failed = ChatMessage(
+                                    id = assistantId,
+                                    role = ChatRole.ERROR,
+                                    content = refreshedOutcome.message,
+                                    status = ChatMessageStatus.FAILED,
+                                    statusLabel = if (refreshedOutcome.isAuthFailure) {
+                                        "$modelId · Session Expired"
+                                    } else {
+                                        "$modelId · Interrupted"
+                                    },
+                                    timestampEpochMs = clock(),
+                                    modelId = modelId,
+                                    connectionId = ModelDescriptor.SYPHER_CLOUD_CONNECTION_ID,
+                                    retryable = !refreshedOutcome.isAuthFailure,
+                                )
+                                finalizeStreamMessage(signedInUserIdAtStart, conversationId, failed)
+                            }
                         }
                     }
                     break
@@ -1294,17 +1307,26 @@ internal class SypherWorkspaceCoordinator(
         }
     }
 
-    private suspend fun ensureAccessToken(baseUrl: String): String? = tokenMutex.withLock {
+    private suspend fun ensureAccessToken(baseUrl: String): CloudApiOutcome<String> = tokenMutex.withLock {
         val meta = sessionVault.metadata.first()
         val now = clock()
         if (!meta.sessionId.isNullOrBlank() && meta.accessExpiresAtEpochMs > now + 30_000L) {
             val access = sessionVault.withAccessToken { it }
-            if (!access.isNullOrBlank()) return@withLock access
+            if (!access.isNullOrBlank()) return@withLock CloudApiOutcome.Success(access)
         }
 
         if (sessionVault.hasSealedRefreshToken()) {
-            val refreshed = performRefreshLocked(baseUrl, meta)
-            if (refreshed != null) return@withLock refreshed
+            when (val refreshed = performRefreshLocked(baseUrl, meta)) {
+                is CloudApiOutcome.Success -> return@withLock refreshed
+                is CloudApiOutcome.Error -> {
+                    if (!refreshed.isAuthFailure) {
+                        return@withLock refreshed
+                    }
+                    if (meta.mode == CloudAccessMode.SIGNED_IN && !meta.userId.isNullOrBlank()) {
+                        return@withLock refreshed
+                    }
+                }
+            }
         }
 
         // If Guest mode has no valid session yet, automatically create an authenticated guest session
@@ -1312,16 +1334,27 @@ internal class SypherWorkspaceCoordinator(
             return@withLock createGuestSessionLocked(baseUrl)
         }
 
-        null
+        CloudApiOutcome.Error(
+            httpStatus = 401,
+            code = "SESSION_UNAVAILABLE",
+            message = authNoticeState.value ?: "Your signed-in session expired. Please sign in again.",
+            isAuthFailure = true,
+        )
     }
 
-    private suspend fun forceRefreshSession(baseUrl: String): String? = tokenMutex.withLock {
+    private suspend fun forceRefreshSession(baseUrl: String): CloudApiOutcome<String> = tokenMutex.withLock {
         val meta = sessionVault.metadata.first()
         performRefreshLocked(baseUrl, meta)
     }
 
-    private suspend fun performRefreshLocked(baseUrl: String, meta: CloudSessionMetadata): String? {
-        val refreshToken = sessionVault.withRefreshToken { it } ?: return null
+    private suspend fun performRefreshLocked(baseUrl: String, meta: CloudSessionMetadata): CloudApiOutcome<String> {
+        val refreshToken = sessionVault.withRefreshToken { it }
+            ?: return CloudApiOutcome.Error(
+                httpStatus = 401,
+                code = "SESSION_UNAVAILABLE",
+                message = "No refresh token available. Please sign in again.",
+                isAuthFailure = true,
+            )
         return when (val outcome = apiClient.refresh(baseUrl, refreshToken)) {
             is CloudApiOutcome.Success -> {
                 val dto = outcome.data
@@ -1340,7 +1373,15 @@ internal class SypherWorkspaceCoordinator(
                     refreshToken = dto.refreshToken,
                 )
                 dto.quota?.toDomain()?.let { quotaState.value = it }
-                if (saved) dto.accessToken else null
+                if (saved) {
+                    CloudApiOutcome.Success(dto.accessToken)
+                } else {
+                    CloudApiOutcome.Error(
+                        httpStatus = 0,
+                        code = "KEYSTORE_ERROR",
+                        message = "Failed to seal Sypher Cloud session on device.",
+                    )
+                }
             }
             is CloudApiOutcome.Error -> {
                 if (outcome.isAuthFailure) {
@@ -1358,17 +1399,17 @@ internal class SypherWorkspaceCoordinator(
                         return createGuestSessionLocked(baseUrl)
                     }
                 }
-                null
+                outcome
             }
         }
     }
 
-    private suspend fun createGuestSessionLocked(baseUrl: String): String? {
+    private suspend fun createGuestSessionLocked(baseUrl: String): CloudApiOutcome<String> {
         val installId = sessionVault.getOrCreateInstallId()
         return when (val outcome = apiClient.createGuestSession(baseUrl, installId)) {
             is CloudApiOutcome.Error -> {
                 authNoticeState.value = outcome.message
-                null
+                outcome
             }
             is CloudApiOutcome.Success -> {
                 val dto = outcome.data
@@ -1386,7 +1427,15 @@ internal class SypherWorkspaceCoordinator(
                     refreshToken = dto.refreshToken,
                 )
                 dto.quota?.toDomain()?.let { quotaState.value = it }
-                if (saved) dto.accessToken else null
+                if (saved) {
+                    CloudApiOutcome.Success(dto.accessToken)
+                } else {
+                    CloudApiOutcome.Error(
+                        httpStatus = 0,
+                        code = "KEYSTORE_ERROR",
+                        message = "Failed to seal guest session on device.",
+                    )
+                }
             }
         }
     }
@@ -1395,18 +1444,15 @@ internal class SypherWorkspaceCoordinator(
         baseUrl: String,
         call: suspend (accessToken: String) -> CloudApiOutcome<T>,
     ): CloudApiOutcome<T> {
-        val token = ensureAccessToken(baseUrl)
-            ?: return CloudApiOutcome.Error(
-                httpStatus = 401,
-                code = "SESSION_UNAVAILABLE",
-                message = authNoticeState.value ?: "Unable to obtain a Sypher Cloud session.",
-                isAuthFailure = true,
-            )
+        val token = when (val tokenOutcome = ensureAccessToken(baseUrl)) {
+            is CloudApiOutcome.Success -> tokenOutcome.data
+            is CloudApiOutcome.Error -> return tokenOutcome
+        }
         val first = call(token)
         if (first is CloudApiOutcome.Error && first.isAuthFailure) {
             val refreshed = forceRefreshSession(baseUrl)
-            if (refreshed != null) {
-                return call(refreshed)
+            if (refreshed is CloudApiOutcome.Success) {
+                return call(refreshed.data)
             }
         }
         return first

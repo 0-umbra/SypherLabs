@@ -179,9 +179,20 @@ export async function* streamUpstreamChat({
           });
         }
       }
+      const supportsSystemInstruction = !modelId.toLowerCase().startsWith('gemma-');
+      if (!supportsSystemInstruction && systemChunks.length > 0 && contents.length > 0) {
+        const prefix = systemChunks.join('\n\n');
+        const firstUserIdx = contents.findIndex((c) => c.role === 'user');
+        const targetIdx = firstUserIdx >= 0 ? firstUserIdx : 0;
+        const original = contents[targetIdx].parts[0].text;
+        contents[targetIdx] = {
+          ...contents[targetIdx],
+          parts: [{ text: `${prefix}\n\n${original}` }],
+        };
+      }
       const payload = {
         contents,
-        ...(systemChunks.length > 0
+        ...(supportsSystemInstruction && systemChunks.length > 0
           ? { systemInstruction: { parts: [{ text: systemChunks.join('\n\n') }] } }
           : {}),
       };

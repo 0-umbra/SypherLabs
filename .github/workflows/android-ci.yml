@@ -48,6 +48,8 @@ jobs:
         run: ./gradlew --version --no-daemon
 
       - name: Run unit tests, lint, and debug build
+        env:
+          SYPHER_CLOUD_BASE_URL: ${{ vars.SYPHER_CLOUD_BASE_URL }}
         run: |
           set -o pipefail
           ./gradlew testDebugUnitTest lintDebug assembleDebug --no-daemon --stacktrace 2>&1 | tee gradle-ci.log

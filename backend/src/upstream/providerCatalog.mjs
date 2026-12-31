@@ -86,6 +86,7 @@ async function discoverGeminiModels(cfg) {
         lower.includes('embedding') ||
         lower.includes('aqa') ||
         lower.includes('imagen') ||
+        lower.includes('image-generation') ||
         lower.includes('-tts') ||
         lower.includes('veo')
       ) {
@@ -130,6 +131,16 @@ async function discoverOpenAiModels(cfg) {
       lower.includes('sora') ||
       lower.includes('audio-preview') ||
       lower.includes('search-api') ||
+      lower.includes('deep-research') ||
+      lower.includes('computer-use') ||
+      lower.startsWith('codex-') ||
+      lower.endsWith('-instruct') ||
+      lower === 'o1-pro' ||
+      lower.startsWith('o1-pro-') ||
+      lower === 'o3-pro' ||
+      lower.startsWith('o3-pro-') ||
+      lower === 'gpt-5-pro' ||
+      lower.startsWith('gpt-5-pro-') ||
       lower === 'babbage-002' ||
       lower === 'davinci-002'
     ) {

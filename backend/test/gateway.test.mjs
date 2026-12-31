@@ -1,5 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { loadConfig } from '../src/config.mjs';
+import { streamUpstreamChat } from '../src/upstream/providerRouter.mjs';
 import {
   apiJson,
   collectSseEvents,
@@ -276,6 +278,29 @@ test('health checks verify live database connectivity, discovery filters non-cha
     const gemErr = gemEvents.find((e) => e.event === 'error');
     assert.ok(gemErr);
     assert.equal(gemErr.data.code, 'UPSTREAM_CONTENT_BLOCKED');
+
+    // 6. Gemma models inline system directives into first user turn instead of systemInstruction
+    const gemmaCfg = loadConfig(
+      { NODE_ENV: 'test', SQLITE_PATH: ':memory:' },
+      {
+        accessTokenSecret: 'gemma-test-secret-minimum-32-chars-0123456789',
+        geminiApiKey: 'AIzaFilterTestKey123456',
+        geminiBaseUrl: upstream.baseUrl,
+      },
+    );
+    const beforeCount = upstream.state.geminiRequests.length;
+    for await (const _ev of streamUpstreamChat({
+      provider: 'gemini',
+      modelId: 'gemma-3-27b-it',
+      messages: [{ role: 'user', content: 'Hi Gemma' }],
+      systemDirective: 'Be concise.',
+      config: gemmaCfg,
+    })) {
+      // consume
+    }
+    const gemmaReq = upstream.state.geminiRequests[beforeCount];
+    assert.equal(gemmaReq.body.systemInstruction, undefined);
+    assert.equal(gemmaReq.body.contents[0].parts[0].text, 'Be concise.\n\nHi Gemma');
   } finally {
     await srv.close();
     await upstream.close();

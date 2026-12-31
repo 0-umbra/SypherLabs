@@ -1,4 +1,6 @@
+import org.gradle.api.GradleException
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+import java.net.URI
 
 plugins {
     alias(libs.plugins.android.application)
@@ -25,6 +27,35 @@ android {
             )
             .trim()
             .trimEnd('/')
+        if (configuredCloudUrl.isNotEmpty()) {
+            val parsedUri = runCatching { URI(configuredCloudUrl) }.getOrNull()
+                ?: throw GradleException("Invalid SYPHER_CLOUD_BASE_URL.")
+            val scheme = parsedUri.scheme?.lowercase()
+            val host = parsedUri.host?.lowercase()
+            if (configuredCloudUrl.any { it.isWhitespace() } ||
+                host.isNullOrBlank() ||
+                parsedUri.userInfo != null ||
+                parsedUri.query != null ||
+                parsedUri.fragment != null
+            ) {
+                throw GradleException(
+                    "SYPHER_CLOUD_BASE_URL must be a clean base URL without credentials, query, fragment, or whitespace.",
+                )
+            }
+            val isLoopback = host == "localhost" || host == "127.0.0.1" || host == "10.0.2.2"
+            val isReleaseTask = gradle.startParameter.taskNames.any {
+                it.contains("Release", ignoreCase = true)
+            }
+            if (scheme != "https" && !(scheme == "http" && isLoopback && !isReleaseTask)) {
+                throw GradleException(
+                    if (isReleaseTask) {
+                        "Release builds require an https:// SYPHER_CLOUD_BASE_URL."
+                    } else {
+                        "SYPHER_CLOUD_BASE_URL must use https:// (or http:// only for localhost/127.0.0.1/10.0.2.2 in non-release builds)."
+                    },
+                )
+            }
+        }
         val escapedCloudUrl = configuredCloudUrl
             .replace("\\", "\\\\")
             .replace("\"", "\\\"")
@@ -33,9 +64,52 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
+    val releaseKeystorePath = (
+        (project.findProperty("SYPHER_RELEASE_KEYSTORE_PATH") as String?)
+            ?: System.getenv("SYPHER_RELEASE_KEYSTORE_PATH")
+            ?: ""
+        ).trim()
+    val releaseKeystorePassword = (
+        (project.findProperty("SYPHER_RELEASE_KEYSTORE_PASSWORD") as String?)
+            ?: System.getenv("SYPHER_RELEASE_KEYSTORE_PASSWORD")
+            ?: ""
+        )
+    val releaseKeyAlias = (
+        (project.findProperty("SYPHER_RELEASE_KEY_ALIAS") as String?)
+            ?: System.getenv("SYPHER_RELEASE_KEY_ALIAS")
+            ?: ""
+        ).trim()
+    val releaseKeyPassword = (
+        (project.findProperty("SYPHER_RELEASE_KEY_PASSWORD") as String?)
+            ?: System.getenv("SYPHER_RELEASE_KEY_PASSWORD")
+            ?: ""
+        )
+    val hasReleaseSigning = releaseKeystorePath.isNotEmpty() &&
+        releaseKeystorePassword.isNotEmpty() &&
+        releaseKeyAlias.isNotEmpty() &&
+        releaseKeyPassword.isNotEmpty()
+
+    if (hasReleaseSigning) {
+        val ksFile = file(releaseKeystorePath)
+        if (!ksFile.isFile) {
+            throw GradleException("SYPHER_RELEASE_KEYSTORE_PATH does not point to an existing file.")
+        }
+        signingConfigs {
+            create("release") {
+                storeFile = ksFile
+                storePassword = releaseKeystorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
+            if (hasReleaseSigning) {
+                signingConfig = signingConfigs.getByName("release")
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",

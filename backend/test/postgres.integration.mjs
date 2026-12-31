@@ -53,11 +53,11 @@ async function resetTestDatabaseTables(store) {
   );
 }
 
-test('PostgreSQL migrations and live ping work cleanly and idempotently', async () => {
+test('PostgreSQL migrations and live ping work cleanly, idempotently, and under concurrent boot', async () => {
   assertLivePostgresConfigured();
   const store = new PostgresStore(DATABASE_URL);
   try {
-    await store.migrate();
+    await Promise.all([store.migrate(), store.migrate()]);
     await store.migrate();
     assert.equal(await store.ping(), true);
     const pool = await store.ensurePool();
