@@ -519,6 +519,20 @@ class FoundationConnectionRepository(
         val probeResult = gateway.probeConnection(profileForProbe)
         val now = clock()
 
+        val refreshedCredState = if (
+            probeResult is GatewayProbeResult.Failed &&
+            probeResult.failure is GatewayFailure.CredentialUnavailable &&
+            profileForProbe.authScheme != AuthScheme.NONE_LOCAL
+        ) {
+            when (credentialVault.credentialStatus(profileForProbe.id)) {
+                CredentialRecordStatus.SEALED -> CredentialStorageState.KEYSTORE_SEALED
+                CredentialRecordStatus.INVALIDATED -> CredentialStorageState.KEYSTORE_INVALIDATED
+                CredentialRecordStatus.MISSING -> CredentialStorageState.KEYSTORE_PENDING
+            }
+        } else {
+            currentCredState
+        }
+
         store.updateIfPresent(id) { latest ->
             when (probeResult) {
                 is GatewayProbeResult.Verified -> latest.copy(
@@ -535,29 +549,18 @@ class FoundationConnectionRepository(
                         model.copy(sourceConnectionName = latest.displayName)
                     },
                 )
-                is GatewayProbeResult.Failed -> {
-                    val refreshedCredState = if (probeResult.failure is GatewayFailure.CredentialUnavailable) {
-                        when (credentialVault.credentialStatus(latest.id)) {
-                            CredentialRecordStatus.SEALED -> CredentialStorageState.KEYSTORE_SEALED
-                            CredentialRecordStatus.INVALIDATED -> CredentialStorageState.KEYSTORE_INVALIDATED
-                            CredentialRecordStatus.MISSING -> CredentialStorageState.KEYSTORE_PENDING
-                        }
-                    } else {
-                        currentCredState
-                    }
-                    latest.copy(
-                        credentialState = refreshedCredState,
-                        status = ConnectionStatus.PROBE_FAILED,
-                        lastProbeInfo = LastProbeInfo(
-                            probedAtEpochMs = now,
-                            succeeded = false,
-                            latencyMs = probeResult.latencyMs,
-                            discoveredModelCount = null,
-                            summary = probeResult.failure.userMessage,
-                        ),
-                        discoveredModels = emptyList(),
-                    )
-                }
+                is GatewayProbeResult.Failed -> latest.copy(
+                    credentialState = refreshedCredState,
+                    status = ConnectionStatus.PROBE_FAILED,
+                    lastProbeInfo = LastProbeInfo(
+                        probedAtEpochMs = now,
+                        succeeded = false,
+                        latencyMs = probeResult.latencyMs,
+                        discoveredModelCount = null,
+                        summary = probeResult.failure.userMessage,
+                    ),
+                    discoveredModels = emptyList(),
+                )
                 is GatewayProbeResult.ValidationFailed -> latest.copy(
                     credentialState = currentCredState,
                     status = ConnectionStatus.INVALID_CONFIGURATION,

@@ -239,7 +239,7 @@ class OpenAiCompatibleGateway(
             emit(GatewayStreamEvent.Failed(mapThrowableFailure(error)))
         } finally {
             jobHandle.dispose()
-            response?.closeQuietly()
+            runCatching { response?.close() }
         }
     }.flowOn(ioDispatcher)
 
@@ -312,7 +312,7 @@ class OpenAiCompatibleGateway(
             currentCoroutineContext().ensureActive()
             GatewayChatResponse.Failed(mapThrowableFailure(error))
         } finally {
-            response?.closeQuietly()
+            runCatching { response?.close() }
         }
     }
 
@@ -401,7 +401,7 @@ class OpenAiCompatibleGateway(
                     }
                     delay(250)
                 } finally {
-                    response?.closeQuietly()
+                    runCatching { response?.close() }
                 }
             }
             ModelsOutcome.Failed(
@@ -696,7 +696,7 @@ class OpenAiCompatibleGateway(
                         if (continuation.isActive) {
                             continuation.resume(response)
                         } else {
-                            response.closeQuietly()
+                            runCatching { response.close() }
                         }
                     }
                 },
