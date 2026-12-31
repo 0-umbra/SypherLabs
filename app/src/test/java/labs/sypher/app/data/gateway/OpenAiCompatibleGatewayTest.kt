@@ -275,8 +275,9 @@ class OpenAiCompatibleGatewayTest {
         val dns = SsrfGuardedDns(
             expectedHost = "api.remote.example",
             allowPrivateOrLocal = false,
-            delegate = Dns {
-                listOf(InetAddress.getByAddress("api.remote.example", byteArrayOf(127, 0, 0, 1)))
+            delegate = object : Dns {
+                override fun lookup(hostname: String): List<InetAddress> =
+                    listOf(InetAddress.getByAddress("api.remote.example", byteArrayOf(127, 0, 0, 1)))
             },
         )
         dns.lookup("api.remote.example")
@@ -287,7 +288,10 @@ class OpenAiCompatibleGatewayTest {
         val dns = SsrfGuardedDns(
             expectedHost = "api.remote.example",
             allowPrivateOrLocal = false,
-            delegate = Dns { listOf(InetAddress.getByAddress(byteArrayOf(93, 184.toByte(), 216.toByte(), 34))) },
+            delegate = object : Dns {
+                override fun lookup(hostname: String): List<InetAddress> =
+                    listOf(InetAddress.getByAddress(byteArrayOf(93, 184.toByte(), 216.toByte(), 34)))
+            },
         )
         dns.lookup("other.attacker.example")
     }
