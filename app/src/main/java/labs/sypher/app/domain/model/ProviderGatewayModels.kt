@@ -77,6 +77,7 @@ enum class EndpointClassification(
     val isPrivateOrLocal: Boolean,
 ) {
     HTTPS_REMOTE(isCleartextHttp = false, isLoopback = false, isPrivateOrLocal = false),
+    HTTPS_LOOPBACK(isCleartextHttp = false, isLoopback = true, isPrivateOrLocal = true),
     HTTPS_LOCAL_OR_LAN(isCleartextHttp = false, isLoopback = false, isPrivateOrLocal = true),
     HTTP_LOOPBACK(isCleartextHttp = true, isLoopback = true, isPrivateOrLocal = true),
     HTTP_PRIVATE_LAN(isCleartextHttp = true, isLoopback = false, isPrivateOrLocal = true),

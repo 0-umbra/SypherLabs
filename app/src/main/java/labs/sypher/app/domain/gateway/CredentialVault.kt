@@ -38,6 +38,11 @@ interface CredentialVault {
 
     suspend fun storeCredential(connectionId: String, secret: CharArray): CredentialVaultResult
 
+    /**
+     * Authenticates the stored ciphertext, IV, GCM authentication tag, and [connectionId] AAD
+     * against Android Keystore without returning or logging any secret material.
+     * Returns [CredentialRecordStatus.SEALED] only when integrity verification succeeds.
+     */
     suspend fun credentialStatus(connectionId: String): CredentialRecordStatus
 
     suspend fun hasCredential(connectionId: String): Boolean

@@ -265,6 +265,7 @@ object EndpointValidator {
             lowerScheme == "http" && loopback -> EndpointClassification.HTTP_LOOPBACK
             lowerScheme == "http" && localOrPrivate -> EndpointClassification.HTTP_PRIVATE_LAN
             lowerScheme == "http" -> EndpointClassification.HTTPS_REMOTE
+            loopback -> EndpointClassification.HTTPS_LOOPBACK
             localOrPrivate -> EndpointClassification.HTTPS_LOCAL_OR_LAN
             else -> EndpointClassification.HTTPS_REMOTE
         }

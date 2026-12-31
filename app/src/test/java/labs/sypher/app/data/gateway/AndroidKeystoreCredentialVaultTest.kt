@@ -105,7 +105,7 @@ class AndroidKeystoreCredentialVaultTest {
     }
 
     @Test
-    fun `binds aad to connection id so transplanted ciphertext fails integrity check`() = runTest {
+    fun `binds aad to connection id so transplanted ciphertext fails integrity check and status`() = runTest {
         val dispatcher = UnconfinedTestDispatcher(testScheduler)
         val store = InMemoryEncryptedCredentialStore()
         val keyProvider = FakeKeyMaterialProvider()
@@ -119,12 +119,14 @@ class AndroidKeystoreCredentialVaultTest {
         val record = store.readRecord("conn-1")!!
         store.writeRecord("conn-2", record)
 
+        assertEquals(CredentialRecordStatus.INVALIDATED, vault.credentialStatus("conn-2"))
+        assertFalse(vault.hasCredential("conn-2"))
         val useResult = vault.withCredential("conn-2") { String(it) }
         assertTrue(useResult is CredentialUseResult.Invalidated)
     }
 
     @Test
-    fun `tampered ciphertext or truncated gcm payload fails closed as invalidated`() = runTest {
+    fun `tampered ciphertext gcm tag iv or truncated payload fails closed in status and read`() = runTest {
         val dispatcher = UnconfinedTestDispatcher(testScheduler)
         val store = InMemoryEncryptedCredentialStore()
         val vault = AndroidKeystoreCredentialVault(
@@ -135,16 +137,40 @@ class AndroidKeystoreCredentialVaultTest {
 
         vault.storeCredential("conn-1", "sk-authentic".toCharArray())
         val original = store.readRecord("conn-1")!!
-        val bytes = Base64.getDecoder().decode(original.ciphertextBase64)
-        bytes[0] = (bytes[0].toInt() xor 0xFF).toByte()
+        assertEquals(CredentialRecordStatus.SEALED, vault.credentialStatus("conn-1"))
+
+        // 1. Tamper first ciphertext byte
+        val tamperedBody = Base64.getDecoder().decode(original.ciphertextBase64)
+        tamperedBody[0] = (tamperedBody[0].toInt() xor 0xFF).toByte()
         store.writeRecord(
             "conn-1",
-            original.copy(ciphertextBase64 = Base64.getEncoder().encodeToString(bytes)),
+            original.copy(ciphertextBase64 = Base64.getEncoder().encodeToString(tamperedBody)),
         )
-
+        assertEquals(CredentialRecordStatus.INVALIDATED, vault.credentialStatus("conn-1"))
+        assertFalse(vault.hasCredential("conn-1"))
         assertTrue(vault.withCredential("conn-1") { String(it) } is CredentialUseResult.Invalidated)
 
-        // Truncated ciphertext (< GCM tag size) also fails status + read checks
+        // 2. Tamper GCM authentication tag byte (last byte)
+        val tamperedTag = Base64.getDecoder().decode(original.ciphertextBase64)
+        tamperedTag[tamperedTag.lastIndex] = (tamperedTag[tamperedTag.lastIndex].toInt() xor 0x01).toByte()
+        store.writeRecord(
+            "conn-1",
+            original.copy(ciphertextBase64 = Base64.getEncoder().encodeToString(tamperedTag)),
+        )
+        assertEquals(CredentialRecordStatus.INVALIDATED, vault.credentialStatus("conn-1"))
+        assertTrue(vault.withCredential("conn-1") { String(it) } is CredentialUseResult.Invalidated)
+
+        // 3. Tamper IV byte
+        val tamperedIv = Base64.getDecoder().decode(original.ivBase64)
+        tamperedIv[0] = (tamperedIv[0].toInt() xor 0xFF).toByte()
+        store.writeRecord(
+            "conn-1",
+            original.copy(ivBase64 = Base64.getEncoder().encodeToString(tamperedIv)),
+        )
+        assertEquals(CredentialRecordStatus.INVALIDATED, vault.credentialStatus("conn-1"))
+        assertTrue(vault.withCredential("conn-1") { String(it) } is CredentialUseResult.Invalidated)
+
+        // 4. Truncated ciphertext (< GCM tag size) also fails status + read checks
         store.writeRecord(
             "conn-1",
             original.copy(ciphertextBase64 = Base64.getEncoder().encodeToString(byteArrayOf(1, 2, 3))),

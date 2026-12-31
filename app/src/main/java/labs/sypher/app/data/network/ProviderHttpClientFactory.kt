@@ -1,5 +1,6 @@
 package labs.sypher.app.data.network
 
+import labs.sypher.app.domain.gateway.EndpointValidator
 import okhttp3.ConnectionSpec
 import okhttp3.Dns
 import okhttp3.OkHttpClient
@@ -20,32 +21,35 @@ class ProviderHttpClientFactory(
         configuredHost: String,
         allowPrivateOrLocal: Boolean,
         loopbackOnly: Boolean = false,
-        allowCleartext: Boolean = loopbackOnly,
+        allowCleartext: Boolean = false,
         callTimeoutSeconds: Long? = null,
-    ): OkHttpClient = baseClient.newBuilder()
-        .dns(
-            SsrfGuardedDns(
-                expectedHost = configuredHost,
-                allowPrivateOrLocal = allowPrivateOrLocal,
-                loopbackOnly = loopbackOnly,
-                delegate = dnsDelegate,
-            ),
-        )
-        .connectionSpecs(
-            if (allowCleartext) {
-                listOf(ConnectionSpec.CLEARTEXT)
-            } else {
-                listOf(ConnectionSpec.MODERN_TLS)
-            },
-        )
-        .followRedirects(false)
-        .followSslRedirects(false)
-        .apply {
-            if (callTimeoutSeconds != null) {
-                callTimeout(callTimeoutSeconds, TimeUnit.SECONDS)
+    ): OkHttpClient {
+        val effectiveLoopbackOnly = loopbackOnly || EndpointValidator.isLoopbackHost(configuredHost)
+        return baseClient.newBuilder()
+            .dns(
+                SsrfGuardedDns(
+                    expectedHost = configuredHost,
+                    allowPrivateOrLocal = allowPrivateOrLocal,
+                    loopbackOnly = effectiveLoopbackOnly,
+                    delegate = dnsDelegate,
+                ),
+            )
+            .connectionSpecs(
+                if (allowCleartext) {
+                    listOf(ConnectionSpec.CLEARTEXT)
+                } else {
+                    listOf(ConnectionSpec.MODERN_TLS)
+                },
+            )
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .apply {
+                if (callTimeoutSeconds != null) {
+                    callTimeout(callTimeoutSeconds, TimeUnit.SECONDS)
+                }
             }
-        }
-        .build()
+            .build()
+    }
 
     companion object {
         fun defaultBaseClient(): OkHttpClient = OkHttpClient.Builder()

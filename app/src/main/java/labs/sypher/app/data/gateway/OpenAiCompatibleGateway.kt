@@ -167,7 +167,7 @@ class OpenAiCompatibleGateway(
         val client = clientFactory.clientForEndpoint(
             configuredHost = prepared.host,
             allowPrivateOrLocal = prepared.classification.isPrivateOrLocal,
-            loopbackOnly = prepared.classification == EndpointClassification.HTTP_LOOPBACK,
+            loopbackOnly = prepared.classification.isLoopback,
             allowCleartext = prepared.classification.isCleartextHttp,
             callTimeoutSeconds = null,
         )
@@ -326,7 +326,7 @@ class OpenAiCompatibleGateway(
         val client = clientFactory.clientForEndpoint(
             configuredHost = prepared.host,
             allowPrivateOrLocal = prepared.classification.isPrivateOrLocal,
-            loopbackOnly = prepared.classification == EndpointClassification.HTTP_LOOPBACK,
+            loopbackOnly = prepared.classification.isLoopback,
             allowCleartext = prepared.classification.isCleartextHttp,
             callTimeoutSeconds = 60L,
         )
@@ -428,7 +428,7 @@ class OpenAiCompatibleGateway(
             val client = clientFactory.clientForEndpoint(
                 configuredHost = prepared.host,
                 allowPrivateOrLocal = prepared.classification.isPrivateOrLocal,
-                loopbackOnly = prepared.classification == EndpointClassification.HTTP_LOOPBACK,
+                loopbackOnly = prepared.classification.isLoopback,
                 allowCleartext = prepared.classification.isCleartextHttp,
                 callTimeoutSeconds = 20L,
             )

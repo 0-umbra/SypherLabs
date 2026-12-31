@@ -110,6 +110,30 @@ class EndpointValidatorTest {
         assertTrue(result is EndpointValidationResult.Valid)
         val valid = result as EndpointValidationResult.Valid
         assertEquals(EndpointClassification.HTTPS_LOCAL_OR_LAN, valid.classification)
+        assertFalse(valid.classification.isLoopback)
+        assertTrue(valid.classification.isPrivateOrLocal)
+        assertFalse(valid.classification.isCleartextHttp)
+    }
+
+    @Test
+    fun `https loopback endpoints classify as HTTPS_LOOPBACK with loopbackOnly protection`() {
+        for (host in listOf("localhost", "127.0.0.1", "10.0.2.2", "[::1]")) {
+            val result = EndpointValidator.validate(
+                ProviderConnectionDraft(
+                    displayName = "HTTPS Loopback",
+                    kind = ProviderKind.SELF_HOSTED,
+                    baseUrl = "https://$host:8443/v1",
+                    authScheme = AuthScheme.BEARER_KEYSTORE,
+                ),
+            )
+            assertTrue("Expected https://$host to validate", result is EndpointValidationResult.Valid)
+            val valid = result as EndpointValidationResult.Valid
+            assertEquals(EndpointClassification.HTTPS_LOOPBACK, valid.classification)
+            assertTrue(valid.classification.isLoopback)
+            assertTrue(valid.classification.isPrivateOrLocal)
+            assertFalse(valid.classification.isCleartextHttp)
+            assertTrue(valid.warnings.isEmpty())
+        }
     }
 
     @Test
@@ -328,10 +352,19 @@ class EndpointValidatorTest {
         assertFalse(EndpointValidator.isDisallowedResolvedAddress(privateLan, allowPrivateOrLocal = true))
         assertFalse(EndpointValidator.isDisallowedResolvedAddress(publicIp, allowPrivateOrLocal = false))
 
-        // loopbackOnly mode blocks private LAN & public IPs even if DNS returns them for localhost
+        // loopbackOnly mode blocks private LAN & public IPs even if DNS returns them for localhost/127.0.0.1
+        val ipv6Loopback = InetAddress.getByName("::1")
         assertFalse(
             EndpointValidator.isDisallowedResolvedAddress(
                 address = loopback,
+                allowPrivateOrLocal = true,
+                loopbackOnly = true,
+                expectedHost = "localhost",
+            ),
+        )
+        assertFalse(
+            EndpointValidator.isDisallowedResolvedAddress(
+                address = ipv6Loopback,
                 allowPrivateOrLocal = true,
                 loopbackOnly = true,
                 expectedHost = "localhost",
@@ -355,7 +388,39 @@ class EndpointValidatorTest {
         )
         assertFalse(
             EndpointValidator.isDisallowedResolvedAddress(
+                address = loopback,
+                allowPrivateOrLocal = true,
+                loopbackOnly = true,
+                expectedHost = "127.0.0.1",
+            ),
+        )
+        assertTrue(
+            EndpointValidator.isDisallowedResolvedAddress(
+                address = privateLan,
+                allowPrivateOrLocal = true,
+                loopbackOnly = true,
+                expectedHost = "127.0.0.1",
+            ),
+        )
+        assertFalse(
+            EndpointValidator.isDisallowedResolvedAddress(
                 address = emulatorHost,
+                allowPrivateOrLocal = true,
+                loopbackOnly = true,
+                expectedHost = "10.0.2.2",
+            ),
+        )
+        assertTrue(
+            EndpointValidator.isDisallowedResolvedAddress(
+                address = loopback,
+                allowPrivateOrLocal = true,
+                loopbackOnly = true,
+                expectedHost = "10.0.2.2",
+            ),
+        )
+        assertTrue(
+            EndpointValidator.isDisallowedResolvedAddress(
+                address = privateLan,
                 allowPrivateOrLocal = true,
                 loopbackOnly = true,
                 expectedHost = "10.0.2.2",

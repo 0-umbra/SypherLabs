@@ -44,6 +44,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import java.net.InetAddress
+import java.net.ServerSocket
 import java.util.concurrent.TimeUnit
 
 class OpenAiCompatibleGatewayTest {
@@ -728,5 +729,259 @@ class OpenAiCompatibleGatewayTest {
         val failure = (result as GatewayProbeResult.Failed).failure
         assertTrue(failure is GatewayFailure.CredentialUnavailable)
         assertEquals(0, server.requestCount)
+    }
+
+    private fun gatewayWithDns(dns: Dns): OpenAiCompatibleGateway = OpenAiCompatibleGateway(
+        descriptor = testDescriptor,
+        credentialVault = fakeVault,
+        clientFactory = ProviderHttpClientFactory(
+            baseClient = OkHttpClient.Builder()
+                .connectTimeout(1, TimeUnit.SECONDS)
+                .readTimeout(1, TimeUnit.SECONDS)
+                .followRedirects(false)
+                .followSslRedirects(false)
+                .build(),
+            dnsDelegate = dns,
+        ),
+    )
+
+    private fun allocateClosedLocalhostPort(): Int {
+        val socket = ServerSocket(0, 1, InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1)))
+        return socket.use { it.localPort }
+    }
+
+    @Test
+    fun `https localhost resolving to loopback passes ssrf guard and enforces MODERN_TLS`() = runBlocking {
+        val closedPort = allocateClosedLocalhostPort()
+        fakeVault.storeCredential("conn-https-local", "sk-local-tls".toCharArray())
+        val loopbackIps = listOf(
+            InetAddress.getByAddress("localhost", byteArrayOf(127, 0, 0, 1)),
+            InetAddress.getByName("::1"),
+        )
+        val dns = object : Dns {
+            override fun lookup(hostname: String): List<InetAddress> = loopbackIps
+        }
+        val tlsGateway = gatewayWithDns(dns)
+        val profile = testProfile(
+            id = "conn-https-local",
+            baseUrl = "https://localhost:$closedPort/v1",
+        )
+
+        val factory = ProviderHttpClientFactory(dnsDelegate = dns)
+        val client = factory.clientForEndpoint(
+            configuredHost = "localhost",
+            allowPrivateOrLocal = true,
+            loopbackOnly = true,
+            allowCleartext = false,
+        )
+        assertEquals(listOf(ConnectionSpec.MODERN_TLS), client.connectionSpecs)
+        assertEquals(loopbackIps, client.dns.lookup("localhost"))
+
+        // Proceeds past DNS SSRF check into socket connect (ConnectException -> Network), never SecurityBlocked
+        val probe = tlsGateway.probeConnection(profile)
+        assertTrue(probe is GatewayProbeResult.Failed)
+        assertTrue((probe as GatewayProbeResult.Failed).failure is GatewayFailure.Network)
+    }
+
+    @Test
+    fun `https localhost resolving to private lan address is blocked across probe and stream`() = runBlocking {
+        fakeVault.storeCredential("conn-https-lan-rebind", "sk-secret".toCharArray())
+        val dns = object : Dns {
+            override fun lookup(hostname: String): List<InetAddress> =
+                listOf(InetAddress.getByAddress("localhost", byteArrayOf(192.toByte(), 168.toByte(), 1, 50)))
+        }
+        val tlsGateway = gatewayWithDns(dns)
+        val profile = testProfile(
+            id = "conn-https-lan-rebind",
+            baseUrl = "https://localhost:8443/v1",
+        )
+
+        val probe = tlsGateway.probeConnection(profile)
+        assertTrue(probe is GatewayProbeResult.Failed)
+        val probeFailure = (probe as GatewayProbeResult.Failed).failure
+        assertTrue(probeFailure is GatewayFailure.SecurityBlocked)
+        assertTrue(probeFailure.userMessage.contains("SSRF protection"))
+
+        val events = tlsGateway.streamCompletion(
+            profile,
+            GatewayChatRequest(
+                requestId = "req-rebind-lan",
+                modelId = "gpt-4o-mini",
+                messages = listOf(GatewayChatMessage(GatewayMessageRole.USER, "Ping")),
+            ),
+        ).toList()
+        val streamFailed = events.single() as GatewayStreamEvent.Failed
+        assertTrue(streamFailed.failure is GatewayFailure.SecurityBlocked)
+    }
+
+    @Test
+    fun `https localhost resolving to public address is blocked across probe and completion`() = runBlocking {
+        fakeVault.storeCredential("conn-https-pub-rebind", "sk-secret".toCharArray())
+        val dns = object : Dns {
+            override fun lookup(hostname: String): List<InetAddress> =
+                listOf(InetAddress.getByAddress("localhost", byteArrayOf(93, 184.toByte(), 216.toByte(), 34)))
+        }
+        val tlsGateway = gatewayWithDns(dns)
+        val profile = testProfile(
+            id = "conn-https-pub-rebind",
+            baseUrl = "https://localhost:8443/v1",
+        )
+
+        val probe = tlsGateway.probeConnection(profile)
+        assertTrue(probe is GatewayProbeResult.Failed)
+        val probeFailure = (probe as GatewayProbeResult.Failed).failure
+        assertTrue(probeFailure is GatewayFailure.SecurityBlocked)
+        assertTrue(probeFailure.userMessage.contains("SSRF protection"))
+
+        val response = tlsGateway.sendCompletion(
+            profile,
+            GatewayChatRequest(
+                requestId = "req-rebind-pub",
+                modelId = "gpt-4o-mini",
+                messages = listOf(GatewayChatMessage(GatewayMessageRole.USER, "Ping")),
+                stream = false,
+            ),
+        )
+        assertTrue(response is GatewayChatResponse.Failed)
+        assertTrue((response as GatewayChatResponse.Failed).failure is GatewayFailure.SecurityBlocked)
+    }
+
+    @Test
+    fun `https 127_0_0_1 enforces loopbackOnly dns pinning and MODERN_TLS`() = runBlocking {
+        val closedPort = allocateClosedLocalhostPort()
+        fakeVault.storeCredential("conn-https-127", "sk-127".toCharArray())
+        val loopbackOnlyDns = object : Dns {
+            override fun lookup(hostname: String): List<InetAddress> =
+                listOf(InetAddress.getByAddress("127.0.0.1", byteArrayOf(127, 0, 0, 1)))
+        }
+        val okGateway = gatewayWithDns(loopbackOnlyDns)
+        val profile = testProfile(
+            id = "conn-https-127",
+            baseUrl = "https://127.0.0.1:$closedPort/v1",
+        )
+
+        val client = ProviderHttpClientFactory(dnsDelegate = loopbackOnlyDns).clientForEndpoint(
+            configuredHost = "127.0.0.1",
+            allowPrivateOrLocal = true,
+            loopbackOnly = false, // Verify defense-in-depth fallback inside client factory
+            allowCleartext = false,
+        )
+        assertEquals(listOf(ConnectionSpec.MODERN_TLS), client.connectionSpecs)
+        assertEquals(1, client.dns.lookup("127.0.0.1").size)
+
+        val allowedProbe = okGateway.probeConnection(profile)
+        assertTrue(allowedProbe is GatewayProbeResult.Failed)
+        assertTrue((allowedProbe as GatewayProbeResult.Failed).failure is GatewayFailure.Network)
+
+        // Spoofed DNS returning private LAN for 127.0.0.1 must still be blocked
+        val hijackedGateway = gatewayWithDns(
+            object : Dns {
+                override fun lookup(hostname: String): List<InetAddress> =
+                    listOf(InetAddress.getByAddress("127.0.0.1", byteArrayOf(10, 0, 0, 15)))
+            },
+        )
+        val blockedProbe = hijackedGateway.probeConnection(profile)
+        assertTrue(blockedProbe is GatewayProbeResult.Failed)
+        assertTrue((blockedProbe as GatewayProbeResult.Failed).failure is GatewayFailure.SecurityBlocked)
+    }
+
+    @Test
+    fun `https 10_0_2_2 preserves emulator host bridge and blocks non-bridge addresses`() = runBlocking {
+        fakeVault.storeCredential("conn-https-emu", "sk-emu".toCharArray())
+        val emuIp = InetAddress.getByAddress("10.0.2.2", byteArrayOf(10, 0, 2, 2))
+        val emuDns = object : Dns {
+            override fun lookup(hostname: String): List<InetAddress> = listOf(emuIp)
+        }
+        val factory = ProviderHttpClientFactory(dnsDelegate = emuDns)
+        val client = factory.clientForEndpoint(
+            configuredHost = "10.0.2.2",
+            allowPrivateOrLocal = true,
+            loopbackOnly = false, // Verify defense-in-depth fallback inside client factory
+            allowCleartext = false,
+        )
+        assertEquals(listOf(ConnectionSpec.MODERN_TLS), client.connectionSpecs)
+        assertEquals(listOf(emuIp), client.dns.lookup("10.0.2.2"))
+
+        // Spoofed DNS returning 127.0.0.1, private LAN, or public IP for https://10.0.2.2 must be blocked
+        for (badIp in listOf(
+            InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1)),
+            InetAddress.getByAddress(byteArrayOf(192.toByte(), 168.toByte(), 1, 10)),
+            InetAddress.getByAddress(byteArrayOf(93, 184.toByte(), 216.toByte(), 34)),
+        )) {
+            val badGateway = gatewayWithDns(
+                object : Dns {
+                    override fun lookup(hostname: String): List<InetAddress> = listOf(badIp)
+                },
+            )
+            val probe = badGateway.probeConnection(
+                testProfile(
+                    id = "conn-https-emu",
+                    baseUrl = "https://10.0.2.2:8443/v1",
+                ),
+            )
+            assertTrue(probe is GatewayProbeResult.Failed)
+            assertTrue((probe as GatewayProbeResult.Failed).failure is GatewayFailure.SecurityBlocked)
+        }
+    }
+
+    @Test
+    fun `legitimate https private lan endpoints pass ssrf guard while blocking metadata`() = runBlocking {
+        val closedPort = allocateClosedLocalhostPort()
+        fakeVault.storeCredential("conn-https-lan", "sk-lan".toCharArray())
+        val lanIp = InetAddress.getByAddress("ollama.local", byteArrayOf(192.toByte(), 168.toByte(), 1, 42))
+        val lanDns = object : Dns {
+            override fun lookup(hostname: String): List<InetAddress> = listOf(lanIp)
+        }
+        val factory = ProviderHttpClientFactory(dnsDelegate = lanDns)
+        val mdnsClient = factory.clientForEndpoint(
+            configuredHost = "ollama.local",
+            allowPrivateOrLocal = true,
+            loopbackOnly = false,
+            allowCleartext = false,
+        )
+        assertEquals(listOf(ConnectionSpec.MODERN_TLS), mdnsClient.connectionSpecs)
+        assertEquals(listOf(lanIp), mdnsClient.dns.lookup("ollama.local"))
+
+        val literalLanClient = factory.clientForEndpoint(
+            configuredHost = "192.168.1.42",
+            allowPrivateOrLocal = true,
+            loopbackOnly = false,
+            allowCleartext = false,
+        )
+        assertEquals(listOf(ConnectionSpec.MODERN_TLS), literalLanClient.connectionSpecs)
+        assertEquals(listOf(lanIp), literalLanClient.dns.lookup("192.168.1.42"))
+
+        // Through OpenAiCompatibleGateway, a private-LAN HTTPS endpoint passes DNS validation
+        // (verified using a closed local socket via DNS override so connect proceeds without SSRF block)
+        val lanProceedsGateway = gatewayWithDns(
+            object : Dns {
+                override fun lookup(hostname: String): List<InetAddress> =
+                    listOf(InetAddress.getByAddress(hostname, byteArrayOf(127, 0, 0, 1)))
+            },
+        )
+        val allowedProbe = lanProceedsGateway.probeConnection(
+            testProfile(
+                id = "conn-https-lan",
+                baseUrl = "https://ollama.local:$closedPort/v1",
+            ).copy(kind = ProviderKind.SELF_HOSTED),
+        )
+        assertTrue(allowedProbe is GatewayProbeResult.Failed)
+        assertTrue((allowedProbe as GatewayProbeResult.Failed).failure is GatewayFailure.Network)
+
+        // Link-local metadata remains blocked even for private-LAN HTTPS endpoints
+        val metadataGateway = gatewayWithDns(
+            object : Dns {
+                override fun lookup(hostname: String): List<InetAddress> =
+                    listOf(InetAddress.getByAddress(hostname, byteArrayOf(169.toByte(), 254.toByte(), 169.toByte(), 254.toByte())))
+            },
+        )
+        val blockedMetadata = metadataGateway.probeConnection(
+            testProfile(
+                id = "conn-https-lan",
+                baseUrl = "https://ollama.local:8443/v1",
+            ).copy(kind = ProviderKind.SELF_HOSTED),
+        )
+        assertTrue(blockedMetadata is GatewayProbeResult.Failed)
+        assertTrue((blockedMetadata as GatewayProbeResult.Failed).failure is GatewayFailure.SecurityBlocked)
     }
 }

@@ -246,6 +246,7 @@ class AndroidKeystoreCredentialVault(
             if (record.ivBase64.isBlank() || record.ciphertextBase64.isBlank()) {
                 return@withContext CredentialRecordStatus.INVALIDATED
             }
+            var plaintextBytes: ByteArray? = null
             try {
                 val key = keyProvider.getExistingKey(masterKeyAlias)
                     ?: return@withContext CredentialRecordStatus.INVALIDATED
@@ -254,10 +255,19 @@ class AndroidKeystoreCredentialVault(
                 if (iv.size < MIN_GCM_IV_BYTES || ciphertext.size <= GCM_TAG_BYTES) {
                     return@withContext CredentialRecordStatus.INVALIDATED
                 }
-                // Verify GCM cipher initialization against key validity without exposing plaintext.
+                // Authenticate GCM ciphertext, tag, IV, and connectionId AAD against Keystore key
+                // without converting to CharArray/String and immediately wiping the transient bytes.
                 val cipher = Cipher.getInstance(AES_GCM_TRANSFORMATION)
                 cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, iv))
-                CredentialRecordStatus.SEALED
+                cipher.updateAAD(connectionId.toByteArray(StandardCharsets.UTF_8))
+                plaintextBytes = cipher.doFinal(ciphertext)
+                if (plaintextBytes.isEmpty()) {
+                    CredentialRecordStatus.INVALIDATED
+                } else {
+                    CredentialRecordStatus.SEALED
+                }
+            } catch (_: AEADBadTagException) {
+                CredentialRecordStatus.INVALIDATED
             } catch (_: KeyPermanentlyInvalidatedException) {
                 CredentialRecordStatus.INVALIDATED
             } catch (_: UnrecoverableKeyException) {
@@ -266,6 +276,8 @@ class AndroidKeystoreCredentialVault(
                 CredentialRecordStatus.INVALIDATED
             } catch (_: IllegalArgumentException) {
                 CredentialRecordStatus.INVALIDATED
+            } finally {
+                plaintextBytes?.fill(0)
             }
         }
 

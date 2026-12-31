@@ -19,6 +19,7 @@ class SsrfGuardedDns(
 ) : Dns {
 
     private val normalizedExpectedHost = expectedHost.trim().removeSurrounding("[", "]")
+    private val effectiveLoopbackOnly = loopbackOnly || EndpointValidator.isLoopbackHost(normalizedExpectedHost)
 
     override fun lookup(hostname: String): List<InetAddress> {
         val normalizedHostname = hostname.trim().removeSurrounding("[", "]")
@@ -37,7 +38,7 @@ class SsrfGuardedDns(
             EndpointValidator.isDisallowedResolvedAddress(
                 address = address,
                 allowPrivateOrLocal = allowPrivateOrLocal,
-                loopbackOnly = loopbackOnly,
+                loopbackOnly = effectiveLoopbackOnly,
                 expectedHost = normalizedExpectedHost,
             )
         }
