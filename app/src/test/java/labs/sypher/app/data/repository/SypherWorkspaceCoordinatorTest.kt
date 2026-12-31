@@ -513,7 +513,7 @@ class SypherWorkspaceCoordinatorTest {
         // When the endpoint is unreachable / drops connections, offline status is preserved
         cloudServer.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
-                return MockResponse().setSocketPolicy(okhttp3.mockwebserver.SocketPolicy.DISCONNECT_AT_REQUEST_LINE)
+                return MockResponse().setSocketPolicy(okhttp3.mockwebserver.SocketPolicy.DISCONNECT_AFTER_REQUEST)
             }
         }
         coordinator.refreshModels(force = true)
