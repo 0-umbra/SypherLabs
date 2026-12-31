@@ -301,14 +301,15 @@ fun SettingsScreen(
             containerColor = tokens.cardSurface,
             titleContentColor = tokens.primaryText,
             textContentColor = tokens.secondaryText,
-            title = { Text("Sypher Labs v${uiState.appVersionName} · Phase 2") },
+            title = { Text("Sypher Labs v${uiState.appVersionName} · Phase 3") },
             text = {
                 Text(
-                    "Phase 2 enables real OpenAI-compatible AI provider integration (GET /v1/models and " +
-                        "streaming SSE POST /v1/chat/completions), Android Keystore AES-256-GCM credential sealing, " +
-                        "strict HTTPS/SSRF/redirect protections, and persistent multi-turn chat.\n\n" +
-                        "Non-OpenAI proprietary provider schemas (Phase 3), autonomous agent execution, and on-device " +
-                        "local:// runtimes (Phase 4) remain deferred without mock integrations.",
+                    "Phase 3 adds native Anthropic Claude (/v1/models and streaming /v1/messages) and " +
+                        "Google Gemini (/v1beta/models and streaming :streamGenerateContent) gateways alongside " +
+                        "OpenAI-compatible providers, with Keystore AES-256-GCM sealing, strict SSRF/redirect/size " +
+                        "protections, and per-turn token usage metadata.\n\n" +
+                        "Autonomous agent execution, workflow automation, and on-device local:// inference " +
+                        "(Phase 4) remain intentionally deferred without mock integrations.",
                 )
             },
             confirmButton = {

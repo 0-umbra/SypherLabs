@@ -38,6 +38,7 @@ import labs.sypher.app.domain.model.GatewayChatRequest
 import labs.sypher.app.domain.model.GatewayFailure
 import labs.sypher.app.domain.model.GatewayMessageRole
 import labs.sypher.app.domain.model.GatewayStreamEvent
+import labs.sypher.app.domain.model.GatewayUsage
 import labs.sypher.app.domain.model.PromptStarter
 import labs.sypher.app.domain.repository.ChatRepository
 import labs.sypher.app.domain.repository.ConnectionRepository
@@ -81,6 +82,9 @@ private data class PersistedChatMessageRecord(
     val connectionId: String? = null,
     val errorDetail: String? = null,
     val retryable: Boolean = false,
+    val inputTokens: Int? = null,
+    val outputTokens: Int? = null,
+    val totalTokens: Int? = null,
 )
 
 class DataStoreChatHistoryStore(
@@ -162,6 +166,9 @@ class DataStoreChatHistoryStore(
             connectionId = connectionId,
             errorDetail = errorDetail,
             retryable = retryable,
+            inputTokens = inputTokens,
+            outputTokens = outputTokens,
+            totalTokens = totalTokens,
         )
 
     private fun PersistedChatMessageRecord.toDomainOrNull(): ChatMessage? =
@@ -178,6 +185,9 @@ class DataStoreChatHistoryStore(
                 connectionId = connectionId,
                 errorDetail = errorDetail,
                 retryable = retryable,
+                inputTokens = inputTokens,
+                outputTokens = outputTokens,
+                totalTokens = totalTokens,
             )
         }.getOrNull()
 
@@ -217,7 +227,7 @@ class PersistentChatRepository(
         val verified = connections.filter { it.isVerified }
         if (verified.isEmpty()) {
             val explanation = if (connections.isEmpty()) {
-                "No verified AI provider is available. Add an OpenAI-compatible connection and run Test Connection first."
+                "No verified AI provider is available. Add an OpenAI-compatible, Anthropic Claude, or Google Gemini connection and run Test Connection first."
             } else {
                 "You have ${connections.size} endpoint configuration(s), but none are verified. Verify a connection in Connections before chatting."
             }
@@ -395,6 +405,7 @@ class PersistentChatRepository(
 
         activeJob = repositoryScope.launch {
             val buffer = StringBuilder()
+            var latestUsage: GatewayUsage? = null
             var finalized = false
             try {
                 val gateway = gatewayRegistry.gatewayFor(connection.kind)
@@ -402,6 +413,14 @@ class PersistentChatRepository(
                     if (finalized) return@collect
                     when (event) {
                         is GatewayStreamEvent.Started -> Unit
+                        is GatewayStreamEvent.Usage -> {
+                            latestUsage = mergeUsage(latestUsage, event.usage)
+                            streamingDraft.value = streamingDraft.value?.copy(
+                                inputTokens = latestUsage?.inputTokens,
+                                outputTokens = latestUsage?.outputTokens,
+                                totalTokens = latestUsage?.resolvedTotalTokens,
+                            )
+                        }
                         is GatewayStreamEvent.Delta -> {
                             if (buffer.length + event.text.length > maxAssistantBufferChars) {
                                 val failure = GatewayFailure.ResponseTooLarge(
@@ -420,6 +439,9 @@ class PersistentChatRepository(
                                     connectionId = connection.id,
                                     errorDetail = if (partial.isEmpty()) null else failure.userMessage,
                                     retryable = false,
+                                    inputTokens = latestUsage?.inputTokens,
+                                    outputTokens = latestUsage?.outputTokens,
+                                    totalTokens = latestUsage?.resolvedTotalTokens,
                                 )
                                 streamingDraft.value = null
                                 withContext(NonCancellable) {
@@ -435,6 +457,7 @@ class PersistentChatRepository(
                             }
                         }
                         is GatewayStreamEvent.Completed -> {
+                            event.usage?.let { latestUsage = mergeUsage(latestUsage, it) }
                             val finalContent = buffer.toString()
                             val completed = ChatMessage(
                                 id = assistantId,
@@ -445,6 +468,9 @@ class PersistentChatRepository(
                                 timestampEpochMs = clock(),
                                 modelId = modelId,
                                 connectionId = connection.id,
+                                inputTokens = latestUsage?.inputTokens,
+                                outputTokens = latestUsage?.outputTokens,
+                                totalTokens = latestUsage?.resolvedTotalTokens,
                             )
                             streamingDraft.value = null
                             withContext(NonCancellable) {
@@ -470,6 +496,9 @@ class PersistentChatRepository(
                                         event.failure !is GatewayFailure.ResponseTooLarge &&
                                         event.failure !is GatewayFailure.UnsupportedProvider
                                     ),
+                                inputTokens = latestUsage?.inputTokens,
+                                outputTokens = latestUsage?.outputTokens,
+                                totalTokens = latestUsage?.resolvedTotalTokens,
                             )
                             streamingDraft.value = null
                             withContext(NonCancellable) {
@@ -496,6 +525,9 @@ class PersistentChatRepository(
                         connectionId = connection.id,
                         errorDetail = if (partial.isEmpty()) null else "Stream ended before completion signal.",
                         retryable = true,
+                        inputTokens = latestUsage?.inputTokens,
+                        outputTokens = latestUsage?.outputTokens,
+                        totalTokens = latestUsage?.resolvedTotalTokens,
                     )
                     streamingDraft.value = null
                     withContext(NonCancellable) {
@@ -521,6 +553,9 @@ class PersistentChatRepository(
                             "Response cancelled mid-stream."
                         },
                         retryable = true,
+                        inputTokens = latestUsage?.inputTokens,
+                        outputTokens = latestUsage?.outputTokens,
+                        totalTokens = latestUsage?.resolvedTotalTokens,
                     )
                     streamingDraft.value = null
                     withContext(NonCancellable) {
@@ -563,6 +598,21 @@ class PersistentChatRepository(
                 ChatRole.ERROR -> null
             }
         }
+
+    private fun mergeUsage(existing: GatewayUsage?, incoming: GatewayUsage): GatewayUsage {
+        val input = incoming.inputTokens ?: existing?.inputTokens
+        val output = incoming.outputTokens ?: existing?.outputTokens
+        val total = incoming.totalTokens ?: existing?.totalTokens ?: if (input != null && output != null) {
+            input + output
+        } else {
+            null
+        }
+        return GatewayUsage(
+            inputTokens = input,
+            outputTokens = output,
+            totalTokens = total,
+        )
+    }
 
     private fun failureTitle(failure: GatewayFailure): String = when (failure) {
         is GatewayFailure.Authentication -> "Auth Failed"

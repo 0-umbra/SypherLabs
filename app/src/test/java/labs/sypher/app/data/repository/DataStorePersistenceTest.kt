@@ -179,6 +179,9 @@ class DataStorePersistenceTest {
                 connectionId = "conn-1",
                 errorDetail = "Cancelled mid-stream.",
                 retryable = true,
+                inputTokens = 21,
+                outputTokens = 12,
+                totalTokens = 33,
             )
             chatStore.append(userMsg)
             chatStore.append(assistantMsg)
@@ -187,6 +190,9 @@ class DataStorePersistenceTest {
             assertEquals(2, messages.size)
             assertEquals(ChatMessageStatus.CANCELLED, messages[1].status)
             assertTrue(messages[1].retryable)
+            assertEquals(21, messages[1].inputTokens)
+            assertEquals(12, messages[1].outputTokens)
+            assertEquals(33, messages[1].totalTokens)
 
             // Corrupt JSON resilience
             ds.edit { prefs ->

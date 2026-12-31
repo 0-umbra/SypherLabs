@@ -472,4 +472,60 @@ class EndpointValidatorTest {
         val errors = (result as EndpointValidationResult.Invalid).errors
         assertEquals(2, errors.size)
     }
+
+    @Test
+    fun `anthropic claude and google gemini require credentials enforce https remote and safe model segments`() {
+        val claudeValid = EndpointValidator.validate(
+            ProviderConnectionDraft(
+                displayName = "Anthropic Claude",
+                kind = ProviderKind.ANTHROPIC_CLAUDE,
+                baseUrl = "https://api.anthropic.com/",
+                authScheme = AuthScheme.CUSTOM_HEADER_KEYSTORE,
+                customHeaderName = "x-api-key",
+            ),
+        )
+        assertTrue(claudeValid is EndpointValidationResult.Valid)
+        assertEquals("https://api.anthropic.com", (claudeValid as EndpointValidationResult.Valid).normalizedBaseUrl)
+
+        val geminiValid = EndpointValidator.validate(
+            ProviderConnectionDraft(
+                displayName = "Google Gemini",
+                kind = ProviderKind.GOOGLE_GEMINI,
+                baseUrl = "https://generativelanguage.googleapis.com/",
+                authScheme = AuthScheme.CUSTOM_HEADER_KEYSTORE,
+                customHeaderName = "x-goog-api-key",
+            ),
+        )
+        assertTrue(geminiValid is EndpointValidationResult.Valid)
+        assertEquals("https://generativelanguage.googleapis.com", (geminiValid as EndpointValidationResult.Valid).normalizedBaseUrl)
+
+        for (kind in listOf(ProviderKind.ANTHROPIC_CLAUDE, ProviderKind.GOOGLE_GEMINI)) {
+            val noCred = EndpointValidator.validate(
+                ProviderConnectionDraft(
+                    displayName = kind.displayName,
+                    kind = kind,
+                    baseUrl = kind.defaultEndpointExample,
+                    authScheme = AuthScheme.NONE_LOCAL,
+                ),
+            )
+            assertTrue("Expected NONE_LOCAL rejected for $kind", noCred is EndpointValidationResult.Invalid)
+
+            val remoteHttp = EndpointValidator.validate(
+                ProviderConnectionDraft(
+                    displayName = kind.displayName,
+                    kind = kind,
+                    baseUrl = "http://api.example.com",
+                    authScheme = AuthScheme.BEARER_KEYSTORE,
+                ),
+            )
+            assertTrue("Expected remote http rejected for $kind", remoteHttp is EndpointValidationResult.Invalid)
+        }
+
+        assertTrue(EndpointValidator.isSafeModelPathSegment("gemini-2.5-flash"))
+        assertTrue(EndpointValidator.isSafeModelPathSegment("claude-sonnet-4-20250514"))
+        assertFalse(EndpointValidator.isSafeModelPathSegment("../admin"))
+        assertFalse(EndpointValidator.isSafeModelPathSegment("gemini?key=abc"))
+        assertFalse(EndpointValidator.isSafeModelPathSegment("gemini#frag"))
+        assertFalse(EndpointValidator.isSafeModelPathSegment("gemini/sub"))
+    }
 }

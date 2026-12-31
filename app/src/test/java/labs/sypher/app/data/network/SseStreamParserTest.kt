@@ -125,4 +125,25 @@ class SseStreamParserTest {
         assertFalse(failed.failure.userMessage.contains("\u0007"))
         assertTrue(failed.failure.userMessage.contains("[REDACTED]"))
     }
+
+    @Test
+    fun `captures optional openai stream usage metadata alongside DONE completion`() = runTest {
+        val sse = listOf(
+            """data: {"choices":[{"delta":{"content":"Hi"}}]}""",
+            "",
+            """data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":14,"completion_tokens":6,"total_tokens":20}}""",
+            "",
+            "data: [DONE]",
+            "",
+        ).joinToString("\n")
+
+        val events = mutableListOf<GatewayStreamEvent>()
+        SseStreamParser.parse(Buffer().writeUtf8(sse)) { events += it }
+
+        val completed = events.last() as GatewayStreamEvent.Completed
+        assertEquals("stop", completed.finishReason)
+        assertEquals(14, completed.usage?.inputTokens)
+        assertEquals(6, completed.usage?.outputTokens)
+        assertEquals(20, completed.usage?.totalTokens)
+    }
 }

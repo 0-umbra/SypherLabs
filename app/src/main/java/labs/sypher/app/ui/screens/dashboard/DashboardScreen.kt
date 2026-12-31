@@ -205,7 +205,7 @@ private fun WorkspaceOverviewCard(
                 verifiedConnections > 0 && data.activeModelLabel != null ->
                     "$verifiedConnections verified connection${if (verifiedConnections == 1) "" else "s"} ready with ${data.totalDiscoveredModels} discovered model${if (data.totalDiscoveredModels == 1) "" else "s"}. Active model: ${data.activeModelLabel}."
                 totalConnections == 0 ->
-                    "Connect an OpenAI-compatible provider in Connections, seal your API key in Android Keystore, and run Test Connection to enable streaming chat."
+                    "Connect Anthropic Claude, Google Gemini, or an OpenAI-compatible provider in Connections, seal your API key in Android Keystore, and run Test Connection to enable streaming chat."
                 else ->
                     "$totalConnections connection${if (totalConnections == 1) "" else "s"} saved. Run Test Connection in Connections to verify endpoint authentication and discover models."
             },
@@ -325,14 +325,14 @@ private fun GettingStartedSection(
     val items = listOf(
         GettingStartedItem(
             id = OnboardingStepId.CONFIGURE_CONNECTION,
-            title = "Add & verify an OpenAI-compatible connection",
-            description = "Seal credentials in Android Keystore and run Test Connection.",
+            title = "Add & verify an AI provider connection",
+            description = "Seal credentials in Android Keystore for Claude, Gemini, or OpenAI-compatible endpoints and run Test Connection.",
             destination = SypherDestination.Connections,
         ),
         GettingStartedItem(
             id = OnboardingStepId.REVIEW_GATEWAY,
             title = "Select a discovered model in Discover",
-            description = "Browse models returned from /v1/models and mark an active model.",
+            description = "Browse models returned from live provider endpoints and mark an active model.",
             destination = SypherDestination.Discover,
         ),
         GettingStartedItem(
@@ -472,7 +472,7 @@ private fun WorkspaceModulesSection(
         ModuleShortcut(
             destination = SypherDestination.Discover,
             title = "Discover",
-            subtitle = "Live /v1/models catalogue across verified endpoints.",
+            subtitle = "Live model catalogue across verified provider endpoints.",
             status = if (data.totalDiscoveredModels > 0) "${data.totalDiscoveredModels} Models" else "Unlinked",
             icon = Icons.Outlined.Explore,
         ),
@@ -493,7 +493,7 @@ private fun WorkspaceModulesSection(
         ModuleShortcut(
             destination = SypherDestination.Connections,
             title = "Connections",
-            subtitle = "Keystore-secured OpenAI-compatible gateway profiles.",
+            subtitle = "Keystore-secured Claude, Gemini, and OpenAI-compatible gateway profiles.",
             status = "${data.readiness.activeVerifiedConnections}/${data.readiness.configuredDraftConnections} Verified",
             icon = Icons.Outlined.Hub,
         ),

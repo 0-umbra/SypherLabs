@@ -23,6 +23,7 @@ object EndpointValidator {
     private val HEADER_NAME_REGEX = Regex("^[A-Za-z0-9-]+$")
     private val NUMERIC_LABEL_REGEX = Regex("^(0[xX][0-9a-fA-F]+|0[0-7]*|[1-9][0-9]*)$")
     private val IPV6_CHAR_REGEX = Regex("^[0-9a-fA-F:.]+$")
+    private val SAFE_MODEL_SEGMENT_REGEX = Regex("^[A-Za-z0-9._:@-]+$")
 
     /**
      * Must stay strictly aligned with `res/xml/network_security_config.xml`.
@@ -63,6 +64,12 @@ object EndpointValidator {
             AuthScheme.NONE_LOCAL
         } else {
             draft.authScheme
+        }
+
+        if ((draft.kind == ProviderKind.ANTHROPIC_CLAUDE || draft.kind == ProviderKind.GOOGLE_GEMINI) &&
+            effectiveAuth == AuthScheme.NONE_LOCAL
+        ) {
+            errors += "${draft.kind.displayName} endpoints require a Keystore-protected API credential."
         }
 
         val normalizedHeader = validateCustomHeader(
@@ -254,6 +261,14 @@ object EndpointValidator {
     fun isCleartextPermittedLoopbackHost(rawHost: String): Boolean {
         val bare = rawHost.trim().lowercase().removeSurrounding("[", "]")
         return bare in CLEARTEXT_PERMITTED_LOOPBACK_HOSTS
+    }
+
+    fun isSafeModelPathSegment(rawSegment: String): Boolean {
+        val trimmed = rawSegment.trim()
+        if (trimmed.isEmpty() || trimmed == "." || trimmed == ".." || trimmed.length > 160) {
+            return false
+        }
+        return SAFE_MODEL_SEGMENT_REGEX.matches(trimmed)
     }
 
     fun classifyEndpoint(scheme: String, rawHost: String): EndpointClassification {

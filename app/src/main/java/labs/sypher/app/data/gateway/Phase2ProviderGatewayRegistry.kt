@@ -7,7 +7,6 @@ import labs.sypher.app.data.network.ProviderHttpClientFactory
 import labs.sypher.app.domain.gateway.CredentialVault
 import labs.sypher.app.domain.gateway.ProviderGateway
 import labs.sypher.app.domain.gateway.ProviderGatewayRegistry
-import labs.sypher.app.domain.model.DiscoveryCategory
 import labs.sypher.app.domain.model.GatewayCapabilities
 import labs.sypher.app.domain.model.GatewayChatRequest
 import labs.sypher.app.domain.model.GatewayChatResponse
@@ -20,113 +19,130 @@ import labs.sypher.app.domain.model.ProviderConnectionProfile
 import labs.sypher.app.domain.model.ProviderDescriptor
 import labs.sypher.app.domain.model.ProviderKind
 
+/**
+ * Multi-provider gateway registry supporting OpenAI-compatible endpoints, native Anthropic Claude
+ * Messages API, and native Google Gemini GenerateContent API while leaving on-device `local://`
+ * inference honestly deferred to Phase 4.
+ */
 class Phase2ProviderGatewayRegistry(
     credentialVault: CredentialVault,
     clientFactory: ProviderHttpClientFactory = ProviderHttpClientFactory(),
     responseLimits: GatewayResponseLimits = GatewayResponseLimits(),
 ) : ProviderGatewayRegistry {
 
-    private val gateways: Map<ProviderKind, ProviderGateway> = ProviderKind.entries.associateWith { kind ->
-        val descriptor = descriptorFor(kind)
-        if (kind == ProviderKind.LOCAL_INFERENCE) {
-            LocalInferencePlannedGateway(descriptor)
-        } else {
-            OpenAiCompatibleGateway(
-                descriptor = descriptor,
-                credentialVault = credentialVault,
-                clientFactory = clientFactory,
-                responseLimits = responseLimits,
-            )
-        }
-    }
+    private val openAiCompatibleDescriptor = ProviderDescriptor(
+        kind = ProviderKind.OPENAI_COMPATIBLE,
+        protocolSummary = "Live HTTPS REST + SSE adapter (/models and /chat/completions) with Keystore authentication.",
+        requiresTlsForRemote = true,
+        plannedCapabilities = GatewayCapabilities(
+            supportsStreaming = true,
+            supportsCancellation = true,
+            supportsModelDiscovery = true,
+            supportsToolCalling = false,
+            supportsLocalExecution = false,
+        ),
+        isOperationalInCurrentVersion = true,
+    )
 
-    override fun listDescriptors(): List<ProviderDescriptor> =
-        ProviderKind.entries.map { descriptorFor(it) }
+    private val anthropicDescriptor = ProviderDescriptor(
+        kind = ProviderKind.ANTHROPIC_CLAUDE,
+        protocolSummary = "Native Anthropic Messages API (/v1/models and /v1/messages) with SSE streaming and usage metadata.",
+        requiresTlsForRemote = true,
+        plannedCapabilities = GatewayCapabilities(
+            supportsStreaming = true,
+            supportsCancellation = true,
+            supportsModelDiscovery = true,
+            supportsToolCalling = false,
+            supportsLocalExecution = false,
+        ),
+        isOperationalInCurrentVersion = true,
+    )
 
-    override fun gatewayFor(kind: ProviderKind): ProviderGateway =
-        gateways.getValue(kind)
+    private val geminiDescriptor = ProviderDescriptor(
+        kind = ProviderKind.GOOGLE_GEMINI,
+        protocolSummary = "Native Google Gemini API (/v1beta/models and :streamGenerateContent) with SSE streaming and usage metadata.",
+        requiresTlsForRemote = true,
+        plannedCapabilities = GatewayCapabilities(
+            supportsStreaming = true,
+            supportsCancellation = true,
+            supportsModelDiscovery = true,
+            supportsToolCalling = false,
+            supportsLocalExecution = false,
+        ),
+        isOperationalInCurrentVersion = true,
+    )
 
-    private fun descriptorFor(kind: ProviderKind): ProviderDescriptor = when (kind) {
-        ProviderKind.OPENAI_COMPATIBLE -> ProviderDescriptor(
-            kind = kind,
-            protocolSummary = "OpenAI-compatible REST + SSE (/v1/models, /v1/chat/completions)",
-            requiresTlsForRemote = true,
-            plannedCapabilities = GatewayCapabilities(
-                supportsStreaming = true,
-                supportsCancellation = true,
-                supportsModelDiscovery = true,
-                supportsToolCalling = false,
-                supportsLocalExecution = false,
-            ),
-            isOperationalInCurrentVersion = true,
-        )
-        ProviderKind.CUSTOM_BASE_URL -> ProviderDescriptor(
-            kind = kind,
-            protocolSummary = "Configurable OpenAI-compatible base URL with custom auth headers",
-            requiresTlsForRemote = true,
-            plannedCapabilities = GatewayCapabilities(
-                supportsStreaming = true,
-                supportsCancellation = true,
-                supportsModelDiscovery = true,
-                supportsToolCalling = false,
-                supportsLocalExecution = false,
-            ),
-            isOperationalInCurrentVersion = true,
-        )
-        ProviderKind.CLOUD_API -> ProviderDescriptor(
-            kind = kind,
-            protocolSummary = "HTTPS OpenAI-compatible cloud providers with Keystore sealing",
-            requiresTlsForRemote = true,
-            plannedCapabilities = GatewayCapabilities(
-                supportsStreaming = true,
-                supportsCancellation = true,
-                supportsModelDiscovery = true,
-                supportsToolCalling = false,
-                supportsLocalExecution = false,
-            ),
-            isOperationalInCurrentVersion = true,
-        )
-        ProviderKind.SELF_HOSTED -> ProviderDescriptor(
-            kind = kind,
-            protocolSummary = "Self-hosted OpenAI-compatible servers (HTTPS or loopback HTTP)",
-            requiresTlsForRemote = true,
-            plannedCapabilities = GatewayCapabilities(
-                supportsStreaming = true,
-                supportsCancellation = true,
-                supportsModelDiscovery = true,
-                supportsToolCalling = false,
-                supportsLocalExecution = false,
-            ),
-            isOperationalInCurrentVersion = true,
-        )
-        ProviderKind.LOCAL_INFERENCE -> ProviderDescriptor(
-            kind = kind,
-            protocolSummary = "Optional on-device inference runtime isolation boundary (Phase 4)",
-            requiresTlsForRemote = false,
-            plannedCapabilities = GatewayCapabilities(
-                supportsStreaming = true,
-                supportsCancellation = true,
-                supportsModelDiscovery = false,
-                supportsToolCalling = false,
-                supportsLocalExecution = true,
-            ),
-            isOperationalInCurrentVersion = false,
-        )
-    }
+    private val customBaseUrlDescriptor = ProviderDescriptor(
+        kind = ProviderKind.CUSTOM_BASE_URL,
+        protocolSummary = "OpenAI-compatible REST + SSE for custom routers and reverse proxies with custom header auth.",
+        requiresTlsForRemote = true,
+        plannedCapabilities = openAiCompatibleDescriptor.plannedCapabilities,
+        isOperationalInCurrentVersion = true,
+    )
 
-    private class LocalInferencePlannedGateway(
-        override val descriptor: ProviderDescriptor,
-    ) : ProviderGateway {
+    private val cloudApiDescriptor = ProviderDescriptor(
+        kind = ProviderKind.CLOUD_API,
+        protocolSummary = "Strict HTTPS OpenAI-compatible cloud inference endpoints with Keystore credential sealing.",
+        requiresTlsForRemote = true,
+        plannedCapabilities = openAiCompatibleDescriptor.plannedCapabilities,
+        isOperationalInCurrentVersion = true,
+    )
+
+    private val selfHostedDescriptor = ProviderDescriptor(
+        kind = ProviderKind.SELF_HOSTED,
+        protocolSummary = "Self-hosted OpenAI-compatible endpoints (Ollama, vLLM, LM Studio) over HTTPS or loopback HTTP.",
+        requiresTlsForRemote = true,
+        plannedCapabilities = openAiCompatibleDescriptor.plannedCapabilities,
+        isOperationalInCurrentVersion = true,
+    )
+
+    private val localDescriptor = ProviderDescriptor(
+        kind = ProviderKind.LOCAL_INFERENCE,
+        protocolSummary = "On-device GGUF / NNAPI inference contract scheduled for Phase 4.",
+        requiresTlsForRemote = false,
+        plannedCapabilities = GatewayCapabilities(
+            supportsStreaming = true,
+            supportsCancellation = true,
+            supportsModelDiscovery = true,
+            supportsToolCalling = false,
+            supportsLocalExecution = true,
+        ),
+        isOperationalInCurrentVersion = false,
+    )
+
+    private val openAiGateway = OpenAiCompatibleGateway(
+        descriptor = openAiCompatibleDescriptor,
+        credentialVault = credentialVault,
+        clientFactory = clientFactory,
+        responseLimits = responseLimits,
+    )
+
+    private val anthropicGateway = AnthropicClaudeGateway(
+        descriptor = anthropicDescriptor,
+        credentialVault = credentialVault,
+        clientFactory = clientFactory,
+        responseLimits = responseLimits,
+    )
+
+    private val geminiGateway = GoogleGeminiGateway(
+        descriptor = geminiDescriptor,
+        credentialVault = credentialVault,
+        clientFactory = clientFactory,
+        responseLimits = responseLimits,
+    )
+
+    private val unavailableLocalGateway = object : ProviderGateway {
+        override val descriptor: ProviderDescriptor = localDescriptor
 
         override suspend fun probeConnection(profile: ProviderConnectionProfile): GatewayProbeResult =
             GatewayProbeResult.GatewayUnavailable(
-                summary = "On-device runtime not active yet",
-                detail = "Optional on-device local:// inference arrives in Phase 4. Configure an OpenAI-compatible remote or loopback server in Phase 2.",
+                summary = "On-device runtime scheduled for Phase 4",
+                detail = "Sypher Labs v0.3.0 supports cloud and self-hosted API adapters. Local GGUF/NNAPI inference arrives in Phase 4.",
             )
 
         override suspend fun fetchCatalog(profile: ProviderConnectionProfile): ModelCatalogState =
             ModelCatalogState.Unconfigured(
-                reason = "On-device model runtime is scheduled for Phase 4.",
+                reason = "On-device local:// model execution arrives in Phase 4.",
                 plannedSources = defaultPlannedSources(),
             )
 
@@ -136,7 +152,7 @@ class Phase2ProviderGatewayRegistry(
         ): Flow<GatewayStreamEvent> = flowOf(
             GatewayStreamEvent.Failed(
                 GatewayFailure.UnsupportedProvider(
-                    "On-device local:// execution is scheduled for Phase 4.",
+                    "On-device local:// inference is not implemented in v0.3.0 (scheduled for Phase 4).",
                 ),
             ),
         )
@@ -145,32 +161,76 @@ class Phase2ProviderGatewayRegistry(
             profile: ProviderConnectionProfile,
             request: GatewayChatRequest,
         ): GatewayChatResponse = GatewayChatResponse.Unavailable(
-            reason = "On-device local:// execution is scheduled for Phase 4.",
+            "On-device local:// inference arrives in Phase 4.",
         )
     }
+
+    private val gatewaysByKind: Map<ProviderKind, ProviderGateway> = mapOf(
+        ProviderKind.OPENAI_COMPATIBLE to openAiGateway,
+        ProviderKind.ANTHROPIC_CLAUDE to anthropicGateway,
+        ProviderKind.GOOGLE_GEMINI to geminiGateway,
+        ProviderKind.CUSTOM_BASE_URL to OpenAiCompatibleGateway(
+            descriptor = customBaseUrlDescriptor,
+            credentialVault = credentialVault,
+            clientFactory = clientFactory,
+            responseLimits = responseLimits,
+        ),
+        ProviderKind.CLOUD_API to OpenAiCompatibleGateway(
+            descriptor = cloudApiDescriptor,
+            credentialVault = credentialVault,
+            clientFactory = clientFactory,
+            responseLimits = responseLimits,
+        ),
+        ProviderKind.SELF_HOSTED to OpenAiCompatibleGateway(
+            descriptor = selfHostedDescriptor,
+            credentialVault = credentialVault,
+            clientFactory = clientFactory,
+            responseLimits = responseLimits,
+        ),
+        ProviderKind.LOCAL_INFERENCE to unavailableLocalGateway,
+    )
+
+    override fun listDescriptors(): List<ProviderDescriptor> = listOf(
+        anthropicDescriptor,
+        geminiDescriptor,
+        openAiCompatibleDescriptor,
+        customBaseUrlDescriptor,
+        cloudApiDescriptor,
+        selfHostedDescriptor,
+        localDescriptor,
+    )
+
+    override fun descriptorFor(kind: ProviderKind): ProviderDescriptor =
+        gatewaysByKind.getValue(kind).descriptor
+
+    override fun gatewayFor(kind: ProviderKind): ProviderGateway =
+        gatewaysByKind.getValue(kind)
 
     companion object {
         fun defaultPlannedSources(): List<PlannedCatalogSource> = listOf(
             PlannedCatalogSource(
-                id = "source-openai-compat",
-                title = "OpenAI-Compatible /v1/models",
-                mechanism = "Live endpoint introspection across verified cloud, custom, and loopback servers.",
-                category = DiscoveryCategory.SELF_HOSTED,
-                readinessLabel = "Active · Verify Connection",
+                id = "src-anthropic",
+                title = "Anthropic Claude Messages API",
+                mechanism = "Queries GET /v1/models with Keystore-sealed x-api-key and anthropic-version headers.",
+                readinessLabel = "Active · v0.3.0",
             ),
             PlannedCatalogSource(
-                id = "source-on-device",
-                title = "Imported & On-Device Runtimes",
-                mechanism = "Optional local model manifests verified on-device.",
-                category = DiscoveryCategory.ON_DEVICE,
+                id = "src-gemini",
+                title = "Google Gemini GenerateContent API",
+                mechanism = "Queries GET /v1beta/models with Keystore-sealed x-goog-api-key headers and indexes generateContent models.",
+                readinessLabel = "Active · v0.3.0",
+            ),
+            PlannedCatalogSource(
+                id = "src-openai-compat",
+                title = "OpenAI-Compatible Endpoints",
+                mechanism = "Queries GET /v1/models on verified OpenAI-compatible gateways and self-hosted endpoints.",
+                readinessLabel = "Active · v0.3.0",
+            ),
+            PlannedCatalogSource(
+                id = "src-local",
+                title = "On-Device Inference Runtime",
+                mechanism = "Direct hardware-accelerated local:// model execution and indexing.",
                 readinessLabel = "Phase 4",
-            ),
-            PlannedCatalogSource(
-                id = "source-capabilities",
-                title = "Extended Tool & Modality Metadata",
-                mechanism = "Structured multi-provider capability indexing beyond OpenAI-compatible adapters.",
-                category = DiscoveryCategory.MULTIMODAL,
-                readinessLabel = "Phase 3",
             ),
         )
     }

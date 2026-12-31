@@ -38,16 +38,16 @@ class DashboardViewModel(
             statusLabel = "Done",
         ),
         RoadmapMilestone(
-            phase = "Phase 2",
-            title = "Live OpenAI-Compatible Provider + Keystore Vault",
-            summary = "Android Keystore AES-GCM credential sealing, GET /v1/models discovery, streaming SSE chat, and request cancellation.",
-            statusLabel = "Active",
+            phase = "v0.2.0",
+            title = "OpenAI-Compatible Gateway + Keystore Vault",
+            summary = "Android Keystore AES-256-GCM credential sealing, GET /models discovery, streaming SSE chat, and network/SSRF hardening.",
+            statusLabel = "Done",
         ),
         RoadmapMilestone(
             phase = "Phase 3",
-            title = "Multi-Provider Ecosystem & Battle Mode",
-            summary = "Native non-OpenAI provider adapters, side-by-side comparison, and portable AI profiles.",
-            statusLabel = "Planned",
+            title = "Native Multi-Provider AI Support",
+            summary = "Native Anthropic Claude (/v1/messages) and Google Gemini (/v1beta/models) gateways with SSE streaming, usage telemetry, and OpenAI compatibility.",
+            statusLabel = "Active",
         ),
         RoadmapMilestone(
             phase = "Phase 4",

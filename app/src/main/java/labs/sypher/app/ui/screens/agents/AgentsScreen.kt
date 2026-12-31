@@ -155,7 +155,7 @@ fun AgentsScreen(
             text = {
                 Text(
                     "\"${agent.name}\" is saved as a local blueprint (${agent.executionMode.displayName}). " +
-                        "Autonomous multi-step agent execution and tool invocation arrive in Phase 4. You can test prompts live in Chat using any verified OpenAI-compatible connection.",
+                        "Autonomous multi-step agent execution and tool invocation arrive in Phase 4. You can test prompts live in Chat using any verified AI connection.",
                 )
             },
             confirmButton = {

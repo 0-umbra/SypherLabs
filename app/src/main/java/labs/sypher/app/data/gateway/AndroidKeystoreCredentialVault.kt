@@ -185,7 +185,7 @@ class AndroidKeystoreCredentialVault(
             "Each credential ciphertext binds its connection ID as GCM Additional Authenticated Data (AAD).",
             "Temporary CharArray and ByteArray buffers are zeroed in finally blocks and never logged.",
             "Missing, tampered, or invalidated Keystore keys fail closed with no plaintext fallback.",
-            "Hardware TEE/StrongBox backing depends on device support and is not explicitly attested in v0.2.0.",
+            "Hardware TEE/StrongBox backing depends on device support and is not explicitly attested in this version.",
         ),
     )
 
