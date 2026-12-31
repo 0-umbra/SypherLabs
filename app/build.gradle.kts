@@ -1,4 +1,6 @@
+import org.gradle.api.GradleException
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+import java.net.URI
 
 plugins {
     alias(libs.plugins.android.application)
@@ -26,8 +28,8 @@ android {
             .trim()
             .trimEnd('/')
         if (configuredCloudUrl.isNotEmpty()) {
-            val parsedUri = runCatching { java.net.URI(configuredCloudUrl) }.getOrNull()
-                ?: throw org.gradle.api.GradleException("Invalid SYPHER_CLOUD_BASE_URL.")
+            val parsedUri = runCatching { URI(configuredCloudUrl) }.getOrNull()
+                ?: throw GradleException("Invalid SYPHER_CLOUD_BASE_URL.")
             val scheme = parsedUri.scheme?.lowercase()
             val host = parsedUri.host?.lowercase()
             if (configuredCloudUrl.any { it.isWhitespace() } ||
@@ -36,7 +38,7 @@ android {
                 parsedUri.query != null ||
                 parsedUri.fragment != null
             ) {
-                throw org.gradle.api.GradleException(
+                throw GradleException(
                     "SYPHER_CLOUD_BASE_URL must be a clean base URL without credentials, query, fragment, or whitespace.",
                 )
             }
@@ -45,7 +47,7 @@ android {
                 it.contains("Release", ignoreCase = true)
             }
             if (scheme != "https" && !(scheme == "http" && isLoopback && !isReleaseTask)) {
-                throw org.gradle.api.GradleException(
+                throw GradleException(
                     if (isReleaseTask) {
                         "Release builds require an https:// SYPHER_CLOUD_BASE_URL."
                     } else {
@@ -90,7 +92,7 @@ android {
     if (hasReleaseSigning) {
         val ksFile = file(releaseKeystorePath)
         if (!ksFile.isFile) {
-            throw org.gradle.api.GradleException("SYPHER_RELEASE_KEYSTORE_PATH does not point to an existing file.")
+            throw GradleException("SYPHER_RELEASE_KEYSTORE_PATH does not point to an existing file.")
         }
         signingConfigs {
             create("release") {
