@@ -1,0 +1,412 @@
+package labs.sypher.app.ui.screens.settings
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Check
+import androidx.compose.material.icons.outlined.DeleteSweep
+import androidx.compose.material.icons.outlined.Info
+import androidx.compose.material.icons.outlined.Lock
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.unit.dp
+import labs.sypher.app.domain.model.ThemeMode
+import labs.sypher.app.ui.components.NoticeBanner
+import labs.sypher.app.ui.components.OutlinedMonoButton
+import labs.sypher.app.ui.components.SectionHeader
+import labs.sypher.app.ui.components.StatusPill
+import labs.sypher.app.ui.components.SypherCard
+import labs.sypher.app.ui.theme.LocalSypherSpacing
+import labs.sypher.app.ui.theme.LocalSypherTokens
+import labs.sypher.app.ui.theme.MonoCodeStyle
+
+@Composable
+fun SettingsScreen(
+    uiState: SettingsUiState,
+    onSelectTheme: (ThemeMode) -> Unit,
+    onToggleCompactDensity: (Boolean) -> Unit,
+    onToggleTechnicalDetails: (Boolean) -> Unit,
+    onOpenSecurityDialog: () -> Unit,
+    onDismissSecurityDialog: () -> Unit,
+    onOpenReleaseScopeDialog: () -> Unit,
+    onDismissReleaseScopeDialog: () -> Unit,
+    onOpenResetConfirmDialog: () -> Unit,
+    onDismissResetConfirmDialog: () -> Unit,
+    onConfirmResetWorkspace: () -> Unit,
+    onDismissStatusNotice: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val tokens = LocalSypherTokens.current
+    val spacing = LocalSypherSpacing.current
+
+    LazyColumn(
+        modifier = modifier.fillMaxSize(),
+        contentPadding = PaddingValues(
+            horizontal = spacing.screenHorizontal,
+            vertical = spacing.sectionGap,
+        ),
+        verticalArrangement = Arrangement.spacedBy(spacing.sectionGap),
+    ) {
+        uiState.statusNotice?.let { notice ->
+            item {
+                NoticeBanner(
+                    icon = Icons.Outlined.Info,
+                    title = "Workspace Updated",
+                    message = notice,
+                    actionLabel = "Dismiss",
+                    onAction = onDismissStatusNotice,
+                )
+            }
+        }
+
+        item {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                SectionHeader(
+                    title = "Appearance",
+                    trailing = "Monochrome",
+                )
+
+                SypherCard {
+                    Text(
+                        text = "Theme Mode",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = tokens.primaryText,
+                    )
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    ThemeMode.entries.forEachIndexed { index, mode ->
+                        val selected = uiState.preferences.themeMode == mode
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable(
+                                    role = Role.RadioButton,
+                                    onClick = { onSelectTheme(mode) },
+                                )
+                                .padding(vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(22.dp)
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(if (selected) tokens.invertedBg else tokens.insetSurface)
+                                    .border(
+                                        width = 1.dp,
+                                        color = if (selected) tokens.invertedBg else tokens.hairline,
+                                        shape = RoundedCornerShape(999.dp),
+                                    ),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                if (selected) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.Check,
+                                        contentDescription = null,
+                                        tint = tokens.invertedFg,
+                                        modifier = Modifier.size(14.dp),
+                                    )
+                                }
+                            }
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = mode.label,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = tokens.primaryText,
+                                )
+                                Text(
+                                    text = mode.description,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = tokens.secondaryText,
+                                )
+                            }
+                        }
+                        if (index < ThemeMode.entries.lastIndex) {
+                            HorizontalDivider(thickness = 1.dp, color = tokens.hairline)
+                        }
+                    }
+
+                    HorizontalDivider(
+                        modifier = Modifier.padding(vertical = 10.dp),
+                        thickness = 1.dp,
+                        color = tokens.hairline,
+                    )
+
+                    SettingsSwitchRow(
+                        title = "Compact Workspace Density",
+                        description = "Tighten card padding and vertical spacing across screens.",
+                        checked = uiState.preferences.compactDensity,
+                        onCheckedChange = onToggleCompactDensity,
+                    )
+
+                    HorizontalDivider(
+                        modifier = Modifier.padding(vertical = 10.dp),
+                        thickness = 1.dp,
+                        color = tokens.hairline,
+                    )
+
+                    SettingsSwitchRow(
+                        title = "Show Technical Gateway Details",
+                        description = "Display protocol specifications, auth schemes, and roadmap details.",
+                        checked = uiState.preferences.showTechnicalDetails,
+                        onCheckedChange = onToggleTechnicalDetails,
+                    )
+                }
+            }
+        }
+
+        item {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                SectionHeader(
+                    title = "Security & Storage",
+                    trailing = "Local Only",
+                )
+                SypherCard {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Credential Vault Posture",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = tokens.primaryText,
+                            )
+                            Text(
+                                text = "Android Keystore required before any API key storage.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = tokens.secondaryText,
+                            )
+                        }
+                        StatusPill(
+                            text = if (uiState.vaultPosture.isKeystoreEnabled) "Active" else "Pending",
+                            leadingDot = false,
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        OutlinedMonoButton(
+                            text = "Security Policy",
+                            onClick = onOpenSecurityDialog,
+                            icon = Icons.Outlined.Lock,
+                            modifier = Modifier.weight(1f),
+                        )
+                        OutlinedMonoButton(
+                            text = "Reset Drafts",
+                            onClick = onOpenResetConfirmDialog,
+                            icon = Icons.Outlined.DeleteSweep,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
+            }
+        }
+
+        item {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                SectionHeader(
+                    title = "Application",
+                    trailing = "v${uiState.appVersionName}",
+                )
+                SypherCard {
+                    InfoRow(label = "Application", value = "Sypher Labs")
+                    HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp), thickness = 1.dp, color = tokens.hairline)
+                    InfoRow(label = "Descriptor", value = "Intelligence Workspace")
+                    HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp), thickness = 1.dp, color = tokens.hairline)
+                    InfoRow(label = "Package ID", value = uiState.applicationId, mono = true)
+                    HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp), thickness = 1.dp, color = tokens.hairline)
+                    InfoRow(
+                        label = "Version",
+                        value = "${uiState.appVersionName} (build ${uiState.appVersionCode})",
+                        mono = true,
+                    )
+                    HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp), thickness = 1.dp, color = tokens.hairline)
+                    InfoRow(
+                        label = "Saved Workspace Items",
+                        value = "${uiState.connectionDraftCount} endpoints · ${uiState.agentBlueprintCount} agents",
+                    )
+
+                    Spacer(modifier = Modifier.height(12.dp))
+                    OutlinedMonoButton(
+                        text = "View v0.1.0 Release Scope",
+                        onClick = onOpenReleaseScopeDialog,
+                        icon = Icons.Outlined.Info,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            }
+        }
+    }
+
+    if (uiState.showSecurityDialog) {
+        AlertDialog(
+            onDismissRequest = onDismissSecurityDialog,
+            containerColor = tokens.cardSurface,
+            titleContentColor = tokens.primaryText,
+            textContentColor = tokens.secondaryText,
+            title = { Text("Credential Vault & Security") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(uiState.vaultPosture.summary)
+                    uiState.vaultPosture.guarantees.forEach { guarantee ->
+                        Text("• $guarantee", style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = onDismissSecurityDialog) {
+                    Text("Close", color = tokens.primaryText)
+                }
+            },
+        )
+    }
+
+    if (uiState.showReleaseScopeDialog) {
+        AlertDialog(
+            onDismissRequest = onDismissReleaseScopeDialog,
+            containerColor = tokens.cardSurface,
+            titleContentColor = tokens.primaryText,
+            textContentColor = tokens.secondaryText,
+            title = { Text("Sypher Labs v0.1.0 Foundation") },
+            text = {
+                Text(
+                    "This release establishes the native Android monochrome workspace, navigation architecture, " +
+                        "non-secret endpoint validation, agent blueprint drafting, and provider gateway boundaries.\n\n" +
+                        "Live AI inference, /v1/models catalogue sync, streaming responses, and Android Keystore " +
+                        "credential sealing are intentionally deferred to Phase 2 without mock or fabricated integrations.",
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = onDismissReleaseScopeDialog) {
+                    Text("Understood", color = tokens.primaryText)
+                }
+            },
+        )
+    }
+
+    if (uiState.showResetConfirmDialog) {
+        AlertDialog(
+            onDismissRequest = onDismissResetConfirmDialog,
+            containerColor = tokens.cardSurface,
+            titleContentColor = tokens.primaryText,
+            textContentColor = tokens.secondaryText,
+            title = { Text("Reset Local Workspace Data?") },
+            text = {
+                Text(
+                    "This removes saved connection drafts, agent blueprints, unsent chat drafts, and checklist progress. " +
+                        "Your theme preference will be kept.",
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = onConfirmResetWorkspace) {
+                    Text("Reset", color = tokens.primaryText)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = onDismissResetConfirmDialog) {
+                    Text("Cancel", color = tokens.secondaryText)
+                }
+            },
+        )
+    }
+}
+
+@Composable
+private fun SettingsSwitchRow(
+    title: String,
+    description: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+) {
+    val tokens = LocalSypherTokens.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(role = Role.Switch, onClick = { onCheckedChange(!checked) }),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleSmall,
+                color = tokens.primaryText,
+            )
+            Text(
+                text = description,
+                style = MaterialTheme.typography.bodySmall,
+                color = tokens.secondaryText,
+            )
+        }
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+            colors = SwitchDefaults.colors(
+                checkedThumbColor = tokens.invertedFg,
+                checkedTrackColor = tokens.invertedBg,
+                checkedBorderColor = tokens.invertedBg,
+                uncheckedThumbColor = tokens.secondaryText,
+                uncheckedTrackColor = tokens.insetSurface,
+                uncheckedBorderColor = tokens.hairline,
+            ),
+        )
+    }
+}
+
+@Composable
+private fun InfoRow(
+    label: String,
+    value: String,
+    mono: Boolean = false,
+) {
+    val tokens = LocalSypherTokens.current
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodyMedium,
+            color = tokens.secondaryText,
+        )
+        Text(
+            text = value,
+            style = if (mono) MonoCodeStyle else MaterialTheme.typography.titleSmall,
+            color = tokens.primaryText,
+        )
+    }
+}
