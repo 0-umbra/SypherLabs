@@ -505,16 +505,20 @@ class SypherWorkspaceCoordinatorTest {
         }
         val coordinator = createCoordinator()
         val initialErr = withTimeout(5_000) {
-            coordinator.cloudCatalog.first { it is CloudCatalogState.Error } as CloudCatalogState.Error
+            coordinator.cloudCatalogState.first { it is CloudCatalogState.Error } as CloudCatalogState.Error
         }
         assertTrue(initialErr.message.contains("waking up", ignoreCase = true))
         assertFalse(initialErr.isOffline)
 
-        // When the endpoint is completely unreachable, offline status is preserved
-        cloudServer.shutdown()
+        // When the endpoint is unreachable / drops connections, offline status is preserved
+        cloudServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                return MockResponse().setSocketPolicy(okhttp3.mockwebserver.SocketPolicy.DISCONNECT_AT_REQUEST_LINE)
+            }
+        }
         coordinator.refreshModels(force = true)
         val offlineErr = withTimeout(5_000) {
-            coordinator.cloudCatalog.first { it is CloudCatalogState.Error && it.isOffline } as CloudCatalogState.Error
+            coordinator.cloudCatalogState.first { it is CloudCatalogState.Error && it.isOffline } as CloudCatalogState.Error
         }
         assertTrue(offlineErr.isOffline)
     }
