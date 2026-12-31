@@ -88,10 +88,14 @@ jobs:
 
           if not messages and os.path.exists("gradle-ci.log"):
               lines = open("gradle-ci.log", errors="replace").read().splitlines()
-              err_lines = [ln for ln in lines if ln.startswith("e: ") or "FAILURE:" in ln or "Execution failed for task" in ln or "> " in ln]
-              sample = err_lines[-8:] if err_lines else lines[-15:]
-              for ln in sample:
-                  messages.append(ln)
+              for idx, ln in enumerate(lines):
+                  s = ln.strip()
+                  if s.startswith("e:") or "Unresolved reference" in s:
+                      nxt = lines[idx + 1].strip() if idx + 1 < len(lines) else ""
+                      messages.append(f"{s} | {nxt}" if nxt else s)
+              if not messages:
+                  for ln in lines[-15:]:
+                      messages.append(ln.strip())
 
           for msg in messages[:10]:
               clean = msg.replace("%", "%25").replace("\r", "").replace("\n", " ")[:400]
