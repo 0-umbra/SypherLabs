@@ -7,6 +7,7 @@ import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import labs.sypher.app.data.network.GatewayResponseLimits
 import labs.sypher.app.data.network.ProviderHttpClientFactory
 import labs.sypher.app.data.network.SsrfBlockedException
 import labs.sypher.app.data.network.SsrfGuardedDns
@@ -30,6 +31,7 @@ import labs.sypher.app.domain.model.ModelCatalogState
 import labs.sypher.app.domain.model.ProviderConnectionProfile
 import labs.sypher.app.domain.model.ProviderDescriptor
 import labs.sypher.app.domain.model.ProviderKind
+import okhttp3.ConnectionSpec
 import okhttp3.Dns
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.MockResponse
@@ -493,6 +495,235 @@ class OpenAiCompatibleGatewayTest {
     @Test
     fun `missing keystore credential fails closed before network call`() = runBlocking {
         val result = gateway.probeConnection(testProfile(id = "missing-conn"))
+        assertTrue(result is GatewayProbeResult.Failed)
+        val failure = (result as GatewayProbeResult.Failed).failure
+        assertTrue(failure is GatewayFailure.CredentialUnavailable)
+        assertEquals(0, server.requestCount)
+    }
+
+    @Test
+    fun `probeConnection rejects oversized model catalog json without unbounded buffering`() = runBlocking {
+        val tightGateway = OpenAiCompatibleGateway(
+            descriptor = testDescriptor,
+            credentialVault = fakeVault,
+            clientFactory = ProviderHttpClientFactory(
+                baseClient = OkHttpClient.Builder()
+                    .connectTimeout(2, TimeUnit.SECONDS)
+                    .readTimeout(2, TimeUnit.SECONDS)
+                    .followRedirects(false)
+                    .followSslRedirects(false)
+                    .build(),
+            ),
+            responseLimits = GatewayResponseLimits(maxModelCatalogBytes = 128L),
+        )
+        fakeVault.storeCredential("conn-1", "sk-limit".toCharArray())
+        val models = (1..20).joinToString(",") { """{"id":"model-number-$it"}""" }
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setBody("""{"object":"list","data":[$models]}"""),
+        )
+
+        val result = tightGateway.probeConnection(testProfile())
+        assertTrue(result is GatewayProbeResult.Failed)
+        val failure = (result as GatewayProbeResult.Failed).failure
+        assertTrue(failure is GatewayFailure.ResponseTooLarge)
+        assertEquals(128L, (failure as GatewayFailure.ResponseTooLarge).maxBytes)
+        assertFalse(failure.isRetryable)
+    }
+
+    @Test
+    fun `sendCompletion rejects oversized chat completion json response`() = runBlocking {
+        val tightGateway = OpenAiCompatibleGateway(
+            descriptor = testDescriptor,
+            credentialVault = fakeVault,
+            clientFactory = ProviderHttpClientFactory(
+                baseClient = OkHttpClient.Builder()
+                    .connectTimeout(2, TimeUnit.SECONDS)
+                    .readTimeout(2, TimeUnit.SECONDS)
+                    .followRedirects(false)
+                    .followSslRedirects(false)
+                    .build(),
+            ),
+            responseLimits = GatewayResponseLimits(maxChatCompletionBytes = 96L),
+        )
+        fakeVault.storeCredential("conn-1", "sk-limit".toCharArray())
+        val largeReply = "x".repeat(256)
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setBody("""{"choices":[{"message":{"role":"assistant","content":"$largeReply"},"finish_reason":"stop"}]}"""),
+        )
+
+        val response = tightGateway.sendCompletion(
+            testProfile(),
+            GatewayChatRequest(
+                requestId = "req-big",
+                modelId = "gpt-4o-mini",
+                messages = listOf(GatewayChatMessage(GatewayMessageRole.USER, "Hi")),
+                stream = false,
+            ),
+        )
+        assertTrue(response is GatewayChatResponse.Failed)
+        val failure = (response as GatewayChatResponse.Failed).failure
+        assertTrue(failure is GatewayFailure.ResponseTooLarge)
+        assertEquals(96L, (failure as GatewayFailure.ResponseTooLarge).maxBytes)
+    }
+
+    @Test
+    fun `probeConnection rejects oversized http error body with ResponseTooLarge`() = runBlocking {
+        val tightGateway = OpenAiCompatibleGateway(
+            descriptor = testDescriptor,
+            credentialVault = fakeVault,
+            clientFactory = ProviderHttpClientFactory(
+                baseClient = OkHttpClient.Builder()
+                    .connectTimeout(2, TimeUnit.SECONDS)
+                    .readTimeout(2, TimeUnit.SECONDS)
+                    .followRedirects(false)
+                    .followSslRedirects(false)
+                    .build(),
+            ),
+            responseLimits = GatewayResponseLimits(maxErrorBodyBytes = 64L),
+        )
+        fakeVault.storeCredential("conn-1", "sk-limit".toCharArray())
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(502)
+                .setBody("<html>" + "error-payload-".repeat(20) + "</html>"),
+        )
+
+        val result = tightGateway.probeConnection(testProfile())
+        assertTrue(result is GatewayProbeResult.Failed)
+        val failure = (result as GatewayProbeResult.Failed).failure
+        assertTrue(failure is GatewayFailure.ResponseTooLarge)
+        assertEquals(64L, (failure as GatewayFailure.ResponseTooLarge).maxBytes)
+    }
+
+    @Test
+    fun `http error sanitization redacts echoed bearer credentials and control characters`() = runBlocking {
+        fakeVault.storeCredential("conn-1", "sk-top-secret".toCharArray())
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(401)
+                .setBody("""{"error":{"message":"Invalid header Bearer sk-top-secret\u0007 detected"}}"""),
+        )
+
+        val result = gateway.probeConnection(testProfile())
+        assertTrue(result is GatewayProbeResult.Failed)
+        val failure = (result as GatewayProbeResult.Failed).failure
+        assertTrue(failure is GatewayFailure.Authentication)
+        assertFalse(failure.userMessage.contains("sk-top-secret"))
+        assertFalse(failure.userMessage.contains("\u0007"))
+        assertTrue(failure.userMessage.contains("[REDACTED]"))
+    }
+
+    @Test
+    fun `streamCompletion blocks http redirect without transmitting credentials`() = runBlocking {
+        val targetServer = MockWebServer()
+        targetServer.start()
+        try {
+            fakeVault.storeCredential("conn-1", "sk-redirect-secret".toCharArray())
+            server.enqueue(
+                MockResponse()
+                    .setResponseCode(307)
+                    .addHeader("Location", targetServer.url("/v1/chat/completions").toString()),
+            )
+
+            val events = gateway.streamCompletion(
+                testProfile(),
+                GatewayChatRequest(
+                    requestId = "req-redir",
+                    modelId = "gpt-4o-mini",
+                    messages = listOf(GatewayChatMessage(GatewayMessageRole.USER, "Hi")),
+                ),
+            ).toList()
+
+            val failed = events.single() as GatewayStreamEvent.Failed
+            assertTrue(failed.failure is GatewayFailure.SecurityBlocked)
+            assertEquals(0, targetServer.requestCount)
+        } finally {
+            targetServer.shutdown()
+        }
+    }
+
+    @Test
+    fun `streamCompletion rejects oversized sse line through gateway`() = runBlocking {
+        val tightGateway = OpenAiCompatibleGateway(
+            descriptor = testDescriptor,
+            credentialVault = fakeVault,
+            clientFactory = ProviderHttpClientFactory(
+                baseClient = OkHttpClient.Builder()
+                    .connectTimeout(2, TimeUnit.SECONDS)
+                    .readTimeout(2, TimeUnit.SECONDS)
+                    .followRedirects(false)
+                    .followSslRedirects(false)
+                    .build(),
+            ),
+            responseLimits = GatewayResponseLimits(maxSseLineBytes = 48),
+        )
+        fakeVault.storeCredential("conn-1", "sk-stream-limit".toCharArray())
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .addHeader("Content-Type", "text/event-stream")
+                .setBody("""data: {"choices":[{"delta":{"content":"${"A".repeat(80)}"}}]}""" + "\n\n"),
+        )
+
+        val events = tightGateway.streamCompletion(
+            testProfile(),
+            GatewayChatRequest(
+                requestId = "req-sse-big",
+                modelId = "gpt-4o-mini",
+                messages = listOf(GatewayChatMessage(GatewayMessageRole.USER, "Hi")),
+            ),
+        ).toList()
+
+        val failed = events.last() as GatewayStreamEvent.Failed
+        assertTrue(failed.failure is GatewayFailure.ResponseTooLarge)
+    }
+
+    @Test(expected = SsrfBlockedException::class)
+    fun `ssrf guarded dns in loopbackOnly mode blocks private lan dns rebinding`() {
+        val dns = SsrfGuardedDns(
+            expectedHost = "localhost",
+            allowPrivateOrLocal = true,
+            loopbackOnly = true,
+            delegate = object : Dns {
+                override fun lookup(hostname: String): List<InetAddress> =
+                    listOf(InetAddress.getByAddress("localhost", byteArrayOf(192.toByte(), 168.toByte(), 1, 50)))
+            },
+        )
+        dns.lookup("localhost")
+    }
+
+    @Test
+    fun `provider http client factory enforces explicit connection specs and no redirects`() {
+        val factory = ProviderHttpClientFactory()
+        val tlsClient = factory.clientForEndpoint(
+            configuredHost = "api.example.com",
+            allowPrivateOrLocal = false,
+            loopbackOnly = false,
+            allowCleartext = false,
+        )
+        assertFalse(tlsClient.followRedirects)
+        assertFalse(tlsClient.followSslRedirects)
+        assertEquals(listOf(ConnectionSpec.MODERN_TLS), tlsClient.connectionSpecs)
+
+        val loopbackClient = factory.clientForEndpoint(
+            configuredHost = "127.0.0.1",
+            allowPrivateOrLocal = true,
+            loopbackOnly = true,
+            allowCleartext = true,
+        )
+        assertFalse(loopbackClient.followRedirects)
+        assertFalse(loopbackClient.followSslRedirects)
+        assertEquals(listOf(ConnectionSpec.CLEARTEXT), loopbackClient.connectionSpecs)
+    }
+
+    @Test
+    fun `blocks credential containing newline or control characters before network call`() = runBlocking {
+        fakeVault.storeCredential("conn-1", "sk-bad\r\nX-Injected: evil".toCharArray())
+        val result = gateway.probeConnection(testProfile())
         assertTrue(result is GatewayProbeResult.Failed)
         val failure = (result as GatewayProbeResult.Failed).failure
         assertTrue(failure is GatewayFailure.CredentialUnavailable)

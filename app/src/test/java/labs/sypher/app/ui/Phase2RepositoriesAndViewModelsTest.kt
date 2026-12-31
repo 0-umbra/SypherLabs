@@ -28,9 +28,11 @@ import labs.sypher.app.data.repository.InMemoryChatHistoryStore
 import labs.sypher.app.data.repository.InMemoryConnectionProfileStore
 import labs.sypher.app.data.repository.LiveModelCatalogRepository
 import labs.sypher.app.data.repository.PersistentChatRepository
+import labs.sypher.app.data.repository.ChatHistoryStore
 import labs.sypher.app.domain.model.ActiveChatSelection
 import labs.sypher.app.domain.model.AuthScheme
 import labs.sypher.app.domain.model.ChatDispatchResult
+import labs.sypher.app.domain.model.ChatMessage
 import labs.sypher.app.domain.model.ChatMessageStatus
 import labs.sypher.app.domain.model.ConnectionStatus
 import labs.sypher.app.domain.model.DiscoveryCategory
@@ -424,5 +426,163 @@ class Phase2RepositoriesAndViewModelsTest {
         }
 
         collectJobs.forEach { it.cancel() }
+    }
+
+    @Test
+    fun `chat repository persists terminal cancelled message even when store append suspends`() = runBlocking {
+        val delegateStore = InMemoryChatHistoryStore()
+        val slowAppendStore = object : ChatHistoryStore {
+            override val messages = delegateStore.messages
+            override suspend fun append(message: ChatMessage) {
+                delay(120)
+                delegateStore.append(message)
+            }
+            override suspend fun replaceAll(messages: List<ChatMessage>) = delegateStore.replaceAll(messages)
+            override suspend fun clear() = delegateStore.clear()
+        }
+        val slowChatRepo = PersistentChatRepository(
+            historyStore = slowAppendStore,
+            connectionRepository = connectionRepo,
+            preferencesRepository = prefsRepo,
+            gatewayRegistry = Phase2ProviderGatewayRegistry(
+                credentialVault = vault,
+                clientFactory = ProviderHttpClientFactory(
+                    baseClient = OkHttpClient.Builder()
+                        .connectTimeout(2, TimeUnit.SECONDS)
+                        .readTimeout(2, TimeUnit.SECONDS)
+                        .followRedirects(false)
+                        .followSslRedirects(false)
+                        .build(),
+                ),
+            ),
+            repositoryScope = repoScope,
+            clock = { 4_000L },
+        )
+
+        val saveResult = connectionRepo.saveConnection(
+            draft = ProviderConnectionDraft(
+                displayName = "Slow Store Host",
+                kind = ProviderKind.OPENAI_COMPATIBLE,
+                baseUrl = server.url("/v1").toString(),
+                authScheme = AuthScheme.BEARER_KEYSTORE,
+            ),
+            apiKey = "sk-slow-store".toCharArray(),
+        ) as ConnectionMutationResult.Saved
+        server.enqueue(MockResponse().setResponseCode(200).setBody("""{"data":[{"id":"gpt-4o"}]}"""))
+        connectionRepo.probeConnection(saveResult.profile.id)
+
+        val slowBody = Buffer().writeUtf8(
+            """data: {"choices":[{"delta":{"content":"Working"}}]}""" + "\n\n" +
+                ": keepalive\n\n".repeat(120),
+        )
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .addHeader("Content-Type", "text/event-stream")
+                .setBody(slowBody)
+                .throttleBody(64, 150, TimeUnit.MILLISECONDS),
+        )
+
+        slowChatRepo.sendMessage("Test NonCancellable")
+        withTimeout(10_000) {
+            slowChatRepo.messages.first { it.lastOrNull()?.content == "Working" }
+            slowChatRepo.cancelActiveResponse()
+        }
+
+        val persisted = delegateStore.messages.first()
+        assertEquals(2, persisted.size)
+        assertEquals(ChatMessageStatus.CANCELLED, persisted.last().status)
+        assertEquals("Working", persisted.last().content)
+    }
+
+    @Test
+    fun `chat repository enforces maxAssistantBufferChars safety cap`() = runBlocking {
+        val registry = Phase2ProviderGatewayRegistry(
+            credentialVault = vault,
+            clientFactory = ProviderHttpClientFactory(
+                baseClient = OkHttpClient.Builder()
+                    .connectTimeout(2, TimeUnit.SECONDS)
+                    .readTimeout(2, TimeUnit.SECONDS)
+                    .followRedirects(false)
+                    .followSslRedirects(false)
+                    .build(),
+            ),
+        )
+        val cappedChatRepo = PersistentChatRepository(
+            historyStore = InMemoryChatHistoryStore(),
+            connectionRepository = connectionRepo,
+            preferencesRepository = prefsRepo,
+            gatewayRegistry = registry,
+            repositoryScope = repoScope,
+            maxAssistantBufferChars = 10,
+            clock = { 5_000L },
+        )
+
+        val saveResult = connectionRepo.saveConnection(
+            draft = ProviderConnectionDraft(
+                displayName = "Capped Stream Host",
+                kind = ProviderKind.OPENAI_COMPATIBLE,
+                baseUrl = server.url("/v1").toString(),
+                authScheme = AuthScheme.BEARER_KEYSTORE,
+            ),
+            apiKey = "sk-cap".toCharArray(),
+        ) as ConnectionMutationResult.Saved
+        server.enqueue(MockResponse().setResponseCode(200).setBody("""{"data":[{"id":"gpt-cap"}]}"""))
+        connectionRepo.probeConnection(saveResult.profile.id)
+
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .addHeader("Content-Type", "text/event-stream")
+                .setBody(
+                    """data: {"choices":[{"delta":{"content":"123456"}}]}""" + "\n\n" +
+                        """data: {"choices":[{"delta":{"content":"789012"}}]}""" + "\n\n" +
+                        "data: [DONE]\n\n",
+                ),
+        )
+        cappedChatRepo.sendMessage("Test cap")
+        withTimeout(10_000) {
+            while (cappedChatRepo.isStreaming.first()) {
+                delay(20)
+            }
+        }
+        val persisted = cappedChatRepo.messages.first()
+        assertEquals(2, persisted.size)
+        assertEquals(ChatMessageStatus.FAILED, persisted.last().status)
+        assertEquals(false, persisted.last().retryable)
+    }
+
+    @Test
+    fun `connection repository rejects invalid header chars in api key and clears input`() = runBlocking {
+        val badSecret = "sk-bad\nheader".toCharArray()
+        val result = connectionRepo.saveConnection(
+            draft = ProviderConnectionDraft(
+                displayName = "Bad Secret",
+                kind = ProviderKind.OPENAI_COMPATIBLE,
+                baseUrl = server.url("/v1").toString(),
+                authScheme = AuthScheme.BEARER_KEYSTORE,
+            ),
+            apiKey = badSecret,
+        )
+        assertTrue(result is ConnectionMutationResult.ValidationError)
+        assertTrue(badSecret.all { it == '\u0000' })
+    }
+
+    @Test
+    fun `connections viewmodel clears apiKeyInput when switching to NONE_LOCAL`() = runBlocking {
+        val registry = Phase2ProviderGatewayRegistry(vault)
+        val connectionsVm = ConnectionsViewModel(connectionRepo, registry, vault, prefsRepo)
+
+        connectionsVm.openNewConnection(ProviderKind.SELF_HOSTED)
+        connectionsVm.updateEditor {
+            it.copy(
+                authScheme = AuthScheme.BEARER_KEYSTORE,
+                apiKeyInput = "sk-temporary",
+            )
+        }
+        assertEquals("sk-temporary", connectionsVm.uiState.value.editor?.apiKeyInput)
+
+        connectionsVm.updateEditor { it.copy(authScheme = AuthScheme.NONE_LOCAL) }
+        assertEquals("", connectionsVm.uiState.value.editor?.apiKeyInput)
     }
 }

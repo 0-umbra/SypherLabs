@@ -211,6 +211,12 @@ class DataStorePersistenceTest {
 
             store.removeRecord("conn-1")
             assertNull(store.readRecord("conn-1"))
+
+            // Corrupt JSON in encrypted store yields null safely (treated as unrecoverable)
+            ds.edit { prefs ->
+                prefs[stringPreferencesKey("vault_entry_conn-corrupt")] = "{not-valid-json"
+            }
+            assertNull(store.readRecord("conn-corrupt"))
         } finally {
             dsScope.cancel()
         }

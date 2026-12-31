@@ -8,10 +8,13 @@ import labs.sypher.app.domain.gateway.CredentialUseResult
 import labs.sypher.app.domain.gateway.CredentialVaultResult
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.security.KeyStoreException
+import java.util.Base64
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 
@@ -82,6 +85,26 @@ class AndroidKeystoreCredentialVaultTest {
     }
 
     @Test
+    fun `uses distinct randomized ivs across repeated encryptions of identical secret`() = runTest {
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        val store = InMemoryEncryptedCredentialStore()
+        val vault = AndroidKeystoreCredentialVault(
+            keyProvider = FakeKeyMaterialProvider(),
+            encryptedStore = store,
+            ioDispatcher = dispatcher,
+        )
+
+        vault.storeCredential("conn-1", "sk-identical".toCharArray())
+        val first = store.readRecord("conn-1")!!
+        vault.storeCredential("conn-1", "sk-identical".toCharArray())
+        val second = store.readRecord("conn-1")!!
+
+        assertNotEquals(first.ivBase64, second.ivBase64)
+        assertNotEquals(first.ciphertextBase64, second.ciphertextBase64)
+        assertEquals(12, Base64.getDecoder().decode(second.ivBase64).size)
+    }
+
+    @Test
     fun `binds aad to connection id so transplanted ciphertext fails integrity check`() = runTest {
         val dispatcher = UnconfinedTestDispatcher(testScheduler)
         val store = InMemoryEncryptedCredentialStore()
@@ -98,6 +121,52 @@ class AndroidKeystoreCredentialVaultTest {
 
         val useResult = vault.withCredential("conn-2") { String(it) }
         assertTrue(useResult is CredentialUseResult.Invalidated)
+    }
+
+    @Test
+    fun `tampered ciphertext or truncated gcm payload fails closed as invalidated`() = runTest {
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        val store = InMemoryEncryptedCredentialStore()
+        val vault = AndroidKeystoreCredentialVault(
+            keyProvider = FakeKeyMaterialProvider(),
+            encryptedStore = store,
+            ioDispatcher = dispatcher,
+        )
+
+        vault.storeCredential("conn-1", "sk-authentic".toCharArray())
+        val original = store.readRecord("conn-1")!!
+        val bytes = Base64.getDecoder().decode(original.ciphertextBase64)
+        bytes[0] = (bytes[0].toInt() xor 0xFF).toByte()
+        store.writeRecord(
+            "conn-1",
+            original.copy(ciphertextBase64 = Base64.getEncoder().encodeToString(bytes)),
+        )
+
+        assertTrue(vault.withCredential("conn-1") { String(it) } is CredentialUseResult.Invalidated)
+
+        // Truncated ciphertext (< GCM tag size) also fails status + read checks
+        store.writeRecord(
+            "conn-1",
+            original.copy(ciphertextBase64 = Base64.getEncoder().encodeToString(byteArrayOf(1, 2, 3))),
+        )
+        assertEquals(CredentialRecordStatus.INVALIDATED, vault.credentialStatus("conn-1"))
+        assertTrue(vault.withCredential("conn-1") { String(it) } is CredentialUseResult.Invalidated)
+    }
+
+    @Test
+    fun `malformed base64 stored record fails closed as invalidated`() = runTest {
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        val store = InMemoryEncryptedCredentialStore()
+        val vault = AndroidKeystoreCredentialVault(
+            keyProvider = FakeKeyMaterialProvider(),
+            encryptedStore = store,
+            ioDispatcher = dispatcher,
+        )
+        vault.storeCredential("conn-seed", "sk-seed".toCharArray())
+        store.writeRecord("conn-bad", EncryptedCredentialRecord(ivBase64 = "!!!", ciphertextBase64 = "???"))
+
+        assertEquals(CredentialRecordStatus.INVALIDATED, vault.credentialStatus("conn-bad"))
+        assertTrue(vault.withCredential("conn-bad") { String(it) } is CredentialUseResult.Invalidated)
     }
 
     @Test
@@ -142,7 +211,6 @@ class AndroidKeystoreCredentialVaultTest {
         val reStored = vault.storeCredential("conn-new", "sk-new-key".toCharArray())
         assertEquals(CredentialVaultResult.Stored, reStored)
 
-        // Orphaned blob from invalidated key was wiped during master-key rotation.
         assertEquals(CredentialRecordStatus.MISSING, vault.credentialStatus("conn-old"))
         val newRead = vault.withCredential("conn-new") { String(it) }
         assertEquals("sk-new-key", (newRead as CredentialUseResult.Success).value)
@@ -166,7 +234,24 @@ class AndroidKeystoreCredentialVaultTest {
 
         assertTrue(result is CredentialVaultResult.Unavailable)
         assertTrue(secret.all { it == '\u0000' })
-        assertEquals(null, store.readRecord("conn-1"))
+        assertNull(store.readRecord("conn-1"))
+    }
+
+    @Test
+    fun `blank secret is rejected and wiped without persisting record`() = runTest {
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        val store = InMemoryEncryptedCredentialStore()
+        val vault = AndroidKeystoreCredentialVault(
+            keyProvider = FakeKeyMaterialProvider(),
+            encryptedStore = store,
+            ioDispatcher = dispatcher,
+        )
+
+        val blank = "   ".toCharArray()
+        val result = vault.storeCredential("conn-1", blank)
+        assertTrue(result is CredentialVaultResult.Unavailable)
+        assertTrue(blank.all { it == '\u0000' })
+        assertNull(store.readRecord("conn-1"))
     }
 
     @Test

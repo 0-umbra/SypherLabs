@@ -64,8 +64,8 @@ class EndpointValidatorTest {
     }
 
     @Test
-    fun `non loopback private lan http blocks sending authentication credentials`() {
-        val result = EndpointValidator.validate(
+    fun `non loopback private lan http is rejected with clear cleartext policy explanation`() {
+        val withAuth = EndpointValidator.validate(
             ProviderConnectionDraft(
                 displayName = "LAN With Auth",
                 kind = ProviderKind.SELF_HOSTED,
@@ -73,15 +73,14 @@ class EndpointValidatorTest {
                 authScheme = AuthScheme.BEARER_KEYSTORE,
             ),
         )
+        assertTrue(withAuth is EndpointValidationResult.Invalid)
+        assertTrue(
+            (withAuth as EndpointValidationResult.Invalid).errors.any {
+                it.contains("127.0.0.1", ignoreCase = true) && it.contains("https://", ignoreCase = true)
+            },
+        )
 
-        assertTrue(result is EndpointValidationResult.Invalid)
-        val errors = (result as EndpointValidationResult.Invalid).errors
-        assertTrue(errors.any { it.contains("non-loopback", ignoreCase = true) })
-    }
-
-    @Test
-    fun `non loopback private lan http without credentials validates with clear http warning`() {
-        val result = EndpointValidator.validate(
+        val withoutAuth = EndpointValidator.validate(
             ProviderConnectionDraft(
                 displayName = "Lab Server",
                 kind = ProviderKind.SELF_HOSTED,
@@ -89,28 +88,66 @@ class EndpointValidatorTest {
                 authScheme = AuthScheme.NONE_LOCAL,
             ),
         )
-
-        assertTrue(result is EndpointValidationResult.Valid)
-        val valid = result as EndpointValidationResult.Valid
-        assertEquals(EndpointClassification.HTTP_PRIVATE_LAN, valid.classification)
-        assertTrue(valid.warnings.isNotEmpty())
+        assertTrue(withoutAuth is EndpointValidationResult.Invalid)
+        assertTrue(
+            (withoutAuth as EndpointValidationResult.Invalid).errors.any {
+                it.contains("network security policy", ignoreCase = true)
+            },
+        )
     }
 
     @Test
-    fun `loopback http is allowed with credentials and emits http warning`() {
+    fun `self hosted https private lan validates cleanly with private lan classification`() {
         val result = EndpointValidator.validate(
             ProviderConnectionDraft(
-                displayName = "Loopback Tunnel",
+                displayName = "LAN TLS Server",
                 kind = ProviderKind.SELF_HOSTED,
-                baseUrl = "http://127.0.0.1:11434/v1",
+                baseUrl = "https://192.168.1.42:8443/v1",
                 authScheme = AuthScheme.BEARER_KEYSTORE,
             ),
         )
 
         assertTrue(result is EndpointValidationResult.Valid)
         val valid = result as EndpointValidationResult.Valid
-        assertEquals(EndpointClassification.HTTP_LOOPBACK, valid.classification)
-        assertTrue(valid.warnings.any { it.contains("HTTP", ignoreCase = true) })
+        assertEquals(EndpointClassification.HTTPS_LOCAL_OR_LAN, valid.classification)
+    }
+
+    @Test
+    fun `loopback http is allowed only for android cleartext permitted hosts`() {
+        for (host in listOf("localhost", "127.0.0.1", "10.0.2.2")) {
+            val result = EndpointValidator.validate(
+                ProviderConnectionDraft(
+                    displayName = "Loopback Tunnel",
+                    kind = ProviderKind.SELF_HOSTED,
+                    baseUrl = "http://$host:11434/v1",
+                    authScheme = AuthScheme.BEARER_KEYSTORE,
+                ),
+            )
+            assertTrue("Expected $host HTTP to be permitted", result is EndpointValidationResult.Valid)
+            val valid = result as EndpointValidationResult.Valid
+            assertEquals(EndpointClassification.HTTP_LOOPBACK, valid.classification)
+            assertTrue(valid.warnings.any { it.contains("HTTP", ignoreCase = true) })
+        }
+
+        val ipv6LoopbackHttp = EndpointValidator.validate(
+            ProviderConnectionDraft(
+                displayName = "IPv6 Loopback HTTP",
+                kind = ProviderKind.SELF_HOSTED,
+                baseUrl = "http://[::1]:11434/v1",
+                authScheme = AuthScheme.NONE_LOCAL,
+            ),
+        )
+        assertTrue(ipv6LoopbackHttp is EndpointValidationResult.Invalid)
+
+        val altLoopbackHttp = EndpointValidator.validate(
+            ProviderConnectionDraft(
+                displayName = "Alt Loopback HTTP",
+                kind = ProviderKind.SELF_HOSTED,
+                baseUrl = "http://127.0.0.2:11434/v1",
+                authScheme = AuthScheme.NONE_LOCAL,
+            ),
+        )
+        assertTrue(altLoopbackHttp is EndpointValidationResult.Invalid)
     }
 
     @Test
@@ -122,26 +159,75 @@ class EndpointValidatorTest {
     }
 
     @Test
-    fun `blocks link local metadata and unspecified hosts`() {
-        val metadata = EndpointValidator.validate(
-            ProviderConnectionDraft(
-                displayName = "Metadata Probe",
-                kind = ProviderKind.SELF_HOSTED,
-                baseUrl = "http://169.254.169.254/latest",
-                authScheme = AuthScheme.NONE_LOCAL,
-            ),
+    fun `blocks link local metadata multicast cgnat http and unspecified hosts`() {
+        val blockedUrls = listOf(
+            "http://169.254.169.254/latest",
+            "https://169.254.169.254/latest",
+            "http://0.0.0.0:8080/v1",
+            "https://[::]/v1",
+            "https://[fe80::1]/v1",
+            "https://[ff02::1]/v1",
+            "https://224.0.0.1/v1",
+            "http://100.64.0.1/v1",
+            "https://[::ffff:169.254.169.254]/v1",
+            "https://[64:ff9b::127.0.0.1]/v1",
+            "https://[fec0::1]/v1",
+            "https://metadata.google.internal/computeMetadata/v1",
+            "https://metadata.goog/computeMetadata/v1",
         )
-        val unspecified = EndpointValidator.validate(
-            ProviderConnectionDraft(
-                displayName = "Zero Host",
-                kind = ProviderKind.SELF_HOSTED,
-                baseUrl = "http://0.0.0.0:8080/v1",
-                authScheme = AuthScheme.NONE_LOCAL,
-            ),
-        )
+        for (url in blockedUrls) {
+            val res = EndpointValidator.validate(
+                ProviderConnectionDraft(
+                    displayName = "Blocked Target",
+                    kind = ProviderKind.SELF_HOSTED,
+                    baseUrl = url,
+                    authScheme = AuthScheme.NONE_LOCAL,
+                ),
+            )
+            assertTrue("Expected $url to be rejected", res is EndpointValidationResult.Invalid)
+        }
+    }
 
-        assertTrue(metadata is EndpointValidationResult.Invalid)
-        assertTrue(unspecified is EndpointValidationResult.Invalid)
+    @Test
+    fun `allows public domains beginning with ff without false ipv6 multicast match`() {
+        val result = EndpointValidator.validate(
+            ProviderConnectionDraft(
+                displayName = "FF Domain",
+                kind = ProviderKind.OPENAI_COMPATIBLE,
+                baseUrl = "https://ffserver.example.com/v1",
+                authScheme = AuthScheme.BEARER_KEYSTORE,
+            ),
+        )
+        assertTrue(result is EndpointValidationResult.Valid)
+        assertEquals(
+            EndpointClassification.HTTPS_REMOTE,
+            (result as EndpointValidationResult.Valid).classification,
+        )
+    }
+
+    @Test
+    fun `rejects obfuscated ip encodings zone ids trailing dots backslashes and path traversal`() {
+        val maliciousUrls = listOf(
+            "https://0x7f000001/v1",
+            "https://2130706433/v1",
+            "https://0177.0.0.1/v1",
+            "https://[fe80::1%25eth0]/v1",
+            "https://api.example.com./v1",
+            "https://api.example.com/v1/../admin",
+            "https://api.example.com/v1\\..\\admin",
+            "https://api.example.com/v1#frag",
+        )
+        for (url in maliciousUrls) {
+            val res = EndpointValidator.validate(
+                ProviderConnectionDraft(
+                    displayName = "Obfuscated Host",
+                    kind = ProviderKind.CUSTOM_BASE_URL,
+                    baseUrl = url,
+                    authScheme = AuthScheme.BEARER_KEYSTORE,
+                ),
+            )
+            assertTrue("Expected $url to be rejected", res is EndpointValidationResult.Invalid)
+        }
     }
 
     @Test
@@ -165,6 +251,8 @@ class EndpointValidatorTest {
         assertFalse(EndpointValidator.isLocalOrPrivateHost("172.15.0.1"))
         assertFalse(EndpointValidator.isLocalOrPrivateHost("172.32.0.1"))
         assertTrue(EndpointValidator.isLocalOrPrivateHost("ollama.local"))
+        assertTrue(EndpointValidator.isLocalOrPrivateHost("fc00::1"))
+        assertTrue(EndpointValidator.isLocalOrPrivateHost("fd12:3456:789a::1"))
     }
 
     @Test
@@ -217,20 +305,62 @@ class EndpointValidatorTest {
     }
 
     @Test
-    fun `resolved address guard blocks private loopback for remote hosts and metadata always`() {
+    fun `resolved address guard blocks private loopback for remote hosts loopbackOnly violations and metadata always`() {
         val loopback = InetAddress.getByName("127.0.0.1")
+        val emulatorHost = InetAddress.getByName("10.0.2.2")
         val privateLan = InetAddress.getByName("192.168.1.15")
         val metadata = InetAddress.getByName("169.254.169.254")
+        val cgnat = InetAddress.getByName("100.64.1.1")
         val publicIp = InetAddress.getByName("93.184.216.34")
+        val ipv4MappedMetadata = InetAddress.getByAddress(
+            byteArrayOf(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -1, -1, 169.toByte(), 254.toByte(), 169.toByte(), 254.toByte()),
+        )
 
         assertTrue(EndpointValidator.isDisallowedResolvedAddress(loopback, allowPrivateOrLocal = false))
         assertTrue(EndpointValidator.isDisallowedResolvedAddress(privateLan, allowPrivateOrLocal = false))
         assertTrue(EndpointValidator.isDisallowedResolvedAddress(metadata, allowPrivateOrLocal = false))
         assertTrue(EndpointValidator.isDisallowedResolvedAddress(metadata, allowPrivateOrLocal = true))
+        assertTrue(EndpointValidator.isDisallowedResolvedAddress(cgnat, allowPrivateOrLocal = false))
+        assertFalse(EndpointValidator.isDisallowedResolvedAddress(cgnat, allowPrivateOrLocal = true))
+        assertTrue(EndpointValidator.isDisallowedResolvedAddress(ipv4MappedMetadata, allowPrivateOrLocal = true))
 
         assertFalse(EndpointValidator.isDisallowedResolvedAddress(loopback, allowPrivateOrLocal = true))
         assertFalse(EndpointValidator.isDisallowedResolvedAddress(privateLan, allowPrivateOrLocal = true))
         assertFalse(EndpointValidator.isDisallowedResolvedAddress(publicIp, allowPrivateOrLocal = false))
+
+        // loopbackOnly mode blocks private LAN & public IPs even if DNS returns them for localhost
+        assertFalse(
+            EndpointValidator.isDisallowedResolvedAddress(
+                address = loopback,
+                allowPrivateOrLocal = true,
+                loopbackOnly = true,
+                expectedHost = "localhost",
+            ),
+        )
+        assertTrue(
+            EndpointValidator.isDisallowedResolvedAddress(
+                address = privateLan,
+                allowPrivateOrLocal = true,
+                loopbackOnly = true,
+                expectedHost = "localhost",
+            ),
+        )
+        assertTrue(
+            EndpointValidator.isDisallowedResolvedAddress(
+                address = publicIp,
+                allowPrivateOrLocal = true,
+                loopbackOnly = true,
+                expectedHost = "localhost",
+            ),
+        )
+        assertFalse(
+            EndpointValidator.isDisallowedResolvedAddress(
+                address = emulatorHost,
+                allowPrivateOrLocal = true,
+                loopbackOnly = true,
+                expectedHost = "10.0.2.2",
+            ),
+        )
     }
 
     @Test

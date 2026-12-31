@@ -396,6 +396,14 @@ class FoundationConnectionRepository(
             }
 
             val hasNonBlankKeyInput = apiKey != null && apiKey.isNotEmpty() && apiKey.any { !it.isWhitespace() }
+            if (hasNonBlankKeyInput && effectiveAuth != AuthScheme.NONE_LOCAL && !clearStoredCredential) {
+                val invalidHeaderChar = apiKey!!.any { ch -> ch != '\t' && ch !in '\u0020'..'\u007e' }
+                if (invalidHeaderChar) {
+                    return ConnectionMutationResult.ValidationError(
+                        listOf("API key contains unsupported control, newline, or non-ASCII characters."),
+                    )
+                }
+            }
 
             var resolvedAlias: String? = null
             val resolvedCredState: CredentialStorageState = when {

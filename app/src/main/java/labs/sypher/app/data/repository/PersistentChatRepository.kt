@@ -9,6 +9,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -19,9 +20,13 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
+import labs.sypher.app.data.network.GatewayResponseLimits
 import labs.sypher.app.domain.gateway.ProviderGatewayRegistry
 import labs.sypher.app.domain.model.ActiveChatSelection
 import labs.sypher.app.domain.model.ChatDispatchResult
@@ -187,11 +192,13 @@ class PersistentChatRepository(
     private val preferencesRepository: PreferencesRepository,
     private val gatewayRegistry: ProviderGatewayRegistry,
     private val repositoryScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
+    private val maxAssistantBufferChars: Int = GatewayResponseLimits.DEFAULT_MAX_SSE_ACCUMULATED_BYTES,
     private val clock: () -> Long = { System.currentTimeMillis() },
 ) : ChatRepository {
 
     private val streamingDraft = MutableStateFlow<ChatMessage?>(null)
     private val streamingFlag = MutableStateFlow(false)
+    private val dispatchMutex = Mutex()
     private var activeJob: Job? = null
 
     override val isStreaming: Flow<Boolean> = streamingFlag.asStateFlow()
@@ -265,19 +272,19 @@ class PersistentChatRepository(
     override suspend fun sendMessage(
         rawPrompt: String,
         systemDirective: String?,
-    ): ChatDispatchResult {
+    ): ChatDispatchResult = dispatchMutex.withLock {
         val trimmed = rawPrompt.trim()
         if (trimmed.isEmpty()) {
-            return ChatDispatchResult.ValidationError("Enter a prompt message before sending.")
+            return@withLock ChatDispatchResult.ValidationError("Enter a prompt message before sending.")
         }
         if (streamingFlag.value) {
-            return ChatDispatchResult.ValidationError("Cancel or wait for the active response first.")
+            return@withLock ChatDispatchResult.ValidationError("Cancel or wait for the active response first.")
         }
 
         val selection = activeSelection.first()
         if (selection !is ActiveChatSelection.Ready) {
             val unavailable = selection as ActiveChatSelection.Unavailable
-            return ChatDispatchResult.ProviderUnavailable(
+            return@withLock ChatDispatchResult.ProviderUnavailable(
                 headline = unavailable.headline,
                 explanation = unavailable.explanation,
             )
@@ -299,7 +306,7 @@ class PersistentChatRepository(
         historyStore.append(userMessage)
         val fullConversation = priorHistory + userMessage
 
-        return launchStreamForConversation(
+        launchStreamForConversation(
             selection = selection,
             conversation = fullConversation,
             userMessageId = userMessage.id,
@@ -315,14 +322,14 @@ class PersistentChatRepository(
         }
     }
 
-    override suspend fun retryLastTurn(): ChatDispatchResult {
+    override suspend fun retryLastTurn(): ChatDispatchResult = dispatchMutex.withLock {
         if (streamingFlag.value) {
-            return ChatDispatchResult.ValidationError("A response is already streaming.")
+            return@withLock ChatDispatchResult.ValidationError("A response is already streaming.")
         }
         val selection = activeSelection.first()
         if (selection !is ActiveChatSelection.Ready) {
             val unavailable = selection as ActiveChatSelection.Unavailable
-            return ChatDispatchResult.ProviderUnavailable(
+            return@withLock ChatDispatchResult.ProviderUnavailable(
                 headline = unavailable.headline,
                 explanation = unavailable.explanation,
             )
@@ -330,17 +337,17 @@ class PersistentChatRepository(
 
         val history = historyStore.messages.first()
         val last = history.lastOrNull()
-            ?: return ChatDispatchResult.ValidationError("Nothing to retry yet.")
+            ?: return@withLock ChatDispatchResult.ValidationError("Nothing to retry yet.")
         if (last.status != ChatMessageStatus.FAILED && last.status != ChatMessageStatus.CANCELLED) {
-            return ChatDispatchResult.ValidationError("The latest response did not fail or cancel.")
+            return@withLock ChatDispatchResult.ValidationError("The latest response did not fail or cancel.")
         }
 
         val trimmedHistory = history.dropLast(1)
         val lastUser = trimmedHistory.lastOrNull { it.role == ChatRole.USER }
-            ?: return ChatDispatchResult.ValidationError("No prompt message found to retry.")
+            ?: return@withLock ChatDispatchResult.ValidationError("No prompt message found to retry.")
 
         historyStore.replaceAll(trimmedHistory)
-        return launchStreamForConversation(
+        launchStreamForConversation(
             selection = selection,
             conversation = trimmedHistory,
             userMessageId = lastUser.id,
@@ -350,8 +357,10 @@ class PersistentChatRepository(
 
     override suspend fun clearSession() {
         cancelActiveResponse()
-        streamingDraft.value = null
-        historyStore.clear()
+        dispatchMutex.withLock {
+            streamingDraft.value = null
+            historyStore.clear()
+        }
     }
 
     private fun launchStreamForConversation(
@@ -390,13 +399,40 @@ class PersistentChatRepository(
             try {
                 val gateway = gatewayRegistry.gatewayFor(connection.kind)
                 gateway.streamCompletion(connection, request).collect { event ->
+                    if (finalized) return@collect
                     when (event) {
                         is GatewayStreamEvent.Started -> Unit
                         is GatewayStreamEvent.Delta -> {
-                            buffer.append(event.text)
-                            streamingDraft.value = streamingDraft.value?.copy(
-                                content = buffer.toString(),
-                            )
+                            if (buffer.length + event.text.length > maxAssistantBufferChars) {
+                                val failure = GatewayFailure.ResponseTooLarge(
+                                    maxBytes = maxAssistantBufferChars.toLong(),
+                                    userMessage = "Assistant response buffer exceeded the $maxAssistantBufferChars-character safety limit.",
+                                )
+                                val partial = buffer.toString()
+                                val failed = ChatMessage(
+                                    id = assistantId,
+                                    role = if (partial.isEmpty()) ChatRole.ERROR else ChatRole.ASSISTANT,
+                                    content = if (partial.isEmpty()) failure.userMessage else partial,
+                                    status = ChatMessageStatus.FAILED,
+                                    statusLabel = "$modelId · ${failureTitle(failure)}",
+                                    timestampEpochMs = clock(),
+                                    modelId = modelId,
+                                    connectionId = connection.id,
+                                    errorDetail = if (partial.isEmpty()) null else failure.userMessage,
+                                    retryable = false,
+                                )
+                                streamingDraft.value = null
+                                withContext(NonCancellable) {
+                                    historyStore.append(failed)
+                                }
+                                finalized = true
+                                activeJob?.cancel(CancellationException("Assistant buffer safety limit exceeded."))
+                            } else {
+                                buffer.append(event.text)
+                                streamingDraft.value = streamingDraft.value?.copy(
+                                    content = buffer.toString(),
+                                )
+                            }
                         }
                         is GatewayStreamEvent.Completed -> {
                             val finalContent = buffer.toString()
@@ -411,7 +447,9 @@ class PersistentChatRepository(
                                 connectionId = connection.id,
                             )
                             streamingDraft.value = null
-                            historyStore.append(completed)
+                            withContext(NonCancellable) {
+                                historyStore.append(completed)
+                            }
                             finalized = true
                         }
                         is GatewayStreamEvent.Failed -> {
@@ -426,10 +464,17 @@ class PersistentChatRepository(
                                 modelId = modelId,
                                 connectionId = connection.id,
                                 errorDetail = if (partial.isEmpty()) null else event.failure.userMessage,
-                                retryable = event.failure.isRetryable || partial.isEmpty(),
+                                retryable = event.failure.isRetryable || (
+                                    partial.isEmpty() &&
+                                        event.failure !is GatewayFailure.SecurityBlocked &&
+                                        event.failure !is GatewayFailure.ResponseTooLarge &&
+                                        event.failure !is GatewayFailure.UnsupportedProvider
+                                    ),
                             )
                             streamingDraft.value = null
-                            historyStore.append(failed)
+                            withContext(NonCancellable) {
+                                historyStore.append(failed)
+                            }
                             finalized = true
                         }
                     }
@@ -453,7 +498,10 @@ class PersistentChatRepository(
                         retryable = true,
                     )
                     streamingDraft.value = null
-                    historyStore.append(fallbackMsg)
+                    withContext(NonCancellable) {
+                        historyStore.append(fallbackMsg)
+                    }
+                    finalized = true
                 }
             } catch (_: CancellationException) {
                 if (!finalized) {
@@ -475,7 +523,10 @@ class PersistentChatRepository(
                         retryable = true,
                     )
                     streamingDraft.value = null
-                    historyStore.append(cancelledMsg)
+                    withContext(NonCancellable) {
+                        historyStore.append(cancelledMsg)
+                    }
+                    finalized = true
                 }
             } finally {
                 streamingDraft.value = null
@@ -520,6 +571,7 @@ class PersistentChatRepository(
         is GatewayFailure.SecurityBlocked -> "Blocked"
         is GatewayFailure.CredentialUnavailable -> "Credential Error"
         is GatewayFailure.MalformedResponse -> "Bad Response"
+        is GatewayFailure.ResponseTooLarge -> "Response Too Large"
         is GatewayFailure.UnsupportedProvider -> "Unsupported"
         is GatewayFailure.Http -> "HTTP ${failure.httpStatus}"
         is GatewayFailure.Network -> "Network Error"

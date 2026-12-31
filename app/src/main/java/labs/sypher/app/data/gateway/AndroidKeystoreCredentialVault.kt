@@ -161,11 +161,12 @@ class AndroidKeyStoreKeyMaterialProvider : KeyMaterialProvider {
  * Android Keystore-backed AES-256-GCM credential vault.
  *
  * Security invariants:
- * - Master key is generated and confined inside AndroidKeyStore hardware/OS keystore.
+ * - Master key is generated inside `AndroidKeyStore` (`AES/GCM/NoPadding`, 256-bit, randomized IV).
+ *   Hardware TEE / StrongBox backing depends on device support and is not separately attested here.
  * - Only random-IV AES-GCM ciphertext + IV are persisted; plaintext secrets are never stored.
  * - Each record binds its [connectionId] as GCM AAD to prevent ciphertext swapping.
  * - All temporary [CharArray] and [ByteArray] secret buffers are wiped in `finally` blocks.
- * - Missing or permanently invalidated Keystore keys fail closed without plaintext fallback.
+ * - Missing, tampered, or permanently invalidated Keystore keys fail closed without plaintext fallback.
  */
 class AndroidKeystoreCredentialVault(
     private val keyProvider: KeyMaterialProvider = AndroidKeyStoreKeyMaterialProvider(),
@@ -180,10 +181,11 @@ class AndroidKeystoreCredentialVault(
         isKeystoreEnabled = true,
         summary = "Credentials are encrypted with Android Keystore AES-256-GCM before storage.",
         guarantees = listOf(
-            "API keys are sealed with an AndroidKeyStore AES-GCM key and never saved in plaintext.",
-            "Each credential ciphertext binds its connection ID as GCM Additional Authenticated Data.",
-            "Temporary CharArray buffers are zeroed immediately in finally blocks and never logged.",
-            "Missing or invalidated Keystore keys fail closed with no plaintext fallback.",
+            "API keys are sealed with an AndroidKeyStore 256-bit AES-GCM key and never saved in plaintext.",
+            "Each credential ciphertext binds its connection ID as GCM Additional Authenticated Data (AAD).",
+            "Temporary CharArray and ByteArray buffers are zeroed in finally blocks and never logged.",
+            "Missing, tampered, or invalidated Keystore keys fail closed with no plaintext fallback.",
+            "Hardware TEE/StrongBox backing depends on device support and is not explicitly attested in v0.2.0.",
         ),
     )
 
@@ -192,11 +194,11 @@ class AndroidKeystoreCredentialVault(
         secret: CharArray,
     ): CredentialVaultResult = withContext(ioDispatcher) {
         val encodedSecret = CharArray(secret.size)
-        secret.copyInto(encodedSecret)
-        secret.fill('\u0000')
-
         var plaintextBytes: ByteArray? = null
         try {
+            secret.copyInto(encodedSecret)
+            secret.fill('\u0000')
+
             if (connectionId.isBlank() || encodedSecret.isEmpty() || encodedSecret.all { it.isWhitespace() }) {
                 return@withContext CredentialVaultResult.Unavailable(
                     "API key cannot be empty.",
@@ -204,6 +206,7 @@ class AndroidKeystoreCredentialVault(
             }
 
             plaintextBytes = charArrayToUtf8Bytes(encodedSecret)
+            encodedSecret.fill('\u0000')
             val aad = connectionId.toByteArray(StandardCharsets.UTF_8)
 
             val record = mutex.withLock {
@@ -214,7 +217,7 @@ class AndroidKeystoreCredentialVault(
             }
             encryptedStore.writeRecord(connectionId, record)
             CredentialVaultResult.Stored
-        } catch (invalidated: KeyPermanentlyInvalidatedException) {
+        } catch (_: KeyPermanentlyInvalidatedException) {
             CredentialVaultResult.Invalidated(
                 "Android Keystore key was invalidated and could not be recovered. Re-enter credentials.",
             )
@@ -231,6 +234,7 @@ class AndroidKeystoreCredentialVault(
                 "Failed to seal credential safely inside Android Keystore.",
             )
         } finally {
+            secret.fill('\u0000')
             encodedSecret.fill('\u0000')
             plaintextBytes?.fill(0)
         }
@@ -239,11 +243,18 @@ class AndroidKeystoreCredentialVault(
     override suspend fun credentialStatus(connectionId: String): CredentialRecordStatus =
         withContext(ioDispatcher) {
             val record = encryptedStore.readRecord(connectionId) ?: return@withContext CredentialRecordStatus.MISSING
+            if (record.ivBase64.isBlank() || record.ciphertextBase64.isBlank()) {
+                return@withContext CredentialRecordStatus.INVALIDATED
+            }
             try {
                 val key = keyProvider.getExistingKey(masterKeyAlias)
                     ?: return@withContext CredentialRecordStatus.INVALIDATED
-                // Verify GCM cipher initialization against key validity without exposing plaintext.
                 val iv = Base64.getDecoder().decode(record.ivBase64)
+                val ciphertext = Base64.getDecoder().decode(record.ciphertextBase64)
+                if (iv.size < MIN_GCM_IV_BYTES || ciphertext.size <= GCM_TAG_BYTES) {
+                    return@withContext CredentialRecordStatus.INVALIDATED
+                }
+                // Verify GCM cipher initialization against key validity without exposing plaintext.
                 val cipher = Cipher.getInstance(AES_GCM_TRANSFORMATION)
                 cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, iv))
                 CredentialRecordStatus.SEALED
@@ -268,49 +279,63 @@ class AndroidKeystoreCredentialVault(
         var plaintextBytes: ByteArray? = null
         var secretChars: CharArray? = null
         try {
-            val decrypted = withContext(ioDispatcher) {
-                val record = encryptedStore.readRecord(connectionId) ?: return@withContext null
-                val key = keyProvider.getExistingKey(masterKeyAlias)
-                    ?: throw MissingOrInvalidKeyException("Android Keystore key for this credential is missing.")
-                val iv = Base64.getDecoder().decode(record.ivBase64)
-                val ciphertext = Base64.getDecoder().decode(record.ciphertextBase64)
-                val cipher = Cipher.getInstance(AES_GCM_TRANSFORMATION)
-                cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, iv))
-                cipher.updateAAD(connectionId.toByteArray(StandardCharsets.UTF_8))
-                cipher.doFinal(ciphertext)
-            } ?: return CredentialUseResult.Missing
+            val decryptedOutcome = try {
+                withContext(ioDispatcher) {
+                    val record = encryptedStore.readRecord(connectionId) ?: return@withContext DecryptionOutcome.Missing
+                    if (record.ivBase64.isBlank() || record.ciphertextBase64.isBlank()) {
+                        return@withContext DecryptionOutcome.Invalidated(
+                            "Stored credential payload is malformed. Re-enter your API credential.",
+                        )
+                    }
+                    val key = keyProvider.getExistingKey(masterKeyAlias)
+                        ?: throw MissingOrInvalidKeyException("Android Keystore key for this credential is missing.")
+                    val iv = Base64.getDecoder().decode(record.ivBase64)
+                    val ciphertext = Base64.getDecoder().decode(record.ciphertextBase64)
+                    if (iv.size < MIN_GCM_IV_BYTES || ciphertext.size <= GCM_TAG_BYTES) {
+                        return@withContext DecryptionOutcome.Invalidated(
+                            "Stored credential payload is incomplete or corrupted. Re-enter your API credential.",
+                        )
+                    }
+                    val cipher = Cipher.getInstance(AES_GCM_TRANSFORMATION)
+                    cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, iv))
+                    cipher.updateAAD(connectionId.toByteArray(StandardCharsets.UTF_8))
+                    plaintextBytes = cipher.doFinal(ciphertext)
+                    secretChars = utf8BytesToCharArray(plaintextBytes!!)
+                    plaintextBytes!!.fill(0)
+                    DecryptionOutcome.Success
+                }
+            } catch (_: MissingOrInvalidKeyException) {
+                DecryptionOutcome.Invalidated(
+                    "Android Keystore key is missing. Re-enter your API credential for this connection.",
+                )
+            } catch (_: KeyPermanentlyInvalidatedException) {
+                DecryptionOutcome.Invalidated(
+                    "Android Keystore key was permanently invalidated. Re-enter your API credential.",
+                )
+            } catch (_: UnrecoverableKeyException) {
+                DecryptionOutcome.Invalidated(
+                    "Android Keystore key could not be recovered. Re-enter your API credential.",
+                )
+            } catch (_: AEADBadTagException) {
+                DecryptionOutcome.Invalidated(
+                    "Encrypted credential failed integrity verification. Re-enter your API credential.",
+                )
+            } catch (_: GeneralSecurityException) {
+                DecryptionOutcome.Unavailable(
+                    "Android Keystore decryption failed safely with no plaintext fallback.",
+                )
+            } catch (_: IllegalArgumentException) {
+                DecryptionOutcome.Invalidated(
+                    "Stored credential payload is malformed. Re-enter your API credential.",
+                )
+            }
 
-            plaintextBytes = decrypted
-            val chars = utf8BytesToCharArray(plaintextBytes)
-            secretChars = chars
-            plaintextBytes.fill(0)
-
-            val value = block(chars)
-            return CredentialUseResult.Success(value)
-        } catch (_: MissingOrInvalidKeyException) {
-            return CredentialUseResult.Invalidated(
-                "Android Keystore key is missing. Re-enter your API credential for this connection.",
-            )
-        } catch (_: KeyPermanentlyInvalidatedException) {
-            return CredentialUseResult.Invalidated(
-                "Android Keystore key was permanently invalidated. Re-enter your API credential.",
-            )
-        } catch (_: UnrecoverableKeyException) {
-            return CredentialUseResult.Invalidated(
-                "Android Keystore key could not be recovered. Re-enter your API credential.",
-            )
-        } catch (_: AEADBadTagException) {
-            return CredentialUseResult.Invalidated(
-                "Encrypted credential failed integrity verification. Re-enter your API credential.",
-            )
-        } catch (_: GeneralSecurityException) {
-            return CredentialUseResult.Unavailable(
-                "Android Keystore decryption failed safely with no plaintext fallback.",
-            )
-        } catch (_: IllegalArgumentException) {
-            return CredentialUseResult.Invalidated(
-                "Stored credential payload is malformed. Re-enter your API credential.",
-            )
+            return when (decryptedOutcome) {
+                DecryptionOutcome.Missing -> CredentialUseResult.Missing
+                is DecryptionOutcome.Invalidated -> CredentialUseResult.Invalidated(decryptedOutcome.reason)
+                is DecryptionOutcome.Unavailable -> CredentialUseResult.Unavailable(decryptedOutcome.reason)
+                DecryptionOutcome.Success -> CredentialUseResult.Success(block(secretChars!!))
+            }
         } finally {
             plaintextBytes?.fill(0)
             secretChars?.fill('\u0000')
@@ -364,6 +389,9 @@ class AndroidKeystoreCredentialVault(
         cipher.updateAAD(aad)
         val ciphertext = cipher.doFinal(plaintextBytes)
         val iv = cipher.iv
+        if (iv == null || iv.size < MIN_GCM_IV_BYTES) {
+            throw GeneralSecurityException("AES-GCM provider did not supply a valid randomized IV.")
+        }
         return EncryptedCredentialRecord(
             ivBase64 = Base64.getEncoder().encodeToString(iv),
             ciphertextBase64 = Base64.getEncoder().encodeToString(ciphertext),
@@ -392,11 +420,20 @@ class AndroidKeystoreCredentialVault(
         return chars
     }
 
+    private sealed interface DecryptionOutcome {
+        data object Success : DecryptionOutcome
+        data object Missing : DecryptionOutcome
+        data class Invalidated(val reason: String) : DecryptionOutcome
+        data class Unavailable(val reason: String) : DecryptionOutcome
+    }
+
     private class MissingOrInvalidKeyException(message: String) : GeneralSecurityException(message)
 
     companion object {
         const val DEFAULT_MASTER_KEY_ALIAS = "sypher_labs_vault_master_v1"
         private const val AES_GCM_TRANSFORMATION = "AES/GCM/NoPadding"
         private const val GCM_TAG_BITS = 128
+        private const val GCM_TAG_BYTES = GCM_TAG_BITS / 8
+        private const val MIN_GCM_IV_BYTES = 12
     }
 }

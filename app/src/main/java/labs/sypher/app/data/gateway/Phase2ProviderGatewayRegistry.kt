@@ -2,6 +2,7 @@ package labs.sypher.app.data.gateway
 
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flowOf
+import labs.sypher.app.data.network.GatewayResponseLimits
 import labs.sypher.app.data.network.ProviderHttpClientFactory
 import labs.sypher.app.domain.gateway.CredentialVault
 import labs.sypher.app.domain.gateway.ProviderGateway
@@ -22,6 +23,7 @@ import labs.sypher.app.domain.model.ProviderKind
 class Phase2ProviderGatewayRegistry(
     credentialVault: CredentialVault,
     clientFactory: ProviderHttpClientFactory = ProviderHttpClientFactory(),
+    responseLimits: GatewayResponseLimits = GatewayResponseLimits(),
 ) : ProviderGatewayRegistry {
 
     private val gateways: Map<ProviderKind, ProviderGateway> = ProviderKind.entries.associateWith { kind ->
@@ -33,6 +35,7 @@ class Phase2ProviderGatewayRegistry(
                 descriptor = descriptor,
                 credentialVault = credentialVault,
                 clientFactory = clientFactory,
+                responseLimits = responseLimits,
             )
         }
     }

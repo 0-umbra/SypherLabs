@@ -12,6 +12,7 @@ import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.job
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import labs.sypher.app.data.network.GatewayResponseLimits
 import labs.sypher.app.data.network.OpenAiChatCompletionRequestDto
 import labs.sypher.app.data.network.OpenAiChatCompletionResponse
 import labs.sypher.app.data.network.OpenAiChatMessageDto
@@ -28,6 +29,7 @@ import labs.sypher.app.domain.gateway.EndpointValidator
 import labs.sypher.app.domain.gateway.ProviderGateway
 import labs.sypher.app.domain.model.AuthScheme
 import labs.sypher.app.domain.model.DiscoveryCategory
+import labs.sypher.app.domain.model.EndpointClassification
 import labs.sypher.app.domain.model.GatewayChatRequest
 import labs.sypher.app.domain.model.GatewayChatResponse
 import labs.sypher.app.domain.model.GatewayFailure
@@ -46,6 +48,8 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
+import okhttp3.ResponseBody
+import okio.Buffer
 import java.io.IOException
 import java.net.SocketTimeoutException
 import java.net.URI
@@ -58,6 +62,7 @@ class OpenAiCompatibleGateway(
     override val descriptor: ProviderDescriptor,
     private val credentialVault: CredentialVault,
     private val clientFactory: ProviderHttpClientFactory = ProviderHttpClientFactory(),
+    private val responseLimits: GatewayResponseLimits = GatewayResponseLimits(),
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val clock: () -> Long = { System.currentTimeMillis() },
 ) : ProviderGateway {
@@ -143,7 +148,9 @@ class OpenAiCompatibleGateway(
         val httpRequest = when (
             val built = buildRequest(
                 profile = profile,
+                expectedScheme = prepared.scheme,
                 expectedHost = prepared.host,
+                expectedPort = prepared.port,
                 url = url,
                 customHeaderName = prepared.normalizedHeaderName,
                 methodPostJson = payloadJson,
@@ -160,6 +167,8 @@ class OpenAiCompatibleGateway(
         val client = clientFactory.clientForEndpoint(
             configuredHost = prepared.host,
             allowPrivateOrLocal = prepared.classification.isPrivateOrLocal,
+            loopbackOnly = prepared.classification == EndpointClassification.HTTP_LOOPBACK,
+            allowCleartext = prepared.classification.isCleartextHttp,
             callTimeoutSeconds = null,
         )
         val call = client.newCall(httpRequest)
@@ -173,7 +182,7 @@ class OpenAiCompatibleGateway(
         try {
             response = executeCall(call)
             val statusCode = response.code
-            if (response.isRedirect) {
+            if (response.isRedirect || statusCode in 300..399) {
                 emit(
                     GatewayStreamEvent.Failed(
                         GatewayFailure.SecurityBlocked(
@@ -184,16 +193,25 @@ class OpenAiCompatibleGateway(
                 return@flow
             }
             if (!response.isSuccessful) {
-                val errBody = runCatching { response.body?.string() }.getOrNull()
-                emit(
-                    GatewayStreamEvent.Failed(
-                        mapHttpFailure(
-                            statusCode = statusCode,
-                            rawBody = errBody,
-                            retryAfterHeader = response.header("Retry-After"),
+                when (
+                    val errRead = readErrorBodyBounded(
+                        body = response.body,
+                        statusCode = statusCode,
+                    )
+                ) {
+                    is BoundedErrorRead.TooLarge -> emit(
+                        GatewayStreamEvent.Failed(errRead.failure),
+                    )
+                    is BoundedErrorRead.Body -> emit(
+                        GatewayStreamEvent.Failed(
+                            mapHttpFailure(
+                                statusCode = statusCode,
+                                rawBody = errRead.text,
+                                retryAfterHeader = response.header("Retry-After"),
+                            ),
                         ),
-                    ),
-                )
+                    )
+                }
                 return@flow
             }
 
@@ -210,21 +228,50 @@ class OpenAiCompatibleGateway(
             emit(GatewayStreamEvent.Started(modelId = request.modelId))
             val contentType = response.header("Content-Type")?.lowercase().orEmpty()
             if (contentType.contains("application/json") && !contentType.contains("text/event-stream")) {
-                val jsonText = body.string()
-                when (val parsed = parseNonStreamingCompletion(jsonText)) {
-                    is GatewayChatResponse.Completed -> {
-                        if (parsed.content.isNotEmpty()) {
-                            emit(GatewayStreamEvent.Delta(parsed.content))
-                        }
-                        emit(GatewayStreamEvent.Completed(finishReason = parsed.finishReason))
-                    }
-                    is GatewayChatResponse.Failed -> emit(GatewayStreamEvent.Failed(parsed.failure))
-                    is GatewayChatResponse.Unavailable -> emit(
-                        GatewayStreamEvent.Failed(GatewayFailure.UnsupportedProvider(parsed.reason)),
+                when (
+                    val boundedJson = readBoundedBody(
+                        body = body,
+                        maxBytes = responseLimits.maxChatCompletionBytes,
+                        label = "Chat completion",
                     )
+                ) {
+                    is BoundedBodyRead.TooLarge -> emit(
+                        GatewayStreamEvent.Failed(
+                            GatewayFailure.ResponseTooLarge(
+                                maxBytes = responseLimits.maxChatCompletionBytes,
+                                userMessage = boundedJson.reason,
+                            ),
+                        ),
+                    )
+                    is BoundedBodyRead.Content -> {
+                        when (val parsed = parseNonStreamingCompletion(boundedJson.text)) {
+                            is GatewayChatResponse.Completed -> {
+                                if (parsed.content.isNotEmpty()) {
+                                    emit(GatewayStreamEvent.Delta(parsed.content))
+                                }
+                                emit(GatewayStreamEvent.Completed(finishReason = parsed.finishReason))
+                            }
+                            is GatewayChatResponse.Failed -> emit(GatewayStreamEvent.Failed(parsed.failure))
+                            is GatewayChatResponse.Unavailable -> emit(
+                                GatewayStreamEvent.Failed(GatewayFailure.UnsupportedProvider(parsed.reason)),
+                            )
+                        }
+                    }
                 }
             } else {
-                SseStreamParser.parse(body.source()) { event ->
+                val contentLength = body.contentLength()
+                if (contentLength > responseLimits.maxSseStreamBytes) {
+                    emit(
+                        GatewayStreamEvent.Failed(
+                            GatewayFailure.ResponseTooLarge(
+                                maxBytes = responseLimits.maxSseStreamBytes,
+                                userMessage = "Streaming SSE response ($contentLength bytes) exceeded the ${responseLimits.maxSseStreamBytes}-byte stream safety limit.",
+                            ),
+                        ),
+                    )
+                    return@flow
+                }
+                SseStreamParser.parse(body.source(), responseLimits) { event ->
                     emit(event)
                 }
             }
@@ -263,7 +310,9 @@ class OpenAiCompatibleGateway(
         val httpRequest = when (
             val built = buildRequest(
                 profile = profile,
+                expectedScheme = prepared.scheme,
                 expectedHost = prepared.host,
+                expectedPort = prepared.port,
                 url = url,
                 customHeaderName = prepared.normalizedHeaderName,
                 methodPostJson = payloadJson,
@@ -277,13 +326,20 @@ class OpenAiCompatibleGateway(
         val client = clientFactory.clientForEndpoint(
             configuredHost = prepared.host,
             allowPrivateOrLocal = prepared.classification.isPrivateOrLocal,
+            loopbackOnly = prepared.classification == EndpointClassification.HTTP_LOOPBACK,
+            allowCleartext = prepared.classification.isCleartextHttp,
             callTimeoutSeconds = 60L,
         )
         val call = client.newCall(httpRequest)
+        val jobHandle = currentCoroutineContext().job.invokeOnCompletion { cause ->
+            if (cause != null) {
+                call.cancel()
+            }
+        }
         var response: Response? = null
         try {
             response = executeCall(call)
-            if (response.isRedirect) {
+            if (response.isRedirect || response.code in 300..399) {
                 return@withContext GatewayChatResponse.Failed(
                     GatewayFailure.SecurityBlocked(
                         "Blocked HTTP ${response.code} redirect to prevent credential transmission to another host.",
@@ -291,27 +347,52 @@ class OpenAiCompatibleGateway(
                 )
             }
             if (!response.isSuccessful) {
-                val errBody = runCatching { response.body?.string() }.getOrNull()
-                return@withContext GatewayChatResponse.Failed(
-                    mapHttpFailure(
+                return@withContext when (
+                    val errRead = readErrorBodyBounded(
+                        body = response.body,
                         statusCode = response.code,
-                        rawBody = errBody,
-                        retryAfterHeader = response.header("Retry-After"),
-                    ),
-                )
+                    )
+                ) {
+                    is BoundedErrorRead.TooLarge -> GatewayChatResponse.Failed(errRead.failure)
+                    is BoundedErrorRead.Body -> GatewayChatResponse.Failed(
+                        mapHttpFailure(
+                            statusCode = response.code,
+                            rawBody = errRead.text,
+                            retryAfterHeader = response.header("Retry-After"),
+                        ),
+                    )
+                }
             }
-            val rawBody = response.body?.string()
+            val body = response.body
                 ?: return@withContext GatewayChatResponse.Failed(
                     GatewayFailure.MalformedResponse("Provider returned an empty completion response."),
                 )
-            parseNonStreamingCompletion(rawBody)
+            when (
+                val bounded = readBoundedBody(
+                    body = body,
+                    maxBytes = responseLimits.maxChatCompletionBytes,
+                    label = "Chat completion",
+                )
+            ) {
+                is BoundedBodyRead.TooLarge -> GatewayChatResponse.Failed(
+                    GatewayFailure.ResponseTooLarge(
+                        maxBytes = responseLimits.maxChatCompletionBytes,
+                        userMessage = bounded.reason,
+                    ),
+                )
+                is BoundedBodyRead.Content -> parseNonStreamingCompletion(bounded.text)
+            }
         } catch (cancelled: CancellationException) {
             call.cancel()
             throw cancelled
         } catch (error: Throwable) {
             currentCoroutineContext().ensureActive()
+            if (call.isCanceled()) {
+                throw CancellationException("Provider completion cancelled", error)
+            }
             GatewayChatResponse.Failed(mapThrowableFailure(error))
         } finally {
+            jobHandle.dispose()
             runCatching { response?.close() }
         }
     }
@@ -331,7 +412,9 @@ class OpenAiCompatibleGateway(
             val httpRequest = when (
                 val built = buildRequest(
                     profile = profile,
+                    expectedScheme = prepared.scheme,
                     expectedHost = prepared.host,
+                    expectedPort = prepared.port,
                     url = url,
                     customHeaderName = prepared.normalizedHeaderName,
                     methodPostJson = null,
@@ -345,17 +428,24 @@ class OpenAiCompatibleGateway(
             val client = clientFactory.clientForEndpoint(
                 configuredHost = prepared.host,
                 allowPrivateOrLocal = prepared.classification.isPrivateOrLocal,
+                loopbackOnly = prepared.classification == EndpointClassification.HTTP_LOOPBACK,
+                allowCleartext = prepared.classification.isCleartextHttp,
                 callTimeoutSeconds = 20L,
             )
 
-            // Idempotent GET /models allows at most one bounded retry on transient network/timeout error.
+            // Idempotent GET /models allows at most one bounded retry on transient network/timeout/5xx error.
             var lastFailure: GatewayFailure? = null
             for (attempt in 0..1) {
                 val call = client.newCall(httpRequest)
+                val jobHandle = currentCoroutineContext().job.invokeOnCompletion { cause ->
+                    if (cause != null) {
+                        call.cancel()
+                    }
+                }
                 var response: Response? = null
                 try {
                     response = executeCall(call)
-                    if (response.isRedirect) {
+                    if (response.isRedirect || response.code in 300..399) {
                         return@withContext ModelsOutcome.Failed(
                             GatewayFailure.SecurityBlocked(
                                 "Blocked HTTP ${response.code} redirect to prevent credential leakage to another host.",
@@ -363,12 +453,19 @@ class OpenAiCompatibleGateway(
                         )
                     }
                     if (!response.isSuccessful) {
-                        val errBody = runCatching { response.body?.string() }.getOrNull()
-                        val failure = mapHttpFailure(
-                            statusCode = response.code,
-                            rawBody = errBody,
-                            retryAfterHeader = response.header("Retry-After"),
-                        )
+                        val failure = when (
+                            val errRead = readErrorBodyBounded(
+                                body = response.body,
+                                statusCode = response.code,
+                            )
+                        ) {
+                            is BoundedErrorRead.TooLarge -> errRead.failure
+                            is BoundedErrorRead.Body -> mapHttpFailure(
+                                statusCode = response.code,
+                                rawBody = errRead.text,
+                                retryAfterHeader = response.header("Retry-After"),
+                            )
+                        }
                         if (attempt == 0 && failure is GatewayFailure.Http && failure.httpStatus >= 500) {
                             lastFailure = failure
                             delay(250)
@@ -376,8 +473,28 @@ class OpenAiCompatibleGateway(
                         }
                         return@withContext ModelsOutcome.Failed(failure)
                     }
-                    val bodyText = response.body?.string()
-                    if (bodyText.isNullOrBlank()) {
+                    val body = response.body
+                        ?: return@withContext ModelsOutcome.Failed(
+                            GatewayFailure.MalformedResponse("Provider returned an empty /models response."),
+                        )
+                    val bodyText = when (
+                        val bounded = readBoundedBody(
+                            body = body,
+                            maxBytes = responseLimits.maxModelCatalogBytes,
+                            label = "Model catalogue",
+                        )
+                    ) {
+                        is BoundedBodyRead.TooLarge -> {
+                            return@withContext ModelsOutcome.Failed(
+                                GatewayFailure.ResponseTooLarge(
+                                    maxBytes = responseLimits.maxModelCatalogBytes,
+                                    userMessage = bounded.reason,
+                                ),
+                            )
+                        }
+                        is BoundedBodyRead.Content -> bounded.text
+                    }
+                    if (bodyText.isBlank()) {
                         return@withContext ModelsOutcome.Failed(
                             GatewayFailure.MalformedResponse("Provider returned an empty /models response."),
                         )
@@ -392,6 +509,9 @@ class OpenAiCompatibleGateway(
                     throw cancelled
                 } catch (error: Throwable) {
                     currentCoroutineContext().ensureActive()
+                    if (call.isCanceled()) {
+                        throw CancellationException("Provider probe cancelled", error)
+                    }
                     val failure = mapThrowableFailure(error)
                     lastFailure = failure
                     val retryable = attempt == 0 &&
@@ -401,6 +521,7 @@ class OpenAiCompatibleGateway(
                     }
                     delay(250)
                 } finally {
+                    jobHandle.dispose()
                     runCatching { response?.close() }
                 }
             }
@@ -433,23 +554,34 @@ class OpenAiCompatibleGateway(
             is EndpointValidationResult.Invalid -> EndpointPrep.Invalid(validation.errors)
             is EndpointValidationResult.Valid -> {
                 val parsed = runCatching { URI(validation.normalizedBaseUrl) }.getOrNull()
-                val host = parsed?.host
-                if (host.isNullOrBlank()) {
-                    EndpointPrep.Invalid(listOf("Base URL must specify a valid host."))
+                val scheme = parsed?.scheme?.lowercase()
+                val host = parsed?.host?.removeSurrounding("[", "]")
+                val port = parsed?.let { uri ->
+                    if (uri.port != -1) {
+                        uri.port
+                    } else if (scheme == "https") {
+                        443
+                    } else {
+                        80
+                    }
+                }
+                if (scheme.isNullOrBlank() || host.isNullOrBlank() || port == null) {
+                    EndpointPrep.Invalid(listOf("Base URL must specify a valid scheme and host."))
                 } else if (validation.classification.isCleartextHttp &&
-                    !validation.classification.isLoopback &&
-                    profile.authScheme != AuthScheme.NONE_LOCAL
+                    (!validation.classification.isLoopback || !EndpointValidator.isCleartextPermittedLoopbackHost(host))
                 ) {
                     EndpointPrep.Blocked(
                         GatewayFailure.SecurityBlocked(
-                            "Blocked sending authentication credentials over non-loopback HTTP.",
+                            "Blocked plaintext HTTP traffic outside Android-permitted loopback hosts.",
                         ),
                     )
                 } else {
                     EndpointPrep.Ready(
                         normalizedBaseUrl = validation.normalizedBaseUrl,
                         normalizedHeaderName = validation.normalizedCustomHeaderName,
+                        scheme = scheme,
                         host = host,
+                        port = port,
                         classification = validation.classification,
                         warnings = validation.warnings,
                     )
@@ -460,21 +592,39 @@ class OpenAiCompatibleGateway(
 
     private suspend fun buildRequest(
         profile: ProviderConnectionProfile,
+        expectedScheme: String,
         expectedHost: String,
+        expectedPort: Int,
         url: String,
         customHeaderName: String?,
         methodPostJson: String?,
         acceptHeader: String,
     ): RequestBuildOutcome {
-        val builder = Request.Builder()
-            .url(url)
-            .header("Accept", acceptHeader)
-
-        val builtUrl = builder.build().url
-        if (!builtUrl.host.equals(expectedHost, ignoreCase = true)) {
+        val builder = try {
+            Request.Builder()
+                .url(url)
+                .header("Accept", acceptHeader)
+        } catch (_: IllegalArgumentException) {
             return RequestBuildOutcome.Failed(
                 GatewayFailure.SecurityBlocked(
-                    "Target URL host does not match configured endpoint host.",
+                    "Target endpoint URL could not be safely parsed.",
+                ),
+            )
+        }
+
+        val builtUrl = builder.build().url
+        val builtHost = builtUrl.host.removeSurrounding("[", "]")
+        if (!builtUrl.scheme.equals(expectedScheme, ignoreCase = true) ||
+            !builtHost.equals(expectedHost, ignoreCase = true) ||
+            builtUrl.port != expectedPort ||
+            builtUrl.username.isNotEmpty() ||
+            builtUrl.password.isNotEmpty() ||
+            builtUrl.query != null ||
+            builtUrl.fragment != null
+        ) {
+            return RequestBuildOutcome.Failed(
+                GatewayFailure.SecurityBlocked(
+                    "Target URL does not match configured endpoint scheme, host, or port.",
                 ),
             )
         }
@@ -491,9 +641,32 @@ class OpenAiCompatibleGateway(
 
         return when (
             val useResult = credentialVault.withCredential(profile.id) { secretChars ->
-                val token = String(secretChars)
+                if (!isValidHeaderValueChars(secretChars)) {
+                    return@withCredential RequestBuildOutcome.Failed(
+                        GatewayFailure.CredentialUnavailable(
+                            "Stored API credential contains invalid HTTP header characters. Re-enter your credential.",
+                        ),
+                    )
+                }
                 when (profile.authScheme) {
-                    AuthScheme.BEARER_KEYSTORE -> builder.header("Authorization", "Bearer $token")
+                    AuthScheme.BEARER_KEYSTORE -> {
+                        // OkHttp Headers require an immutable String; construct exactly one
+                        // "Bearer <secret>" String from a wiped temporary CharArray.
+                        val headerChars = CharArray(BEARER_PREFIX.size + secretChars.size)
+                        try {
+                            BEARER_PREFIX.copyInto(headerChars)
+                            secretChars.copyInto(headerChars, destinationOffset = BEARER_PREFIX.size)
+                            builder.header("Authorization", String(headerChars))
+                        } catch (_: IllegalArgumentException) {
+                            return@withCredential RequestBuildOutcome.Failed(
+                                GatewayFailure.CredentialUnavailable(
+                                    "Stored API credential could not be encoded as an Authorization header.",
+                                ),
+                            )
+                        } finally {
+                            headerChars.fill('\u0000')
+                        }
+                    }
                     AuthScheme.CUSTOM_HEADER_KEYSTORE -> {
                         val headerName = customHeaderName?.takeIf { it.isNotBlank() }
                             ?: return@withCredential RequestBuildOutcome.Failed(
@@ -501,7 +674,16 @@ class OpenAiCompatibleGateway(
                                     "Custom API-key header name is missing.",
                                 ),
                             )
-                        builder.header(headerName, token)
+                        try {
+                            // Single unavoidable String allocation required by OkHttp Headers API.
+                            builder.header(headerName, String(secretChars))
+                        } catch (_: IllegalArgumentException) {
+                            return@withCredential RequestBuildOutcome.Failed(
+                                GatewayFailure.CredentialUnavailable(
+                                    "Stored API credential or header name is invalid for HTTP headers.",
+                                ),
+                            )
+                        }
                     }
                     AuthScheme.NONE_LOCAL -> Unit
                 }
@@ -520,6 +702,71 @@ class OpenAiCompatibleGateway(
             is CredentialUseResult.Unavailable -> RequestBuildOutcome.Failed(
                 GatewayFailure.CredentialUnavailable(useResult.reason),
             )
+        }
+    }
+
+    private fun isValidHeaderValueChars(chars: CharArray): Boolean {
+        if (chars.isEmpty()) return false
+        for (c in chars) {
+            if (c != '\t' && c !in '\u0020'..'\u007e') {
+                return false
+            }
+        }
+        return true
+    }
+
+    private suspend fun readErrorBodyBounded(
+        body: ResponseBody?,
+        statusCode: Int,
+    ): BoundedErrorRead {
+        if (body == null) return BoundedErrorRead.Body(null)
+        return when (
+            val bounded = readBoundedBody(
+                body = body,
+                maxBytes = responseLimits.maxErrorBodyBytes,
+                label = "HTTP $statusCode error",
+            )
+        ) {
+            is BoundedBodyRead.TooLarge -> BoundedErrorRead.TooLarge(
+                GatewayFailure.ResponseTooLarge(
+                    maxBytes = responseLimits.maxErrorBodyBytes,
+                    userMessage = bounded.reason,
+                ),
+            )
+            is BoundedBodyRead.Content -> BoundedErrorRead.Body(bounded.text)
+        }
+    }
+
+    private suspend fun readBoundedBody(
+        body: ResponseBody,
+        maxBytes: Long,
+        label: String,
+    ): BoundedBodyRead {
+        val contentLength = body.contentLength()
+        if (contentLength > maxBytes) {
+            return BoundedBodyRead.TooLarge(
+                "$label response ($contentLength bytes) exceeded the $maxBytes-byte safety limit.",
+            )
+        }
+        val source = body.source()
+        val buffer = Buffer()
+        try {
+            var totalRead = 0L
+            while (true) {
+                currentCoroutineContext().ensureActive()
+                val toRead = minOf(READ_CHUNK_BYTES, (maxBytes + 1L) - totalRead)
+                val read = source.read(buffer, toRead)
+                if (read == -1L) break
+                totalRead += read
+                if (totalRead > maxBytes) {
+                    return BoundedBodyRead.TooLarge(
+                        "$label response exceeded the $maxBytes-byte safety limit.",
+                    )
+                }
+            }
+            return BoundedBodyRead.Content(buffer.readUtf8())
+        } finally {
+            buffer.clear()
         }
     }
 
@@ -546,7 +793,7 @@ class OpenAiCompatibleGateway(
             model = request.modelId,
             messages = dtoMessages,
             stream = request.stream,
-            temperature = request.temperature,
+            temperature = request.temperature?.takeIf { it.isFinite() },
         )
         return OpenAiJson.encodeToString(OpenAiChatCompletionRequestDto.serializer(), dto)
     }
@@ -609,7 +856,12 @@ class OpenAiCompatibleGateway(
         }
 
         decoded.error?.let { err ->
-            val msg = err.message?.takeIf { it.isNotBlank() } ?: "Provider returned an error."
+            val rawMsg = err.message?.takeIf { it.isNotBlank() }
+            val msg = if (rawMsg != null) {
+                OpenAiErrorParser.sanitizeMessage(rawMsg).ifBlank { "Provider returned an error." }
+            } else {
+                "Provider returned an error."
+            }
             return GatewayChatResponse.Failed(
                 GatewayFailure.Http(
                     httpStatus = 500,
@@ -707,8 +959,10 @@ class OpenAiCompatibleGateway(
         data class Ready(
             val normalizedBaseUrl: String,
             val normalizedHeaderName: String?,
+            val scheme: String,
             val host: String,
-            val classification: labs.sypher.app.domain.model.EndpointClassification,
+            val port: Int,
+            val classification: EndpointClassification,
             val warnings: List<String>,
         ) : EndpointPrep
 
@@ -719,6 +973,16 @@ class OpenAiCompatibleGateway(
     private sealed interface RequestBuildOutcome {
         data class Built(val request: Request) : RequestBuildOutcome
         data class Failed(val failure: GatewayFailure) : RequestBuildOutcome
+    }
+
+    private sealed interface BoundedBodyRead {
+        data class Content(val text: String) : BoundedBodyRead
+        data class TooLarge(val reason: String) : BoundedBodyRead
+    }
+
+    private sealed interface BoundedErrorRead {
+        data class Body(val text: String?) : BoundedErrorRead
+        data class TooLarge(val failure: GatewayFailure.ResponseTooLarge) : BoundedErrorRead
     }
 
     private sealed interface ModelsOutcome {
@@ -733,5 +997,7 @@ class OpenAiCompatibleGateway(
 
     private companion object {
         val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+        val BEARER_PREFIX = "Bearer ".toCharArray()
+        const val READ_CHUNK_BYTES = 8192L
     }
 }

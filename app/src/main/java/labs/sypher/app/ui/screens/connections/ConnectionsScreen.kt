@@ -347,7 +347,7 @@ private fun ConnectionProfileCard(
                         modifier = Modifier.size(14.dp),
                     )
                     Text(
-                        text = "Uses unencrypted HTTP. Prefer HTTPS outside trusted loopback.",
+                        text = "Uses unencrypted HTTP on loopback. Prefer HTTPS outside trusted local servers.",
                         style = MaterialTheme.typography.bodySmall,
                         color = tokens.primaryText,
                     )
@@ -695,7 +695,7 @@ private fun ConnectionEditorDialog(
                                 modifier = Modifier.size(16.dp),
                             )
                             Text(
-                                text = "Unencrypted HTTP: non-loopback endpoints reject credentials and require HTTPS or a local loopback tunnel.",
+                                text = "Unencrypted HTTP: Android network security policy permits cleartext HTTP only for localhost, 127.0.0.1, or 10.0.2.2. Use HTTPS everywhere else.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = tokens.primaryText,
                             )

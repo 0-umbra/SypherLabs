@@ -1,5 +1,6 @@
 package labs.sypher.app.data.network
 
+import okhttp3.ConnectionSpec
 import okhttp3.Dns
 import okhttp3.OkHttpClient
 import java.net.URI
@@ -7,7 +8,8 @@ import java.util.concurrent.TimeUnit
 
 /**
  * Builds hardened OkHttp clients sharing the base connection pool while pinning
- * SSRF-guarded DNS resolution and disabling automatic redirects (preventing credential leaks).
+ * SSRF-guarded DNS resolution, explicit TLS/cleartext ConnectionSpec isolation,
+ * and disabling automatic redirects (preventing credential leaks).
  */
 class ProviderHttpClientFactory(
     private val baseClient: OkHttpClient = defaultBaseClient(),
@@ -17,14 +19,24 @@ class ProviderHttpClientFactory(
     fun clientForEndpoint(
         configuredHost: String,
         allowPrivateOrLocal: Boolean,
+        loopbackOnly: Boolean = false,
+        allowCleartext: Boolean = loopbackOnly,
         callTimeoutSeconds: Long? = null,
     ): OkHttpClient = baseClient.newBuilder()
         .dns(
             SsrfGuardedDns(
                 expectedHost = configuredHost,
                 allowPrivateOrLocal = allowPrivateOrLocal,
+                loopbackOnly = loopbackOnly,
                 delegate = dnsDelegate,
             ),
+        )
+        .connectionSpecs(
+            if (allowCleartext) {
+                listOf(ConnectionSpec.CLEARTEXT)
+            } else {
+                listOf(ConnectionSpec.MODERN_TLS)
+            },
         )
         .followRedirects(false)
         .followSslRedirects(false)

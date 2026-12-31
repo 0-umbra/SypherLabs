@@ -15,15 +15,16 @@ Sypher Labs is built incrementally around real, verified capabilities rather tha
 
 ---
 
-## Phase 2 — `v0.2.0` First End-to-End Provider & Keystore Security *(Current Release)*
+## Phase 2 — `v0.2.0` First End-to-End Provider, Keystore Security & Hardening *(Current Release)*
 
-- [x] **Android Keystore Credential Vault:** Hardware/OS-backed AES-256-GCM encryption (`AndroidKeystoreCredentialVault`) with AAD binding, `CharArray` zeroisation, and fail-closed invalidation handling
+- [x] **Android Keystore Credential Vault:** `AndroidKeyStore` AES-256-GCM encryption (`AndroidKeystoreCredentialVault`) with randomized IV checks, `connectionId` AAD binding, `CharArray`/`ByteArray` zeroisation, and fail-closed invalidation/corruption handling (device hardware TEE/StrongBox backing depends on device support and is not explicitly attested in `v0.2.0`)
 - [x] **OpenAI-Compatible Gateway:** Live REST + SSE streaming transport for `/v1/models` and `/v1/chat/completions` (`Bearer` and custom header auth)
+- [x] **Response-Size & SSE Protections:** Hard caps (`GatewayResponseLimits`) across `/models` (`2 MiB`), `/chat/completions` (`1 MiB`), HTTP errors (`64 KiB`), SSE lines (`64 KiB`), SSE events (`256 KiB`), accumulated assistant deltas (`1 MiB`), and total SSE stream bytes (`4 MiB`), with sanitized provider error output
 - [x] **Live Connection Probing:** Authenticated `Test Connection` with latency measurement, typed error parsing, and atomic `VERIFIED` / `PROBE_FAILED` status persistence
-- [x] **Network Hardening:** Scoped `network_security_config.xml`, redirect credential-leak prevention, non-loopback HTTP auth blocking, and `SsrfGuardedDns`
-- [x] **Request Cancellation & Retry:** Cooperative coroutine cancellation closing active OkHttp sockets immediately, plus explicit retry on failed/cancelled turns
+- [x] **Network & SSRF Hardening:** Exact parity between `network_security_config.xml` and `EndpointValidator` (`localhost`/`127.0.0.1`/`10.0.2.2` loopback HTTP only), pure-Kotlin IPv4/IPv6 parsing, obfuscated IP/metadata/CGNAT rejection, redirect blocking, `ConnectionSpec` isolation, and `SsrfGuardedDns` (`loopbackOnly` + DNS rebinding protection)
+- [x] **Request Cancellation & Persistent Turn Lifecycle:** Cooperative coroutine cancellation closing active OkHttp sockets immediately, `NonCancellable` DataStore terminal turn writes, and explicit retry on retryable failed/cancelled turns
 - [x] **Persistent Multi-Turn Chat & Live Model Discovery:** JSON-backed DataStore chat history, active verified connection/model selection, and live `Discover` catalogue indexing
-- [x] **Automated Verification:** `MockWebServer`, Keystore crypto/invalidation, DataStore round-trip, ViewModel, and Robolectric Compose UI smoke tests
+- [x] **Automated Verification:** `EndpointValidator`, Keystore crypto/invalidation, bounded `SseStreamParser`, `MockWebServer` gateway + size-limit/redirect/SSRF tests, DataStore persistence, ViewModel, and Robolectric Compose UI smoke tests
 
 ---
 

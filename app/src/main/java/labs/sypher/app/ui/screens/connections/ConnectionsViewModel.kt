@@ -67,6 +67,7 @@ class ConnectionsViewModel(
     private val editorState = MutableStateFlow<ConnectionEditorState?>(null)
     private val pendingDelete = MutableStateFlow<ProviderConnectionProfile?>(null)
     private val statusNotice = MutableStateFlow<String?>(null)
+    private var isSavingEditor = false
 
     private val modalState = combine(
         editorState,
@@ -138,7 +139,19 @@ class ConnectionsViewModel(
     }
 
     fun updateEditor(transform: (ConnectionEditorState) -> ConnectionEditorState) {
-        editorState.value = editorState.value?.let(transform)?.copy(errors = emptyList())
+        editorState.value = editorState.value?.let(transform)?.let { updated ->
+            val clearedSecret = if (updated.authScheme == AuthScheme.NONE_LOCAL ||
+                updated.kind == ProviderKind.LOCAL_INFERENCE
+            ) {
+                ""
+            } else {
+                updated.apiKeyInput
+            }
+            updated.copy(
+                apiKeyInput = clearedSecret,
+                errors = emptyList(),
+            )
+        }
     }
 
     fun selectKindInEditor(kind: ProviderKind) {
@@ -159,6 +172,7 @@ class ConnectionsViewModel(
                 kind = kind,
                 authScheme = adjustedAuth,
                 baseUrl = adjustedUrl,
+                apiKeyInput = if (adjustedAuth == AuthScheme.NONE_LOCAL) "" else current.apiKeyInput,
                 errors = emptyList(),
             )
         }
@@ -174,8 +188,14 @@ class ConnectionsViewModel(
     }
 
     fun saveEditor() {
+        if (isSavingEditor) return
         val current = editorState.value ?: return
-        val secretChars = if (current.apiKeyInput.isNotBlank() && !current.clearStoredCredential) {
+        isSavingEditor = true
+        val secretChars = if (current.apiKeyInput.isNotBlank() &&
+            !current.clearStoredCredential &&
+            current.authScheme != AuthScheme.NONE_LOCAL &&
+            current.kind != ProviderKind.LOCAL_INFERENCE
+        ) {
             current.apiKeyInput.toCharArray()
         } else {
             null
@@ -206,10 +226,11 @@ class ConnectionsViewModel(
                         }
                     }
                     is ConnectionMutationResult.ValidationError -> {
-                        editorState.value = current.copy(errors = result.errors)
+                        editorState.update { it?.copy(errors = result.errors) }
                     }
                 }
             } finally {
+                isSavingEditor = false
                 secretChars?.fill('\u0000')
             }
         }

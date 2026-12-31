@@ -14,11 +14,15 @@ class SsrfBlockedException(message: String) : IOException(message)
 class SsrfGuardedDns(
     private val expectedHost: String,
     private val allowPrivateOrLocal: Boolean,
+    private val loopbackOnly: Boolean = false,
     private val delegate: Dns = Dns.SYSTEM,
 ) : Dns {
 
+    private val normalizedExpectedHost = expectedHost.trim().removeSurrounding("[", "]")
+
     override fun lookup(hostname: String): List<InetAddress> {
-        if (!hostname.equals(expectedHost, ignoreCase = true)) {
+        val normalizedHostname = hostname.trim().removeSurrounding("[", "]")
+        if (!normalizedHostname.equals(normalizedExpectedHost, ignoreCase = true)) {
             throw SsrfBlockedException(
                 "Blocked network request to unexpected host \"$hostname\". Credentials may only be sent to the configured endpoint.",
             )
@@ -33,6 +37,8 @@ class SsrfGuardedDns(
             EndpointValidator.isDisallowedResolvedAddress(
                 address = address,
                 allowPrivateOrLocal = allowPrivateOrLocal,
+                loopbackOnly = loopbackOnly,
+                expectedHost = normalizedExpectedHost,
             )
         }
         if (unsafe != null) {

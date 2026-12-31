@@ -96,6 +96,8 @@ internal data class OpenAiErrorDetail(
 )
 
 internal object OpenAiErrorParser {
+    private val BEARER_TOKEN_REGEX = Regex("(?i)Bearer\\s+\\S+")
+
     fun parse(statusCode: Int, rawBody: String?): ParsedOpenAiError {
         val trimmed = rawBody?.trim().orEmpty()
         if (trimmed.isNotEmpty()) {
@@ -119,8 +121,12 @@ internal object OpenAiErrorParser {
         )
     }
 
-    private fun sanitizeMessage(message: String): String =
-        message.replace(Regex("[\\r\\n]+"), " ").trim().take(280)
+    internal fun sanitizeMessage(message: String): String =
+        message
+            .replace(Regex("[\\u0000-\\u001F\\u007F]+"), " ")
+            .replace(BEARER_TOKEN_REGEX, "Bearer [REDACTED]")
+            .trim()
+            .take(280)
 
     private fun defaultMessageForStatus(statusCode: Int): String = when (statusCode) {
         400 -> "Provider rejected the request parameters (HTTP 400)."

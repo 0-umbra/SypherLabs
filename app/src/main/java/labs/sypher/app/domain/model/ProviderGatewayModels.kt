@@ -183,6 +183,13 @@ sealed interface GatewayFailure {
         override val isRetryable: Boolean = false
     }
 
+    data class ResponseTooLarge(
+        val maxBytes: Long? = null,
+        override val userMessage: String,
+    ) : GatewayFailure {
+        override val isRetryable: Boolean = false
+    }
+
     data class SecurityBlocked(
         override val userMessage: String,
     ) : GatewayFailure {

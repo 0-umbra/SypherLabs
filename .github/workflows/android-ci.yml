@@ -110,6 +110,52 @@ jobs:
               print(f"::error::{clean}")
           EOF
 
+      - name: Summarize verification results
+        if: success()
+        run: |
+          python3 - <<'EOF'
+          import glob, hashlib, os, xml.etree.ElementTree as ET
+
+          suites = sorted(glob.glob("app/build/test-results/testDebugUnitTest/TEST-*.xml"))
+          total = failures = errors = skipped = 0
+          suite_details = []
+          for path in suites:
+              root = ET.parse(path).getroot()
+              t = int(root.attrib.get("tests", 0))
+              f = int(root.attrib.get("failures", 0))
+              e = int(root.attrib.get("errors", 0))
+              s = int(root.attrib.get("skipped", 0))
+              total += t
+              failures += f
+              errors += e
+              skipped += s
+              suite_details.append(f"{root.attrib.get('name', os.path.basename(path))}={t}")
+
+          lint_errors = lint_warnings = 0
+          lint_xml = "app/build/reports/lint-results-debug.xml"
+          if os.path.exists(lint_xml):
+              root = ET.parse(lint_xml).getroot()
+              for issue in root.findall("issue"):
+                  sev = issue.attrib.get("severity", "")
+                  if sev in ("Error", "Fatal"):
+                      lint_errors += 1
+                  elif sev == "Warning":
+                      lint_warnings += 1
+
+          apk_path = "app/build/outputs/apk/debug/app-debug.apk"
+          apk_sha = hashlib.sha256(open(apk_path, "rb").read()).hexdigest() if os.path.exists(apk_path) else "missing"
+          apk_size = os.path.getsize(apk_path) if os.path.exists(apk_path) else 0
+
+          summary = (
+              f"CI VERIFIED: suites={len(suites)} tests={total} failures={failures} errors={errors} "
+              f"skipped={skipped} lint_errors={lint_errors} lint_warnings={lint_warnings} "
+              f"apk_bytes={apk_size} apk_sha256={apk_sha}"
+          )
+          print(summary)
+          print(f"::notice::{summary}")
+          print(f"::notice::SUITES: {', '.join(suite_details)}")
+          EOF
+
       - name: Upload debug APK artifact
         if: success()
         uses: actions/upload-artifact@v7
