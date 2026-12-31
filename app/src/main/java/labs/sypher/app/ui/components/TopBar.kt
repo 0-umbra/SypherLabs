@@ -1,18 +1,24 @@
 package labs.sypher.app.ui.components
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.outlined.AccountCircle
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
@@ -33,6 +39,9 @@ fun SypherTopBar(
     onBackClick: () -> Unit,
     onSettingsClick: () -> Unit,
     modifier: Modifier = Modifier,
+    accountChipLabel: String? = null,
+    isSignedInAccount: Boolean = false,
+    onAccountClick: (() -> Unit)? = null,
 ) {
     val tokens = LocalSypherTokens.current
     Column(modifier = modifier) {
@@ -81,6 +90,37 @@ fun SypherTopBar(
                 }
             },
             actions = {
+                if (accountChipLabel != null && onAccountClick != null) {
+                    Surface(
+                        onClick = onAccountClick,
+                        shape = RoundedCornerShape(999.dp),
+                        color = if (isSignedInAccount) tokens.invertedBg else tokens.insetSurface,
+                        border = BorderStroke(
+                            1.dp,
+                            if (isSignedInAccount) tokens.invertedBg else tokens.hairline,
+                        ),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.AccountCircle,
+                                contentDescription = "Account access",
+                                tint = if (isSignedInAccount) tokens.invertedFg else tokens.primaryText,
+                                modifier = Modifier.size(14.dp),
+                            )
+                            Text(
+                                text = accountChipLabel,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (isSignedInAccount) tokens.invertedFg else tokens.primaryText,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
                 if (showSettingsAction) {
                     IconButton(onClick = onSettingsClick) {
                         Icon(

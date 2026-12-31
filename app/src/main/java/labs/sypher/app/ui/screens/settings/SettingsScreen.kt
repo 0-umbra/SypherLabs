@@ -18,6 +18,7 @@ import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.AccountCircle
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.DeleteSweep
 import androidx.compose.material.icons.outlined.Info
@@ -35,7 +36,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import labs.sypher.app.domain.model.CloudAuthState
 import labs.sypher.app.domain.model.ThemeMode
 import labs.sypher.app.ui.components.NoticeBanner
 import labs.sypher.app.ui.components.OutlinedMonoButton
@@ -61,6 +64,7 @@ fun SettingsScreen(
     onConfirmResetWorkspace: () -> Unit,
     onDismissStatusNotice: () -> Unit,
     modifier: Modifier = Modifier,
+    onOpenAccountAccess: () -> Unit = {},
 ) {
     val tokens = LocalSypherTokens.current
     val spacing = LocalSypherSpacing.current
@@ -82,6 +86,60 @@ fun SettingsScreen(
                     actionLabel = "Dismiss",
                     onAction = onDismissStatusNotice,
                 )
+            }
+        }
+
+        item {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                SectionHeader(
+                    title = "Sypher Cloud & Account",
+                    trailing = when (val auth = uiState.cloudAuthState) {
+                        is CloudAuthState.SignedIn -> "@${auth.username}"
+                        is CloudAuthState.Guest -> "Guest"
+                    },
+                )
+                SypherCard {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = when (val auth = uiState.cloudAuthState) {
+                                    is CloudAuthState.SignedIn -> "Signed In · @${auth.username}"
+                                    is CloudAuthState.Guest -> "Guest Mode (Temporary Sessions)"
+                                },
+                                style = MaterialTheme.typography.titleSmall,
+                                color = tokens.primaryText,
+                            )
+                            Text(
+                                text = uiState.cloudEndpointInfo.effectiveUrl
+                                    ?: "No Sypher Cloud gateway URL configured yet.",
+                                style = MonoCodeStyle,
+                                color = tokens.secondaryText,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        StatusPill(
+                            text = if (uiState.cloudEndpointInfo.isConfigured) "Linked" else "Unset",
+                            inverted = uiState.cloudAuthState is CloudAuthState.SignedIn,
+                            leadingDot = false,
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(12.dp))
+                    OutlinedMonoButton(
+                        text = if (uiState.cloudAuthState is CloudAuthState.SignedIn) {
+                            "Manage Account & Sign Out"
+                        } else {
+                            "Sign In / Configure Sypher Cloud"
+                        },
+                        onClick = onOpenAccountAccess,
+                        icon = Icons.Outlined.AccountCircle,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
             }
         }
 
@@ -187,7 +245,7 @@ fun SettingsScreen(
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 SectionHeader(
                     title = "Security & Storage",
-                    trailing = "Local Only",
+                    trailing = "Keystore AES-256",
                 )
                 SypherCard {
                     Row(
@@ -202,7 +260,7 @@ fun SettingsScreen(
                                 color = tokens.primaryText,
                             )
                             Text(
-                                text = "Android Keystore required before any API key storage.",
+                                text = "Android Keystore seals both BYOK API keys and Sypher Cloud session tokens.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = tokens.secondaryText,
                             )
@@ -257,7 +315,7 @@ fun SettingsScreen(
                     HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp), thickness = 1.dp, color = tokens.hairline)
                     InfoRow(
                         label = "Saved Workspace Items",
-                        value = "${uiState.verifiedConnectionCount}/${uiState.connectionDraftCount} verified · ${uiState.agentBlueprintCount} agents",
+                        value = "${uiState.verifiedConnectionCount}/${uiState.connectionDraftCount} BYOK · ${uiState.agentBlueprintCount} agents",
                     )
 
                     Spacer(modifier = Modifier.height(12.dp))
@@ -301,15 +359,15 @@ fun SettingsScreen(
             containerColor = tokens.cardSurface,
             titleContentColor = tokens.primaryText,
             textContentColor = tokens.secondaryText,
-            title = { Text("Sypher Labs v${uiState.appVersionName} · Phase 3") },
+            title = { Text("Sypher Labs v${uiState.appVersionName} · Phase 4") },
             text = {
                 Text(
-                    "Phase 3 adds native Anthropic Claude (/v1/models and streaming /v1/messages) and " +
-                        "Google Gemini (/v1beta/models and streaming :streamGenerateContent) gateways alongside " +
-                        "OpenAI-compatible providers, with Keystore AES-256-GCM sealing, strict SSRF/redirect/size " +
-                        "protections, and per-turn token usage metadata.\n\n" +
-                        "Autonomous agent execution, workflow automation, and on-device local:// inference " +
-                        "(Phase 4) remain intentionally deferred without mock integrations.",
+                    "Phase 4 introduces Sypher Cloud — a managed server-side AI gateway with Guest " +
+                        "Mode (temporary session-scoped chats) and Signed-In accounts (user-isolated saved " +
+                        "conversations, cross-device sync, rename/delete, and safe guest-to-account transfer), " +
+                        "while keeping native BYOK Claude, Gemini, and OpenAI-compatible gateways fully operational.\n\n" +
+                        "Provider keys remain strictly server-side; the Android app stores short-lived access " +
+                        "and refresh credentials sealed inside Android Keystore.",
                 )
             },
             confirmButton = {
@@ -329,8 +387,9 @@ fun SettingsScreen(
             title = { Text("Reset Local Workspace Data?") },
             text = {
                 Text(
-                    "This removes saved connections, Keystore-sealed API credentials, agent blueprints, " +
-                        "chat history, and checklist progress. Your theme preference will be kept.",
+                    "This signs out of Sypher Cloud, clears local saved chat caches, BYOK connections, " +
+                        "Keystore credentials, agent blueprints, local chat history, and checklist progress. " +
+                        "Your theme preference will be kept.",
                 )
             },
             confirmButton = {

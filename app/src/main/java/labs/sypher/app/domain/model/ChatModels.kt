@@ -118,6 +118,11 @@ sealed interface ActiveChatSelection {
         val model: ModelDescriptor,
     ) : ActiveChatSelection
 
+    data class CloudReady(
+        val model: ModelDescriptor,
+        val modeLabel: String,
+    ) : ActiveChatSelection
+
     data class Unavailable(
         val headline: String,
         val explanation: String,

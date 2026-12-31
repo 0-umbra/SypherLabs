@@ -10,11 +10,11 @@ enum class AgentExecutionMode(
     ),
     WORKFLOW_PIPELINE(
         displayName = "Workflow Pipeline",
-        description = "Multi-step structured task execution (Phase 4).",
+        description = "Multi-step structured task execution (Planned).",
     ),
     TOOL_ASSISTED(
         displayName = "Tool-Assisted Agent",
-        description = "Scoped capability execution with user confirmation (Phase 4).",
+        description = "Scoped capability execution with user confirmation (Planned).",
     ),
 }
 

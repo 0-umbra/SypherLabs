@@ -45,7 +45,7 @@ enum class ProviderKind(
     LOCAL_INFERENCE(
         displayName = "On-Device Runtime",
         shortLabel = "On-Device",
-        description = "Optional local model execution on device hardware (Phase 4).",
+        description = "Optional local model execution on device hardware (Planned).",
         defaultEndpointExample = "local://on-device",
     ),
 }

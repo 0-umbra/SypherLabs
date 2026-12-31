@@ -5,8 +5,13 @@ import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import labs.sypher.app.domain.model.CloudAuthState
+import labs.sypher.app.domain.model.CloudCatalogState
+import labs.sypher.app.domain.model.CloudEndpointInfo
+import labs.sypher.app.domain.model.ModelDescriptor
 import labs.sypher.app.domain.model.OnboardingStepId
 import labs.sypher.app.domain.model.RoadmapMilestone
 import labs.sypher.app.domain.model.UserPreferences
@@ -14,6 +19,7 @@ import labs.sypher.app.domain.model.WorkspaceReadiness
 import labs.sypher.app.domain.repository.AgentRepository
 import labs.sypher.app.domain.repository.ConnectionRepository
 import labs.sypher.app.domain.repository.PreferencesRepository
+import labs.sypher.app.domain.repository.SypherCloudRepository
 import labs.sypher.app.ui.state.AsyncState
 
 data class DashboardUiData(
@@ -22,12 +28,16 @@ data class DashboardUiData(
     val totalDiscoveredModels: Int,
     val activeModelLabel: String?,
     val roadmap: List<RoadmapMilestone>,
+    val cloudAuthState: CloudAuthState = CloudAuthState.Guest(),
+    val cloudEndpointInfo: CloudEndpointInfo = CloudEndpointInfo(),
+    val cloudModelCount: Int = 0,
 )
 
 class DashboardViewModel(
     private val preferencesRepository: PreferencesRepository,
     connectionRepository: ConnectionRepository,
     agentRepository: AgentRepository,
+    private val sypherCloudRepository: SypherCloudRepository? = null,
 ) : ViewModel() {
 
     private val roadmapMilestones = listOf(
@@ -44,40 +54,64 @@ class DashboardViewModel(
             statusLabel = "Done",
         ),
         RoadmapMilestone(
-            phase = "Phase 3",
+            phase = "v0.3.0",
             title = "Native Multi-Provider AI Support",
-            summary = "Native Anthropic Claude (/v1/messages) and Google Gemini (/v1beta/models) gateways with SSE streaming, usage telemetry, and OpenAI compatibility.",
-            statusLabel = "Active",
+            summary = "Native Anthropic Claude (/v1/messages) and Google Gemini (/v1beta/models) gateways with SSE streaming and usage telemetry.",
+            statusLabel = "Done",
         ),
         RoadmapMilestone(
-            phase = "Phase 4",
-            title = "Agents & Optional On-Device",
-            summary = "Multi-step agent execution, tool confirmation, and optional local runtime execution.",
-            statusLabel = "Planned",
+            phase = "v0.4.0",
+            title = "Sypher Cloud & Account Persistence",
+            summary = "Managed server-side AI gateway, session auth (Guest & Signed-In), cross-device saved chats, and BYOK coexistence.",
+            statusLabel = "Active",
         ),
     )
+
+    private val cloudTripleFlow = if (sypherCloudRepository == null) {
+        flowOf(Triple(CloudAuthState.Guest(), CloudEndpointInfo(), CloudCatalogState.Unconfigured as CloudCatalogState))
+    } else {
+        combine(
+            sypherCloudRepository.authState,
+            sypherCloudRepository.endpointInfo,
+            sypherCloudRepository.cloudCatalogState,
+        ) { auth, endpoint, catalog ->
+            Triple(auth, endpoint, catalog)
+        }
+    }
 
     val uiState: StateFlow<AsyncState<DashboardUiData>> = combine(
         preferencesRepository.preferences,
         connectionRepository.connections,
         agentRepository.blueprints,
-    ) { prefs, connections, blueprints ->
+        cloudTripleFlow,
+    ) { prefs, connections, blueprints, (auth, endpoint, cloudCatalog) ->
         val verified = connections.filter { it.isVerified }
-        val totalModels = verified.sumOf { it.discoveredModels.size }
-        val activeConn = verified.firstOrNull { it.id == prefs.activeConnectionId }
-            ?: verified.firstOrNull()
-        val activeModel = activeConn?.discoveredModels?.firstOrNull { it.id == prefs.activeModelId }
-            ?: activeConn?.discoveredModels?.firstOrNull()
+        val cloudModels = (cloudCatalog as? CloudCatalogState.Ready)?.models.orEmpty()
+        val byokModelsCount = verified.sumOf { it.discoveredModels.size }
+        val totalModels = cloudModels.size + byokModelsCount
+
+        val activeModelLabel = when {
+            prefs.activeConnectionId == ModelDescriptor.SYPHER_CLOUD_CONNECTION_ID && cloudModels.isNotEmpty() ->
+                (cloudModels.firstOrNull { it.id == prefs.activeModelId } ?: cloudModels.first()).id
+            prefs.activeConnectionId == null && cloudModels.isNotEmpty() ->
+                (cloudModels.firstOrNull { it.id == prefs.activeModelId } ?: cloudModels.first()).id
+            else -> {
+                val activeConn = verified.firstOrNull { it.id == prefs.activeConnectionId }
+                    ?: verified.firstOrNull()
+                (activeConn?.discoveredModels?.firstOrNull { it.id == prefs.activeModelId }
+                    ?: activeConn?.discoveredModels?.firstOrNull())?.id
+            }
+        }
 
         val readiness = WorkspaceReadiness(
             configuredDraftConnections = connections.size,
             activeVerifiedConnections = verified.size,
             catalogStatusLabel = when {
                 totalModels > 0 -> "$totalModels"
-                verified.isNotEmpty() -> "0"
+                verified.isNotEmpty() || endpoint.isConfigured -> "0"
                 else -> "Pending"
             },
-            gatewayStatusLabel = if (verified.isNotEmpty()) "Active" else "Idle",
+            gatewayStatusLabel = if (cloudModels.isNotEmpty() || verified.isNotEmpty()) "Active" else "Idle",
             savedAgentBlueprints = blueprints.size,
         )
         AsyncState.Ready(
@@ -85,8 +119,11 @@ class DashboardViewModel(
                 readiness = readiness,
                 preferences = prefs,
                 totalDiscoveredModels = totalModels,
-                activeModelLabel = activeModel?.id,
+                activeModelLabel = activeModelLabel,
                 roadmap = roadmapMilestones,
+                cloudAuthState = auth,
+                cloudEndpointInfo = endpoint,
+                cloudModelCount = cloudModels.size,
             ),
         )
     }.stateIn(
@@ -110,6 +147,16 @@ class DashboardViewModel(
     fun resetOnboarding() {
         viewModelScope.launch {
             preferencesRepository.resetOnboarding()
+        }
+    }
+
+    fun continueAsGuest() {
+        viewModelScope.launch {
+            if (sypherCloudRepository != null) {
+                sypherCloudRepository.continueAsGuest()
+            } else {
+                preferencesRepository.setHasChosenAccessMode(true)
+            }
         }
     }
 }

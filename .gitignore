@@ -17,3 +17,8 @@
 .navigation/
 output.json
 baselineProfiles/
+backend/.env
+backend/data/
+backend/node_modules/
+*.sqlite
+*.sqlite-*

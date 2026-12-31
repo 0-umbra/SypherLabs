@@ -29,4 +29,6 @@ data class UserPreferences(
     val completedSteps: Set<OnboardingStepId> = emptySet(),
     val activeConnectionId: String? = null,
     val activeModelId: String? = null,
+    val hasChosenAccessMode: Boolean = false,
+    val cloudEndpointOverride: String? = null,
 )

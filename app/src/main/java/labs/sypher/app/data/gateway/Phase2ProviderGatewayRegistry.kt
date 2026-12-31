@@ -23,7 +23,7 @@ import labs.sypher.app.domain.model.ProviderKind
 /**
  * Multi-provider gateway registry supporting OpenAI-compatible endpoints, native Anthropic Claude
  * Messages API, and native Google Gemini GenerateContent API while leaving on-device `local://`
- * inference honestly deferred to Phase 4.
+ * inference honestly deferred to a future release.
  */
 class Phase2ProviderGatewayRegistry(
     credentialVault: CredentialVault,
@@ -101,7 +101,7 @@ class Phase2ProviderGatewayRegistry(
 
     private val localDescriptor = ProviderDescriptor(
         kind = ProviderKind.LOCAL_INFERENCE,
-        protocolSummary = "On-device GGUF / NNAPI inference contract scheduled for Phase 4.",
+        protocolSummary = "On-device GGUF / NNAPI inference contract scheduled for a future release.",
         requiresTlsForRemote = false,
         plannedCapabilities = GatewayCapabilities(
             supportsStreaming = true,
@@ -141,13 +141,13 @@ class Phase2ProviderGatewayRegistry(
 
         override suspend fun probeConnection(profile: ProviderConnectionProfile): GatewayProbeResult =
             GatewayProbeResult.GatewayUnavailable(
-                summary = "On-device runtime scheduled for Phase 4",
-                detail = "Sypher Labs v0.3.0 supports cloud and self-hosted API adapters. Local GGUF/NNAPI inference arrives in Phase 4.",
+                summary = "On-device runtime scheduled for a future release",
+                detail = "Sypher Labs v0.4.0 supports Sypher Cloud, native BYOK cloud APIs, and self-hosted adapters. Local GGUF/NNAPI inference arrives in a future release.",
             )
 
         override suspend fun fetchCatalog(profile: ProviderConnectionProfile): ModelCatalogState =
             ModelCatalogState.Unconfigured(
-                reason = "On-device local:// model execution arrives in Phase 4.",
+                reason = "On-device local:// model execution arrives in a future release.",
                 plannedSources = defaultPlannedSources(),
             )
 
@@ -157,7 +157,7 @@ class Phase2ProviderGatewayRegistry(
         ): Flow<GatewayStreamEvent> = flowOf(
             GatewayStreamEvent.Failed(
                 GatewayFailure.UnsupportedProvider(
-                    "On-device local:// inference is not implemented in v0.3.0 (scheduled for Phase 4).",
+                    "On-device local:// inference is not implemented in v0.4.0 (scheduled for a future release).",
                 ),
             ),
         )
@@ -166,7 +166,7 @@ class Phase2ProviderGatewayRegistry(
             profile: ProviderConnectionProfile,
             request: GatewayChatRequest,
         ): GatewayChatResponse = GatewayChatResponse.Unavailable(
-            "On-device local:// inference arrives in Phase 4.",
+            "On-device local:// inference arrives in a future release.",
         )
     }
 
@@ -216,32 +216,39 @@ class Phase2ProviderGatewayRegistry(
 
         fun defaultPlannedSources(): List<PlannedCatalogSource> = listOf(
             PlannedCatalogSource(
+                id = "src-sypher-cloud",
+                title = "Sypher Cloud Managed Gateway",
+                mechanism = "Queries GET /v1/models on the managed Sypher Cloud gateway with Guest or Signed-In session auth.",
+                category = DiscoveryCategory.SYPHER_CLOUD,
+                readinessLabel = "Active · v0.4.0",
+            ),
+            PlannedCatalogSource(
                 id = "src-anthropic",
                 title = "Anthropic Claude Messages API",
                 mechanism = "Queries GET /v1/models with Keystore-sealed x-api-key and anthropic-version headers.",
                 category = DiscoveryCategory.CLOUD,
-                readinessLabel = "Active · v0.3.0",
+                readinessLabel = "Active · BYOK",
             ),
             PlannedCatalogSource(
                 id = "src-gemini",
                 title = "Google Gemini GenerateContent API",
                 mechanism = "Queries GET /v1beta/models with Keystore-sealed x-goog-api-key headers and indexes generateContent models.",
                 category = DiscoveryCategory.CLOUD,
-                readinessLabel = "Active · v0.3.0",
+                readinessLabel = "Active · BYOK",
             ),
             PlannedCatalogSource(
                 id = "src-openai-compat",
                 title = "OpenAI-Compatible Endpoints",
                 mechanism = "Queries GET /v1/models on verified OpenAI-compatible gateways and self-hosted endpoints.",
                 category = DiscoveryCategory.CLOUD,
-                readinessLabel = "Active · v0.3.0",
+                readinessLabel = "Active · BYOK",
             ),
             PlannedCatalogSource(
                 id = "src-local",
                 title = "On-Device Inference Runtime",
                 mechanism = "Direct hardware-accelerated local:// model execution and indexing.",
                 category = DiscoveryCategory.ON_DEVICE,
-                readinessLabel = "Phase 4",
+                readinessLabel = "Planned",
             ),
         )
     }

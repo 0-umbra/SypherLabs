@@ -21,4 +21,8 @@ interface PreferencesRepository {
     suspend fun setActiveSelection(connectionId: String?, modelId: String?)
 
     suspend fun resetOnboarding()
+
+    suspend fun setHasChosenAccessMode(chosen: Boolean) = Unit
+
+    suspend fun setCloudEndpointOverride(url: String?) = Unit
 }

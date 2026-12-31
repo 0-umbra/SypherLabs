@@ -6,16 +6,20 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import labs.sypher.app.BuildConfig
 import labs.sypher.app.domain.gateway.CredentialVault
 import labs.sypher.app.domain.gateway.CredentialVaultPosture
+import labs.sypher.app.domain.model.CloudAuthState
+import labs.sypher.app.domain.model.CloudEndpointInfo
 import labs.sypher.app.domain.model.ThemeMode
 import labs.sypher.app.domain.model.UserPreferences
 import labs.sypher.app.domain.repository.AgentRepository
 import labs.sypher.app.domain.repository.ConnectionRepository
 import labs.sypher.app.domain.repository.PreferencesRepository
+import labs.sypher.app.domain.repository.SypherCloudRepository
 
 data class SettingsUiState(
     val preferences: UserPreferences = UserPreferences(),
@@ -23,6 +27,8 @@ data class SettingsUiState(
     val verifiedConnectionCount: Int = 0,
     val agentBlueprintCount: Int = 0,
     val vaultPosture: CredentialVaultPosture,
+    val cloudAuthState: CloudAuthState = CloudAuthState.Guest(),
+    val cloudEndpointInfo: CloudEndpointInfo = CloudEndpointInfo(),
     val appVersionName: String = BuildConfig.VERSION_NAME,
     val appVersionCode: Int = BuildConfig.VERSION_CODE,
     val applicationId: String = BuildConfig.APPLICATION_ID,
@@ -37,6 +43,7 @@ class SettingsViewModel(
     connectionRepository: ConnectionRepository,
     agentRepository: AgentRepository,
     credentialVault: CredentialVault,
+    private val sypherCloudRepository: SypherCloudRepository? = null,
     private val resetWorkspaceAction: suspend () -> Unit,
 ) : ViewModel() {
 
@@ -55,18 +62,32 @@ class SettingsViewModel(
         DialogFlags(sec, scope, reset, notice)
     }
 
+    private val cloudPairFlow = if (sypherCloudRepository == null) {
+        flowOf(CloudAuthState.Guest() to CloudEndpointInfo())
+    } else {
+        combine(
+            sypherCloudRepository.authState,
+            sypherCloudRepository.endpointInfo,
+        ) { auth, endpoint ->
+            auth to endpoint
+        }
+    }
+
     val uiState: StateFlow<SettingsUiState> = combine(
         preferencesRepository.preferences,
         connectionRepository.connections,
         agentRepository.blueprints,
         dialogState,
-    ) { prefs, connections, blueprints, dialogs ->
+        cloudPairFlow,
+    ) { prefs, connections, blueprints, dialogs, (auth, endpoint) ->
         SettingsUiState(
             preferences = prefs,
             connectionDraftCount = connections.size,
             verifiedConnectionCount = connections.count { it.isVerified },
             agentBlueprintCount = blueprints.size,
             vaultPosture = vaultPosture,
+            cloudAuthState = auth,
+            cloudEndpointInfo = endpoint,
             showSecurityDialog = dialogs.security,
             showReleaseScopeDialog = dialogs.scope,
             showResetConfirmDialog = dialogs.reset,
@@ -124,7 +145,7 @@ class SettingsViewModel(
         showResetConfirmDialog.value = false
         viewModelScope.launch {
             resetWorkspaceAction()
-            statusNotice.value = "Workspace connections, Keystore credentials, chat history, blueprints, and checklist cleared."
+            statusNotice.value = "Workspace session, connections, Keystore credentials, chat cache, blueprints, and checklist cleared."
         }
     }
 

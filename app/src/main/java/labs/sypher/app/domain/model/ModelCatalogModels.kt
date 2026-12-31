@@ -2,6 +2,7 @@ package labs.sypher.app.domain.model
 
 enum class DiscoveryCategory(val label: String) {
     ALL("All"),
+    SYPHER_CLOUD("Sypher Cloud"),
     CLOUD("Cloud APIs"),
     SELF_HOSTED("Self-Hosted"),
     ON_DEVICE("On-Device"),
@@ -26,7 +27,13 @@ data class ModelDescriptor(
     val contextWindowTokens: Int? = null,
     val supportsStreaming: Boolean = true,
     val supportsTools: Boolean = false,
-)
+    val isManagedCloud: Boolean = false,
+    val cloudProviderName: String? = null,
+) {
+    companion object {
+        const val SYPHER_CLOUD_CONNECTION_ID = "sypher-cloud-managed"
+    }
+}
 
 sealed interface ModelCatalogState {
     data object Loading : ModelCatalogState

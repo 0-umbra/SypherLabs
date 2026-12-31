@@ -24,17 +24,26 @@ Sypher Labs is built incrementally around real, verified capabilities rather tha
 
 ---
 
-## Phase 3 — `v0.3.0` Native Multi-Provider AI Support *(Current Release)*
+## Phase 3 — `v0.3.0` Native Multi-Provider AI Support *(Completed)*
 
 - [x] **Shared Transport & SSE Engine:** `HardenedProviderTransport` (with allowlisted `ApprovedQueryParam` URL validation & bounded paginated fetch), `ProviderErrorSanitizer`, and shared bounded `SseStreamParser.readFrames` reused across all provider gateways
-- [x] **Native Anthropic Claude Adapter:** Paginated `/v1/models` discovery (`has_more`, `last_id`, `after_id`, `limit`, deduplication, page/byte caps), streaming & non-streaming `/v1/messages`, `x-api-key` + `anthropic-version` headers, top-level `system` instructions, alternating multi-turn support, merged `input_tokens`/`output_tokens` usage telemetry, sanitized errors, cancellation, and full security protections
-- [x] **Native Google Gemini Adapter:** Paginated `/v1beta/models` discovery (`nextPageToken`, `pageToken`, `pageSize`, strict `generateContent` capability filter rejecting missing/empty metadata, `models/` normalization, deduplication, page/byte caps), streaming `:streamGenerateContent?alt=sse` & `:generateContent`, header-only `x-goog-api-key` auth (never URL `?key=`), `systemInstruction`, `user`/`model` mapping, `thought` part filtering, `usageMetadata`, safety `blockReason` handling, model-ID path-injection protection, cancellation, and full security protections
-- [x] **OpenAI Compatibility & Telemetry Preservation:** Backward-compatible DataStore persistence, optional `usage` telemetry across OpenAI/Claude/Gemini, and preserved OpenAI-compatible Connections/Discover/Chat behavior
-- [x] **Monochrome Multi-Provider UI & Tests:** Provider quick-start templates (`Anthropic Claude`, `Google Gemini`), smart auth/URL defaults in Connection Editor, subtle monochrome usage telemetry in Chat, and `MockWebServer` unit + multi-provider integration + Robolectric UI tests
+- [x] **Native Anthropic Claude Adapter:** Paginated `/v1/models` discovery, streaming & non-streaming `/v1/messages`, `x-api-key` + `anthropic-version` headers, top-level `system` instructions, alternating multi-turn support, merged `input_tokens`/`output_tokens` usage telemetry
+- [x] **Native Google Gemini Adapter:** Paginated `/v1beta/models` discovery (`generateContent` capability filter), streaming `:streamGenerateContent?alt=sse` & `:generateContent`, header-only `x-goog-api-key` auth, `systemInstruction`, `user`/`model` mapping, `thought` filtering, `usageMetadata`, safety handling
+- [x] **Monochrome Multi-Provider UI & Tests:** Quick-start templates, smart auth/URL defaults, usage telemetry display, and `MockWebServer` + Robolectric Compose UI suites
 
 ---
 
-## Phase 4 — Agent Mode, Workflows & Optional On-Device Inference *(Planned)*
+## Phase 4 — `v0.4.0` Sypher Cloud & Account Persistence *(Current Release)*
+
+- [x] **Managed Server-Side Sypher Cloud Gateway (`backend/`):** Node.js 22 ESM HTTP/SSE gateway keeping `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, and `OPENAI_API_KEY` strictly server-side, exposing honest `/v1/models` introspection, SSE streaming with upstream abort propagation, sliding-window rate limiting, and atomic daily request/token quotas
+- [x] **Guest & Signed-In Authentication:** Minimal-PII username + `scrypt` password registration/login, rate-limited `POST /v1/auth/guest` issuance, short-lived HMAC-SHA256 JWTs, SHA-256 single-use rotating refresh tokens with family replay detection, immediate logout revocation, and Android Keystore session sealing (`CloudSessionVault`)
+- [x] **User-Isolated Saved Conversations & Sync:** Cursor-paginated `GET /v1/conversations` & `GET /v1/conversations/:id/messages`, strict `WHERE id = ? AND user_id = ?` isolation, rename/delete, idempotent `POST /v1/conversations/import`, `AccountScopedChatCacheStore` (`account_chat_cache_v4_<userId>`), and safe Guest-to-Account transfer offer
+- [x] **Non-Destructive v4 Migration & Coexistence:** `WorkspaceDataMigrator` preserving `v0.1.0`–`v0.3.0` BYOK data alongside unified Cloud + BYOK discovery and chat switching
+- [x] **Dual CI Workflows & Automated Verification:** Backend CI (`npm run migrate`, `npm test`, `npm run security-check`) and Android CI (`testDebugUnitTest`, `lintDebug`, `assembleDebug`)
+
+---
+
+## Phase 5 — Agent Execution, Workflows & Optional On-Device Inference *(Planned)*
 
 - [ ] **Agent Execution Engine:** Multi-step workflow pipelines executing saved `AgentBlueprint` definitions
 - [ ] **Tool Calling & Confirmation:** User-approved tool invocations with audit logs

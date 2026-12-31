@@ -1,8 +1,8 @@
-# Sypher Labs — Intelligence Workspace (`v0.3.0`)
+# Sypher Labs — Intelligence Workspace (`v0.4.0`)
 
-**Sypher Labs** (`labs.sypher.app`) is an independent, native Android AI platform built with Kotlin, Jetpack Compose, and Material 3 under a strictly monochrome visual language.
+**Sypher Labs** (`labs.sypher.app`) is an independent, native Android AI platform and companion server-side cloud gateway built with Kotlin, Jetpack Compose, Material 3, and Node.js 22 under a strictly monochrome visual language.
 
-> **Status (`v0.3.0` Phase 3 — Native Multi-Provider Support):** Sypher Labs integrates natively with **Anthropic Claude** (`/v1/models` and `/v1/messages`), **Google Gemini** (`/v1beta/models`, `:generateContent`, and `:streamGenerateContent?alt=sse`), and **OpenAI-compatible** HTTP/HTTPS REST + SSE providers (`/v1/models` and `/v1/chat/completions`). All API credentials are encrypted with **Android Keystore AES-256-GCM**, network paths enforce SSRF/redirect/cleartext/response-size limits, and multi-turn chat persists locally with per-turn token usage metadata. Autonomous agent execution, workflow automation, Model Battle, and on-device `local://` runtimes remain intentionally deferred to Phase 4 without fake adapters.
+> **Status (`v0.4.0` Phase 4 — Sypher Cloud & Account Persistence):** Sypher Labs introduces **Sypher Cloud**, a managed server-side AI gateway (`backend/`) with **Guest Mode** (immediate chatting with temporary session-scoped conversations) and **Signed-In Accounts** (cross-device saved chats, cursor pagination, rename/delete, and safe guest-to-account transfer). Upstream provider secrets (`ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `OPENAI_API_KEY`) stay strictly on the server, Android seals both BYOK API keys and Sypher Cloud session tokens inside **Android Keystore AES-256-GCM**, and direct **BYOK** connections for **Anthropic Claude**, **Google Gemini**, and **OpenAI-compatible** endpoints continue to coexist seamlessly. Autonomous multi-step agent execution, tool calling, and on-device `local://` runtimes remain honestly planned for a future release.
 
 ---
 
@@ -13,117 +13,66 @@
 | **App Name** | Sypher Labs |
 | **Descriptor** | Intelligence Workspace |
 | **Package / Application ID** | `labs.sypher.app` |
-| **Version** | `0.3.0` (`versionCode = 3`) |
+| **Version** | `0.4.0` (`versionCode = 4`) |
 | **Visual Language** | Strictly monochrome (black, white, neutral grayscale) with Light & Dark themes |
 
 ---
 
-## Supported AI Providers (`v0.3.0`)
+## Access Modes & Dual AI Paths (`v0.4.0`)
 
-| Provider | Discovery Endpoint | Chat / Generation Endpoint | Default Keystore Auth Header | Extras & Telemetry |
-| :--- | :--- | :--- | :--- | :--- |
-| **Anthropic Claude** | `GET /v1/models` | `POST /v1/messages` (SSE & JSON) | `x-api-key` (or Bearer) + `anthropic-version: 2023-06-01` | Top-level `system` instructions, alternating multi-turn collapsing, merged `input_tokens` + `output_tokens` usage telemetry |
-| **Google Gemini** | `GET /v1beta/models` | `POST /v1beta/models/{model}:streamGenerateContent?alt=sse` & `:generateContent` | `x-goog-api-key` (or Bearer) — **never** `?key=` in URL | `systemInstruction`, `user`/`model` turn mapping, `generateContent` capability filter, `thought` part exclusion, `usageMetadata` telemetry |
-| **OpenAI-Compatible / Custom / Cloud / Self-Hosted** | `GET /v1/models` | `POST /v1/chat/completions` (SSE & JSON) | `Authorization: Bearer` or custom header (or No Credential on loopback) | System/user/assistant roles, `usage` parsing when emitted by endpoint, self-hosted loopback support |
-
----
-
-## Implemented Screens (`v0.3.0`)
-
-1. **Dashboard** — Workspace overview, verified connection & discovered model readiness metrics, interactive onboarding checklist, module shortcuts, and honest architecture roadmap.
-2. **Discover** — Live aggregated model catalogue across all verified connections (Claude, Gemini, OpenAI-compatible) with search, category filters, and one-tap active model selection.
-3. **Chat** — Persistent multi-turn streaming SSE chat connected to the active verified provider and model, with live token rendering, per-turn token usage display, immediate mid-stream cancellation, typed error diagnostics, safe turn retry, and quick provider/model switching.
-4. **Agents** — Blueprint authoring foundation for reusable system directives, execution modes, and reasoning presets (live autonomous execution remains Phase 4).
-5. **Connections** — Multi-provider connection manager with quick-start templates (`Anthropic Claude`, `Google Gemini`, `OpenAI-Compatible`, `Self-Hosted Loopback`, `Custom Base URL`), masked Keystore API-key entry (never re-displayed after saving), `Test Connection` live probing, discovered model previews, and active connection switching.
-6. **Settings** — Persisted theme selection (`System` / `Light` / `Dark`), workspace density & technical-detail toggles, Android Keystore posture overview, full workspace reset, and `v0.3.0` release scope info.
+| Path / Mode | Credentials Location | Chat Persistence | Capabilities |
+| :--- | :--- | :--- | :--- |
+| **Sypher Cloud · Guest Mode** | Short-lived session JWT + refresh token sealed in Android Keystore (`POST /v1/auth/guest`); upstream AI keys stay server-side | Ephemeral in-memory session only (never saved to account history; clearly disclosed in UI) | Immediate key-free chatting on server-enabled models within server-enforced guest rate & daily quotas |
+| **Sypher Cloud · Signed-In Account** | User session JWT + rotating refresh token sealed in Android Keystore (`POST /v1/auth/register`, `POST /v1/auth/login`); upstream AI keys stay server-side | Saved on server (`conversations` & `messages` strictly scoped to `user_id`) + isolated local cache (`account_chat_cache_v4_<userId>`) | Cross-device saved chats, `Chats` menu (New, Open, Rename, Delete, cursor pagination), `Load earlier messages`, and atomic Guest-to-Account transfer |
+| **Direct BYOK Connections** | Personal API keys sealed locally in Android Keystore AES-256-GCM | Local DataStore (`chat_session_messages_v1`) | Native Anthropic Claude (`/v1/messages`), Google Gemini (`/v1beta/models`), and OpenAI-compatible (`/v1/chat/completions`) endpoints with zero shared server dependency |
 
 ---
 
-## Setting Up Providers
+## Implemented Android Screens (`v0.4.0`)
 
-### 1. Anthropic Claude
-1. Open **Connections** and tap **Add Connection** (or select the **Anthropic Claude** quick-start template).
-2. `Base URL` defaults to `https://api.anthropic.com` and authentication defaults to `API Key Header (Keystore)` with `x-api-key`.
-3. Paste your `sk-ant-...` API key (stored only as Android Keystore AES-256-GCM ciphertext), tap **Save**, and run **Test Connection**.
-4. Sypher Labs queries `GET /v1/models` with `x-api-key` and `anthropic-version: 2023-06-01`, marks the profile **Verified**, and indexes your Claude models in **Discover** and **Chat**.
-
-### 2. Google Gemini
-1. Open **Connections** and tap **Add Connection** (or select the **Google Gemini** quick-start template).
-2. `Base URL` defaults to `https://generativelanguage.googleapis.com` and authentication defaults to `API Key Header (Keystore)` with `x-goog-api-key`.
-3. Paste your `AIza...` API key, tap **Save**, and run **Test Connection**.
-4. Sypher Labs queries `GET /v1beta/models` (filtering to models supporting `generateContent`), sends credentials solely via HTTP header (never in URL query parameters), and indexes models into **Discover** and **Chat**.
-
-### 3. OpenAI-Compatible / Self-Hosted Endpoints
-1. Select **OpenAI-Compat**, **Custom URL**, **Cloud API**, or **Self-Hosted**.
-2. URLs ending in a path (such as `https://api.example.com/v1`) append `/models` and `/chat/completions`; root URLs append `/v1/models` and `/v1/chat/completions`.
-3. Cleartext `http://` URLs are permitted **only** for Android's explicitly allowed loopback hosts (`http://localhost`, `http://127.0.0.1`, `http://10.0.2.2`) on non-`CLOUD_API` endpoints.
-4. Tap **Save**, then **Test Connection** to verify and discover models.
+1. **Top Bar & Account Modal** — Global monochrome account chip (`Guest` or `@username`) opening `AccountAccessDialog` for Guest Mode, Sign In, Create Account, daily quota inspection, Sign Out, and optional Sypher Cloud URL configuration (`BuildConfig.SYPHER_CLOUD_BASE_URL` or user override).
+2. **Dashboard** — First-launch `"Choose Access Mode"` card (`Continue as Guest`, `Sign In`, `Create Account`), cloud/BYOK/agent readiness metrics, interactive onboarding checklist, module shortcuts, and architecture roadmap.
+3. **Discover** — Live unified model catalogue across **Sypher Cloud** (server-enabled models) and verified **BYOK** connections, with distinct `Sypher Cloud` vs `BYOK · <Connection>` badges, search, category filters (`Sypher Cloud`, `Cloud APIs`, `Self-Hosted`, etc.), and one-tap active model selection.
+4. **Chat** — Supports Sypher Cloud Guest Mode (with dismissible temporary-session disclosure strip), Sypher Cloud Signed-In Mode (`Chats` drawer with New/Open/Rename/Delete + `Load earlier messages`), and BYOK streaming SSE chat — complete with live token rendering, per-turn token usage telemetry, mid-stream cancellation propagating upstream, typed error diagnostics, safe turn retry, and unified Cloud/BYOK model switcher.
+5. **Agents** — Blueprint authoring foundation for reusable system directives, execution modes, and reasoning presets (live autonomous execution remains planned for a future release).
+6. **Connections** — Optional BYOK multi-provider connection manager (`Anthropic Claude`, `Google Gemini`, `OpenAI-Compatible`, `Self-Hosted Loopback`, `Custom Base URL`) with Keystore AES-256-GCM sealing, live `Test Connection` discovery, and active provider switching.
+7. **Settings** — `Sypher Cloud & Account` status and configuration shortcut, persisted monochrome theme (`System` / `Light` / `Dark`), workspace density & technical-detail toggles, Android Keystore posture overview, full workspace reset, and `v0.4.0` release scope info.
 
 ---
 
-## How Credential Encryption Works
+## Sypher Cloud Backend (`backend/`)
 
-- **AndroidKeyStore Master Key:** `AndroidKeystoreCredentialVault` generates a 256-bit AES-GCM key (`sypher_labs_vault_master_v1`) inside `AndroidKeyStore` (`PURPOSE_ENCRYPT | PURPOSE_DECRYPT`, randomized IV enforcement). Hardware TEE/StrongBox backing depends on device support and is not separately attested.
-- **Encrypted Storage Only:** Only the Base64 randomized IV and AES-GCM ciphertext (with 128-bit authentication tag) are written to a dedicated Jetpack DataStore (`sypher_credential_vault`), excluded from Android cloud backup and device transfers (`allowBackup="false"` and `xml/backup_rules.xml` / `xml/data_extraction_rules.xml`). Raw API keys are never persisted in preferences or displayed back in the UI after saving.
-- **Record Integrity Binding:** Each encrypted record binds its `connectionId` as GCM Additional Authenticated Data (AAD), preventing ciphertext swapping across connections and detecting tampering via `AEADBadTagException`.
-- **Scoped Access & Buffer Wiping:** Vault inputs and reads use `CharArray` and `ByteArray` buffers (`withCredential`) that are overwritten with zeros inside `finally` blocks immediately after encryption or HTTP header construction.
-- **Fail-Closed Invalid Key & Integrity Handling:** `credentialStatus()` authenticates the AES-256-GCM ciphertext, IV, authentication tag, and `connectionId` AAD against the Keystore key. Missing, tampered, malformed, AAD-mismatched, or permanently invalidated Keystore records report `INVALIDATED` / `KEYSTORE_INVALIDATED` and fail closed with zero plaintext fallback.
+The repository includes the full self-contained Node.js 22 ESM **Sypher Cloud Gateway** (`backend/`):
+- **Auth & Sessions:** `scrypt` salted password hashing, minimal PII (`username` + `password`), HMAC-SHA256 short-lived access JWTs (`15m`), SHA-256 hashed single-use rotating refresh tokens (`sypher_rt_*`) with family replay revocation, explicit `POST /v1/auth/guest` rate-limited issuance, and immediate logout revocation checked against `auth_sessions` on every request.
+- **Managed Gateway & Honest Catalogue:** Server-side `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, and `OPENAI_API_KEY` adapters; probes configured providers on `GET /v1/models` (honestly returning `models: []` with `status: "no_upstream_providers_configured"` when unconfigured); streams SSE (`start`, `delta`, `usage`, `done`, `error`) over `POST /v1/chat/stream` with `AbortController` upstream cancellation; enforces sliding-window RPM rate limits and atomic `daily_usage_ledger` quotas.
+- **Persistence & Deployment:** Built-in SQLite (`node:sqlite` + `migrations/001_initial_sqlite.sql`) for zero-dependency local dev & CI, plus PostgreSQL support (`PostgresStore` + `migrations/001_initial_postgres.sql`), `backend/Dockerfile`, and `backend/render.yaml`.
 
----
-
-## Response-Size & Streaming Safety Limits
-
-All three provider adapters share `HardenedProviderTransport`, `GatewayResponseLimits`, and the bounded `SseStreamParser.readFrames` engine:
-
-| Boundary | Hard Limit | Behavior When Exceeded |
-| :--- | :--- | :--- |
-| **Model Catalogue JSON (`/models`, per page)** | `2 MiB` (`2,097,152` bytes) | Fails immediately with non-retryable `GatewayFailure.ResponseTooLarge` |
-| **Model Catalogue JSON (total across pages)** | `4 MiB` (`4,194,304` bytes) & `20` pages max | Stops pagination cleanly with `GatewayFailure.ResponseTooLarge` before fetching extra pages |
-| **Chat Completion JSON** | `1 MiB` (`1,048,576` bytes) | Fails immediately with non-retryable `GatewayFailure.ResponseTooLarge` |
-| **HTTP Error Response Body** | `64 KiB` (`65,536` bytes) | Fails immediately with `GatewayFailure.ResponseTooLarge` |
-| **Single SSE Line** | `64 KiB` (`65,536` bytes) | Terminates stream with `GatewayFailure.ResponseTooLarge` before buffering full line |
-| **Single SSE Event (`data:` buffer)** | `256 KiB` (`262,144` bytes) | Terminates stream with `GatewayFailure.ResponseTooLarge` |
-| **Accumulated Streaming Assistant Output** | `1 MiB` (`1,048,576` bytes / chars) | Terminates stream cleanly and persists failed assistant turn (`retryable = false`) |
-| **Total SSE Wire Stream** | `4 MiB` (`4,194,304` bytes) | Terminates stream with `GatewayFailure.ResponseTooLarge` |
+See [`backend/README.md`](backend/README.md) for deployment and `.env` setup.
 
 ---
 
-## Model Discovery Behaviour & Honest Limitations
+## Security, Vault & Migration Guarantees
 
-- **Real Endpoint Introspection & Pagination:** Sypher Labs displays only models returned by real authenticated endpoint calls (`GET /v1/models` with `has_more` / `last_id` / `after_id` cursor pagination for Anthropic, `GET /v1beta/models` with `pageSize` / `nextPageToken` / `pageToken` pagination for Gemini, and `GET /v1/models` for OpenAI-compatible servers). Duplicate model IDs across pages are deduplicated, repeating cursors and invalid pagination responses fail closed, and pagination enforces hard per-page, total-byte, and page-count bounds. Zero hardcoded or synthetic model lists are displayed.
-- **Anthropic Context Window Metadata:** Anthropic's `GET /v1/models` schema returns `id` and `display_name` without a numeric context-window field; `contextWindowTokens` remains `null` rather than being guessed or hardcoded.
-- **Gemini Model Filtering & Path Safety:** Gemini discovery strictly requires `supportedGenerationMethods` to contain `"generateContent"` (entries with missing, empty, or non-`generateContent` capabilities are rejected), `"models/"` prefixes are stripped for display, and every model identifier passes strict path-segment validation (`EndpointValidator.isSafeModelPathSegment`) before constructing `:generateContent` or `:streamGenerateContent` URLs.
-- **Anthropic & Gemini Credential Requirement:** `EndpointValidator` rejects `AuthScheme.NONE_LOCAL` on native Anthropic and Gemini connections so API keys must be sealed in Keystore.
-- **Unavoidable JVM / Kotlin `String` Allocations:** While Keystore vault buffers wipe `CharArray` and `ByteArray` values after use, Jetpack Compose `OutlinedTextField` state and OkHttp's `Request.Builder.header(name, value: String)` API require immutable `String` values that stay in JVM heap until garbage-collected.
-- **System CA Trust Without Certificate Pinning:** TLS validates against Android system trust anchors; user-added CAs and custom pinning are not configured.
-- **Unencrypted Chat & Config Metadata:** Conversation history, agent blueprints, and non-secret connection profiles reside in app-private DataStore (excluded from cloud backup/device transfer), not encrypted via AES-GCM.
-- **Phase 4 Scope Deferred:** Agent execution, workflow automation, Model Battle, and `local://` on-device inference are not implemented in `v0.3.0`.
+- **Zero Hardcoded Secrets:** Upstream AI keys are configured solely on the backend; the Android build has `SYPHER_CLOUD_BASE_URL` defaulting to `""` unless configured via `-PSYPHER_CLOUD_BASE_URL=...` / `SYPHER_CLOUD_BASE_URL` or entered in Account/Settings.
+- **Android Keystore Sealing:** `AndroidKeystoreCredentialVault` (256-bit `AES/GCM/NoPadding` with per-record AAD binding) seals both BYOK provider credentials (`vault_entry_<connectionId>`) and Sypher Cloud access/refresh tokens (`sypher_cloud_access_token_v4`, `sypher_cloud_refresh_token_v4`).
+- **Strict Account Isolation:** Signed-in chats cache under `account_chat_cache_v4_<userId>`; signing out or switching accounts wipes the previous account's in-memory and local cache state. Guest chats live strictly in memory and are never saved to account storage unless the user explicitly approves `GuestTransferDialog` (with idempotent `import_batch_id` + retry retention on failure).
+- **Non-Destructive v4 Migration:** `WorkspaceDataMigrator` upgrades `v0.1.0`–`v0.3.0` DataStore records to `workspace_schema_version = 4` while preserving all saved BYOK connections, Keystore credentials, BYOK chat history (`chat_session_messages_v1`), agent blueprints, and theme preferences.
+- **Transport Hardening:** `SypherCloudApiClient` and all BYOK gateways share `EndpointValidator`, `ProviderHttpClientFactory` (redirect blocking, `SsrfGuardedDns`, `ConnectionSpec.MODERN_TLS` vs loopback-only `CLEARTEXT` parity with `network_security_config.xml`), `GatewayResponseLimits`, `SseStreamParser.readFrames`, and `ProviderErrorSanitizer`.
 
 ---
 
-## Automated Tests & Verification
+## Automated Verification & CI
 
-All unit and UI smoke tests use mock endpoints (`MockWebServer`) and an in-memory JVM test `KeyMaterialProvider` — **no real API keys or paid network calls are used in CI**.
-
-CI runs `./gradlew testDebugUnitTest lintDebug assembleDebug --no-daemon --stacktrace`, covering:
-- **`EndpointValidatorTest`** — URL normalization, cleartext parity (`localhost`/`127.0.0.1`/`10.0.2.2` vs LAN/remote HTTP), Anthropic & Gemini credential requirements, model path-segment safety, pure-Kotlin IPv4/IPv6 parsing, obfuscated IP/zone-ID/path-traversal rejection, private/metadata/CGNAT/NAT64 blocking, and DNS `loopbackOnly` guards.
-- **`AndroidKeystoreCredentialVaultTest`** — AES-256-GCM round-trip, distinct random IVs, `connectionId` AAD enforcement, tampered/truncated ciphertext rejection, malformed record handling, missing/invalidated key fail-closed behavior, and `CharArray` zeroing.
-- **`AnthropicClaudeGatewayTest`** — `MockWebServer` paginated `/v1/models` (`has_more`, `last_id`, `after_id`, `limit`, duplicate deduplication, malformed pagination/cursor cycle rejection, bounded page/total-size caps, cancellation mid-pagination) and `/v1/messages` SSE + JSON responses, `x-api-key` + `anthropic-version` headers, top-level `system` serialization, multi-turn collapsing, merged `input_tokens` + `output_tokens` usage telemetry, error mapping, secret redaction (`sk-ant-...`), redirect blocking, SSRF DNS rebinding, and immediate coroutine cancellation.
-- **`GoogleGeminiGatewayTest`** — `MockWebServer` paginated `/v1beta/models` (`nextPageToken`, `pageSize`, `pageToken`, strict `generateContent` capability filtering rejecting missing/empty/incomplete entries, `models/` normalization, `inputTokenLimit`, duplicate deduplication, malformed pagination/cursor cycle rejection, bounded page/total-size caps, cancellation mid-pagination), `x-goog-api-key` header (asserting no `?key=` query params), `systemInstruction`, `user`/`model` turn mapping, `thought` part filtering, `usageMetadata`, safety `blockReason`, Google array error parsing, model-ID path-injection blocking, redirect blocking, SSRF DNS rebinding, size limits, and immediate coroutine cancellation.
-- **`HardenedProviderTransportSecurityTest`**, **`SseStreamParserTest` & `OpenAiCompatibleGatewayTest`** — Strict `ApprovedQueryParam` URL allowlisting & parameter-smuggling guards, bounded SSE framing (`SseStreamParser.readFrames`), split-byte chunked SSE, optional OpenAI `usage` parsing, redirect blocking, SSRF guards, bearer redaction, size limits, and OpenAI regressions.
-- **`DataStorePersistenceTest`**, **`Phase2RepositoriesAndViewModelsTest`**, **`Phase3MultiProviderIntegrationTest`**, & **`Phase2UiSmokeTest`** — Real DataStore persistence (including token usage telemetry and legacy v0.2.0 schema compatibility), multi-provider discovery & chat switching across Claude/Gemini/OpenAI, ViewModel coordination, and Robolectric Compose UI smoke tests.
-
----
-
-## Technology Stack & Building
-
-- **Kotlin:** `2.1.21` (`kotlinx-serialization-json` `1.8.1`)
-- **UI:** Jetpack Compose + Material 3 (`androidx.compose:compose-bom:2025.05.00`)
-- **Networking:** OkHttp `4.12.0` (`MockWebServer` `4.12.0` for tests)
-- **Build System:** Gradle `8.11.1`, AGP `8.10.1`, JDK `17`, Android SDK `compileSdk 35` / `targetSdk 35` / `minSdk 26`
+Both **Android CI** (`.github/workflows/android-ci.yml`) and **Backend CI** (`.github/workflows/backend-ci.yml`) verify every push and pull request:
 
 ```bash
-./gradlew --version
+# Backend checks (Node.js 22+)
+cd backend
+npm run migrate
+npm test
+npm run security-check
+
+# Android unit tests, lint & debug APK (JDK 17 + Android SDK 35)
 ./gradlew testDebugUnitTest lintDebug assembleDebug --no-daemon --stacktrace
 ```
 

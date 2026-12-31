@@ -15,8 +15,20 @@ android {
         applicationId = "labs.sypher.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 3
-        versionName = "0.3.0"
+        versionCode = 4
+        versionName = "0.4.0"
+
+        val configuredCloudUrl = (
+            (project.findProperty("SYPHER_CLOUD_BASE_URL") as String?)
+                ?: System.getenv("SYPHER_CLOUD_BASE_URL")
+                ?: ""
+            )
+            .trim()
+            .trimEnd('/')
+        val escapedCloudUrl = configuredCloudUrl
+            .replace("\\", "\\\\")
+            .replace("\"", "\\\"")
+        buildConfigField("String", "SYPHER_CLOUD_BASE_URL", "\"$escapedCloudUrl\"")
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
