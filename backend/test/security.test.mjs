@@ -488,11 +488,13 @@ test('proxy IP spoofing resistance, IPv6 /64 normalization, SQLite v1->v2 migrat
     await upgradedStore.migrate();
     const cols = upgradedStore.db.prepare('PRAGMA table_info(guest_sessions)').all().map((c) => c.name);
     assert.ok(cols.includes('network_signal_hash'));
+    const ledgerCols = upgradedStore.db.prepare('PRAGMA table_info(daily_usage_ledger)').all().map((c) => c.name);
+    assert.ok(ledgerCols.includes('reserved_tokens'));
     const legacyRow = upgradedStore.db.prepare('SELECT id, network_signal_hash FROM guest_sessions WHERE id = ?').get('legacy-g');
     assert.equal(legacyRow.id, 'legacy-g');
     assert.equal(legacyRow.network_signal_hash, null);
     const migVersions = upgradedStore.db.prepare('SELECT version FROM schema_migrations ORDER BY version ASC').all().map((m) => m.version);
-    assert.deepEqual(migVersions, [1, 2]);
+    assert.deepEqual(migVersions, [1, 2, 3]);
     await upgradedStore.close();
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
@@ -546,6 +548,7 @@ test('proxy IP spoofing resistance, IPv6 /64 normalization, SQLite v1->v2 migrat
 
   await pgStore.migrate();
   assert.ok(pgCalls.some((c) => c.sql.includes('CREATE TABLE IF NOT EXISTS guest_issuance_ledger')));
+  assert.ok(pgCalls.some((c) => c.sql.includes('CREATE TABLE IF NOT EXISTS quota_reservations')));
 
   const pgIssued = await pgStore.issueGuestSessionWithLimits({
     guestId: 'g1',
@@ -590,4 +593,278 @@ test('proxy IP spoofing resistance, IPv6 /64 normalization, SQLite v1->v2 migrat
   assert.equal(pgReserve.allowed, true);
   assert.ok(pgCalls.some((c) => c.sql.includes('FROM daily_usage_ledger') && c.sql.includes('ORDER BY subject_key ASC FOR UPDATE')));
   await pgStore.close();
+});
+
+test('concurrent token budget reservation blocks excess parallel streams, reconciles lower/higher usage, handles failures/cancellations/timeouts idempotently, and isolates signed-in users', async () => {
+  const upstream = await startMockUpstreamServer();
+  // Configure tight token budget: prompt (~14 tokens) + 120 output reserve = 134 tokens per stream.
+  // With guestDailyTokens = 300, at most 2 streams can be concurrently reserved (268 <= 300; 3rd needs 402 > 300).
+  const srv = await startTestCloudServer({
+    anthropicApiKey: 'sk-ant-reserve-test-123',
+    anthropicBaseUrl: upstream.baseUrl,
+    openaiApiKey: 'sk-openai-reserve-test-123',
+    openaiBaseUrl: `${upstream.baseUrl}/v1/openai`,
+    guestIssuanceHourlyLimit: 20,
+    guestIssuanceDailyLimit: 20,
+    guestDailyRequests: 20,
+    guestDailyTokens: 300,
+    guestNetworkDailyRequests: 20,
+    guestNetworkDailyTokens: 360,
+    guestReservationOutputTokens: 120,
+    interruptedOutputBufferTokens: 40,
+    guestRpm: 100,
+    guestNetworkRpm: 100,
+    authIpRpm: 100,
+    upstreamFirstByteTimeoutMs: 120,
+  });
+
+  try {
+    const g1 = await apiJson(srv.baseUrl, '/v1/auth/guest', { method: 'POST', body: {} });
+    assert.equal(g1.status, 201);
+    const token1 = g1.json.accessToken;
+    const guest1Key = `guest:${g1.json.guestId}`;
+    const dayUtc = new Date().toISOString().slice(0, 10);
+
+    // 1. Hold 2 streams open simultaneously while 4 requests arrive concurrently
+    let releaseBarrier;
+    let entered = 0;
+    const resolvers = [];
+    const bothOpen = new Promise((resolve) => {
+      releaseBarrier = resolve;
+    });
+    upstream.state.streamBarrier = () => {
+      entered += 1;
+      if (entered === 2 && releaseBarrier) releaseBarrier();
+      return new Promise((r) => resolvers.push(r));
+    };
+
+    // Fire 4 concurrent streams (attempting client-supplied token fields that MUST be ignored)
+    const inflightPromises = [0, 1, 2, 3].map((i) =>
+      fetch(`${srv.baseUrl}/v1/chat/stream`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token1}` },
+        body: JSON.stringify({
+          modelId: 'claude-sonnet-4',
+          estimatedTokens: 1, // untrusted client field — server ignores
+          usage: { totalTokens: 0 },
+          messages: [{ role: 'user', content: `conc ${i}` }],
+        }),
+      }).then(async (res) => {
+        const text = await res.text();
+        return { status: res.status, text };
+      }),
+    );
+
+    await bothOpen;
+    // Small tick for the 3rd/4th requests to receive 429 before releasing the 2 open streams
+    await new Promise((r) => setTimeout(r, 40));
+
+    // Only 2 upstream requests should be in flight; ledger must show ~264 reserved tokens
+    assert.equal(upstream.state.anthropicRequests.length, 2);
+    const midUsage = await srv.app.store.getDailyUsage({ subjectKey: guest1Key, dayUtc });
+    assert.equal(midUsage.requestsCount, 2);
+    assert.ok(midUsage.reservedTokensCount >= 240 && midUsage.reservedTokensCount <= 300);
+
+    // Release both open streams -> each settles to actual provider usage (30 tokens each = 60 total)
+    for (const r of resolvers) r();
+    upstream.state.streamBarrier = null;
+    const results = await Promise.all(inflightPromises);
+    assert.equal(results.filter((r) => r.status === 200).length, 2);
+    assert.equal(results.filter((r) => r.status === 429).length, 2);
+
+    // Unused reserved tokens are cleanly released (reservedTokensCount === 0, tokensCount === 60)
+    const settledUsage = await srv.app.store.getDailyUsage({ subjectKey: guest1Key, dayUtc });
+    assert.equal(settledUsage.reservedTokensCount, 0);
+    assert.equal(settledUsage.tokensCount, 60);
+
+    // 2. Upstream 401 auth error refunds BOTH request slot AND full token reservation
+    upstream.state.nextErrorStatus = 401;
+    upstream.state.nextErrorBody = JSON.stringify({ error: { message: 'bad upstream key' } });
+    const reqsBeforeAuthErr = settledUsage.requestsCount;
+    const authErrRes = await fetch(`${srv.baseUrl}/v1/chat/stream`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token1}` },
+      body: JSON.stringify({ modelId: 'claude-sonnet-4', messages: [{ role: 'user', content: 'auth err' }] }),
+    });
+    assert.equal(authErrRes.status, 200);
+    await authErrRes.text();
+    const afterAuthErr = await srv.app.store.getDailyUsage({ subjectKey: guest1Key, dayUtc });
+    assert.equal(afterAuthErr.requestsCount, reqsBeforeAuthErr);
+    assert.equal(afterAuthErr.reservedTokensCount, 0);
+    assert.equal(afterAuthErr.tokensCount, 60);
+
+    // 3. Actual usage exceeding initial reservation reconciles full provider usage cleanly
+    upstream.state.nextAnthropicUsage = { inputTokens: 100, outputTokens: 80 }; // 180 > ~132 reserved
+    const bigActual = await fetch(`${srv.baseUrl}/v1/chat/stream`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token1}` },
+      body: JSON.stringify({ modelId: 'claude-sonnet-4', messages: [{ role: 'user', content: 'big out' }] }),
+    });
+    assert.equal(bigActual.status, 200);
+    await bigActual.text();
+    const afterBig = await srv.app.store.getDailyUsage({ subjectKey: guest1Key, dayUtc });
+    assert.equal(afterBig.reservedTokensCount, 0);
+    assert.equal(afterBig.tokensCount, 240); // 60 + 180
+
+    // 4. Guest 2 on the same network shares aggregate guestNetworkDailyTokens (360 total, 240 already spent -> 120 remaining)
+    const g2 = await apiJson(srv.baseUrl, '/v1/auth/guest', { method: 'POST', body: {} });
+    assert.equal(g2.status, 201);
+    const token2 = g2.json.accessToken;
+    const g2Key = `guest:${g2.json.guestId}`;
+
+    // Oversized prompt on Guest 2 (> 120 tokens remaining) rejected upfront BEFORE calling upstream
+    const upstreamCountBeforeOversize = upstream.state.anthropicRequests.length;
+    const hugePromptRes = await apiJson(srv.baseUrl, '/v1/chat/stream', {
+      method: 'POST',
+      token: token2,
+      body: { modelId: 'claude-sonnet-4', messages: [{ role: 'user', content: 'a'.repeat(500) }] },
+    });
+    assert.equal(hugePromptRes.status, 429);
+    assert.equal(hugePromptRes.json.error.code, 'GUEST_NETWORK_TOKEN_QUOTA_EXCEEDED');
+    assert.equal(upstream.state.anthropicRequests.length, upstreamCountBeforeOversize);
+
+    // Signed-in user on the SAME network remains completely isolated with its own 500k userDailyTokens
+    const reg = await apiJson(srv.baseUrl, '/v1/auth/register', {
+      method: 'POST',
+      body: { username: 'isolated_account', password: 'StrongPassword!123' },
+    });
+    assert.equal(reg.status, 201);
+    const userChat = await fetch(`${srv.baseUrl}/v1/chat/stream`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${reg.json.accessToken}` },
+      body: JSON.stringify({ modelId: 'claude-sonnet-4', messages: [{ role: 'user', content: 'user isolated' }] }),
+    });
+    assert.equal(userChat.status, 200);
+    await userChat.text();
+
+    // 5. Separate server instance testing timeout, cancellation, mid-stream drop without usage, and idempotent double-finalize
+    const srvEdge = await startTestCloudServer({
+      anthropicApiKey: 'sk-ant-edge-test-123',
+      anthropicBaseUrl: upstream.baseUrl,
+      openaiApiKey: 'sk-openai-edge-test-123',
+      openaiBaseUrl: `${upstream.baseUrl}/v1/openai`,
+      guestDailyRequests: 20,
+      guestDailyTokens: 2000,
+      guestNetworkDailyTokens: 2000,
+      guestReservationOutputTokens: 400,
+      interruptedOutputBufferTokens: 45,
+      guestRpm: 100,
+      guestNetworkRpm: 100,
+      authIpRpm: 100,
+      upstreamFirstByteTimeoutMs: 80,
+    });
+    try {
+      const gEdge = await apiJson(srvEdge.baseUrl, '/v1/auth/guest', { method: 'POST', body: {} });
+      const edgeTok = gEdge.json.accessToken;
+      const edgeKey = `guest:${gEdge.json.guestId}`;
+
+      // 5a. Upstream first-byte timeout charges conservative input estimate & releases output reservation
+      upstream.state.nextFirstByteDelayMs = 250;
+      const toRes = await fetch(`${srvEdge.baseUrl}/v1/chat/stream`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${edgeTok}` },
+        body: JSON.stringify({ modelId: 'claude-sonnet-4', messages: [{ role: 'user', content: 'timeout check' }] }),
+      });
+      const toText = await toRes.text();
+      assert.ok(toText.includes('UPSTREAM_TIMEOUT'));
+      const afterTo = await srvEdge.app.store.getDailyUsage({ subjectKey: edgeKey, dayUtc });
+      assert.equal(afterTo.reservedTokensCount, 0);
+      assert.ok(afterTo.tokensCount > 0 && afterTo.tokensCount < 50);
+
+      // 5b. Mid-stream OpenAI drop with NO usage applies conservative partial + buffer accounting (not 0)
+      const tokensBeforeDrop = afterTo.tokensCount;
+      upstream.state.omitNextOpenAiUsage = true;
+      const dropRes = await fetch(`${srvEdge.baseUrl}/v1/chat/stream`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${edgeTok}` },
+        body: JSON.stringify({ modelId: 'gpt-4o-mini', messages: [{ role: 'user', content: 'drop stream' }] }),
+      });
+      await dropRes.text();
+      const afterDrop = await srvEdge.app.store.getDailyUsage({ subjectKey: edgeKey, dayUtc });
+      assert.equal(afterDrop.reservedTokensCount, 0);
+      // Conservative fallback must charge input + partial output + 45 buffer (strictly > 45 and < 400 reserve)
+      const dropDelta = afterDrop.tokensCount - tokensBeforeDrop;
+      assert.ok(dropDelta >= 45 && dropDelta < 200, `Expected conservative fallback charge, got ${dropDelta}`);
+
+      // 5c. Direct idempotent finalization & double-refund guard check
+      const resId = 'idemp-test-res-1';
+      const rsv = await srvEdge.app.store.reserveStreamQuota({
+        reservationId: resId,
+        primarySubjectKey: edgeKey,
+        dayUtc,
+        requestLimit: 50,
+        tokenLimit: 2000,
+        reservedTokens: 300,
+        now: Date.now(),
+      });
+      assert.equal(rsv.allowed, true);
+      const beforeFin = await srvEdge.app.store.getDailyUsage({ subjectKey: edgeKey, dayUtc });
+      assert.equal(beforeFin.reservedTokensCount, 300);
+
+      const f1 = await srvEdge.app.store.finalizeStreamQuota({
+        reservationId: resId,
+        actualTokens: 0,
+        outcomeReason: 'UPSTREAM_AUTH_ERROR',
+        refundRequest: true,
+        now: Date.now(),
+      });
+      const f2 = await srvEdge.app.store.finalizeStreamQuota({
+        reservationId: resId,
+        actualTokens: 999,
+        outcomeReason: 'DUPLICATE_RETRY',
+        refundRequest: true,
+        now: Date.now(),
+      });
+      assert.equal(f1.finalized, true);
+      assert.equal(f2.finalized, false);
+      assert.equal(f2.alreadySettled, true);
+      const afterFin = await srvEdge.app.store.getDailyUsage({ subjectKey: edgeKey, dayUtc });
+      assert.equal(afterFin.requestsCount, afterDrop.requestsCount);
+      assert.equal(afterFin.tokensCount, afterDrop.tokensCount);
+      assert.equal(afterFin.reservedTokensCount, 0);
+
+      // 5d. Client mid-stream cancellation settles reservation cleanly with conservative accounting
+      upstream.state.slowStreamDelayMs = 1500;
+      const cancelAc = new AbortController();
+      const cancelRes = await fetch(`${srvEdge.baseUrl}/v1/chat/stream`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${edgeTok}` },
+        body: JSON.stringify({ modelId: 'claude-sonnet-4', messages: [{ role: 'user', content: 'cancel reserve test' }] }),
+        signal: cancelAc.signal,
+      });
+      const rdr = cancelRes.body.getReader();
+      await rdr.read();
+      cancelAc.abort();
+      await rdr.cancel().catch(() => {});
+      await new Promise((r) => setTimeout(r, 80));
+      upstream.state.slowStreamDelayMs = 0;
+      const afterCancel = await srvEdge.app.store.getDailyUsage({ subjectKey: edgeKey, dayUtc });
+      assert.equal(afterCancel.reservedTokensCount, 0);
+      assert.ok(afterCancel.tokensCount > afterFin.tokensCount);
+
+      // 5e. Orphaned stale reservation recovery helper clears stuck RESERVED rows safely
+      await srvEdge.app.store.reserveStreamQuota({
+        reservationId: 'orphan-sqlite-1',
+        primarySubjectKey: edgeKey,
+        dayUtc,
+        requestLimit: 50,
+        tokenLimit: 2000,
+        reservedTokens: 77,
+        now: Date.now() - 600_000,
+      });
+      const recRes = await srvEdge.app.store.reconcileStaleReservations({
+        staleBeforeMs: Date.now() - 300_000,
+        now: Date.now(),
+      });
+      assert.equal(recRes.reconciledCount, 1);
+      const afterOrphan = await srvEdge.app.store.getDailyUsage({ subjectKey: edgeKey, dayUtc });
+      assert.equal(afterOrphan.reservedTokensCount, 0);
+      assert.equal(afterOrphan.tokensCount, afterCancel.tokensCount + 77);
+    } finally {
+      await srvEdge.close();
+    }
+  } finally {
+    await srv.close();
+    await upstream.close();
+  }
 });

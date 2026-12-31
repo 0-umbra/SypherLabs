@@ -139,6 +139,15 @@ export function loadConfig(env = process.env, overrides = {}) {
           100,
           200_000_000,
         ),
+      guestReservationOutputTokens:
+        overrides.guestReservationOutputTokens ??
+        intEnv(env, 'SYPHER_GUEST_RESERVATION_OUTPUT_TOKENS', 2048, 0, 100_000),
+      userReservationOutputTokens:
+        overrides.userReservationOutputTokens ??
+        intEnv(env, 'SYPHER_USER_RESERVATION_OUTPUT_TOKENS', 2048, 0, 100_000),
+      interruptedOutputBufferTokens:
+        overrides.interruptedOutputBufferTokens ??
+        intEnv(env, 'SYPHER_INTERRUPTED_OUTPUT_BUFFER_TOKENS', 128, 0, 10_000),
       userRpm: overrides.userRpm ?? intEnv(env, 'SYPHER_USER_RPM', 30, 1, 5000),
       userDailyRequests: overrides.userDailyRequests ?? intEnv(env, 'SYPHER_USER_DAILY_REQUESTS', 200, 1, 500000),
       userDailyTokens: overrides.userDailyTokens ?? intEnv(env, 'SYPHER_USER_DAILY_TOKENS', 500_000, 100, 100_000_000),

@@ -18,22 +18,29 @@ Self-contained Node.js 22+ managed AI gateway, session authentication service, q
   - Cursor-paginated `GET /v1/conversations` and `GET /v1/conversations/:id/messages`.
   - Strict `WHERE id = ? AND user_id = ?` authorization using the verified JWT `sub` claim.
   - Idempotent `POST /v1/conversations/import` (`import_batch_id` + `client_message_id` uniqueness) for safe guest-to-account conversation transfer without duplicate messages.
-  - Versioned SQL migrations (`001_initial_*`, `002_guest_abuse_controls_*`) supporting both PostgreSQL (`DATABASE_URL` with optional `pg` dependency) and built-in SQLite (`SQLITE_PATH`, default `./data/sypher-cloud.sqlite`).
+  - Versioned SQL migrations (`001_initial_*`, `002_guest_abuse_controls_*`, `003_token_reservations_*`) supporting both PostgreSQL (`DATABASE_URL` with optional `pg` dependency) and built-in SQLite (`SQLITE_PATH`, default `./data/sypher-cloud.sqlite`).
 - **Rate Limits, Quotas & Guest Abuse Protection** (`src/security/`, `src/db/`):
   - **Privacy-preserving server-side network signal**: `getClientIp()` resolves peer IP using right-indexed `SYPHER_TRUST_PROXY` / `SYPHER_TRUST_PROXY_HOPS` validation (`net.isIP`, preventing forged left-hand `X-Forwarded-For` prefixes) and normalizes IPv4-mapped IPv6 and ephemeral IPv6 addresses to `/64` prefixes. It is hashed with a keyed HMAC-SHA256 (`SYPHER_ABUSE_HMAC_SECRET` or a subkey derived from `SYPHER_ACCESS_TOKEN_SECRET`); raw IPs are never written to the database. `clientInstallId` is treated purely as unverified optional metadata and never relied on for device identity or quota enforcement.
-  - **Persistent atomic guest session issuance limits** (`guest_issuance_ledger`): atomically caps hourly (`SYPHER_GUEST_ISSUANCE_HOURLY_LIMIT`, default `5`) and daily (`SYPHER_GUEST_ISSUANCE_DAILY_LIMIT`, default `10`) guest session creation per network signal inside SQLite (`BEGIN IMMEDIATE`) and PostgreSQL (`SELECT ... FOR UPDATE`) transactions so concurrent requests and restarts cannot bypass caps.
-  - **Dual-key atomic guest chat/token quotas** (`daily_usage_ledger`): enforces both per-guest-session limits (`SYPHER_GUEST_DAILY_REQUESTS`, `SYPHER_GUEST_DAILY_TOKENS`) and aggregate per-network-signal guest limits (`SYPHER_GUEST_NETWORK_DAILY_REQUESTS`, `SYPHER_GUEST_NETWORK_DAILY_TOKENS`) in a single ordered transaction so minting new guest tokens cannot multiply guest allowance, while signed-in user accounts retain independent quotas.
+  - **Persistent atomic guest session issuance limits** (`guest_issuance_ledger`): atomically caps hourly (`SYPHER_GUEST_ISSUANCE_HOURLY_LIMIT`, default `5`) and daily (`SYPHER_GUEST_ISSUANCE_DAILY_LIMIT`, default `10`) guest session creation per network signal inside SQLite (`BEGIN IMMEDIATE`) and PostgreSQL (`SELECT ... FOR UPDATE` in deterministic ascending window order) transactions so concurrent requests and restarts cannot bypass caps.
+  - **Dual-key atomic request & conservative token reservation** (`daily_usage_ledger` + `quota_reservations`):
+    - Before calling upstream in `POST /v1/chat/stream`, `computeStreamTokenReservation()` computes a server-side budget (`estimatedInputTokens = max(8, ceil(chars / 3) + msgCount * 8)` plus `SYPHER_GUEST_RESERVATION_OUTPUT_TOKENS` `2048` / `SYPHER_USER_RESERVATION_OUTPUT_TOKENS` `2048`, never trusting client-supplied token estimates). It atomically checks and reserves both request count and `reserved_tokens` across `guest:<id>` and `guest_net:<hmac>` (locked in deterministic `subject_key ASC` order) inside a single transaction, blocking concurrent streams whose collective reservations exceed remaining guest session or aggregate network capacity.
+    - Upon stream settlement, `finalizeStreamQuota()` locks the `quota_reservations` row (`FOR UPDATE` in PostgreSQL) and ledger rows in deterministic order, enforcing `WHERE status = 'RESERVED'` so duplicate completion, cancellation, or refund calls are strict no-ops.
+    - **Completed streams** reconcile `reserved_tokens` against actual provider-reported `totalTokens` (releasing unused reserved tokens immediately, or applying full reported usage if actual exceeds the reservation).
+    - **Pre-output failures**: `UPSTREAM_AUTH_ERROR` before output emits releases all reserved tokens and refunds the request count (`status = 'REFUNDED'`); other pre-output HTTP rejections (`429`/`5xx`/network errors before delta or usage) release all reserved tokens (`0` tokens charged) while retaining the request count.
+    - **Interrupted, cancelled, or timed-out streams**: if full provider usage was not emitted, `computeStreamTokenSettlement()` applies a documented conservative fallback—charging `inputTokens` (or `estimatedInputTokens`) plus any partial streamed output (`ceil(assistantChars / 3) + SYPHER_INTERRUPTED_OUTPUT_BUFFER_TOKENS`, default `128`), clamped to `reserved_tokens`, rather than silently forgiving potentially consumed generation.
+    - **Crash recovery**: server startup invokes `reconcileStaleReservations()` (`FOR UPDATE SKIP LOCKED` in PostgreSQL) to settle any orphaned `RESERVED` rows older than `upstreamStreamTimeoutMs + 60s`.
   - **Burst limits & input hardening**: in-memory sliding-window RPM rate limits per subject (`chat_rpm:*`), per-network guest RPM (`SYPHER_GUEST_NETWORK_RPM`), and auth IP (`SYPHER_AUTH_IP_RPM`); streaming request-body byte caps (`413`), schema validation, security headers, and secret redaction across errors.
 
-## Guest Abuse Protection Limitations & Deployment Notes
+## Guest Abuse Protection Limitations & Trade-Offs
 
-While these controls close trivial guest-minting, refresh-TTL escalation, `clientInstallId` spoofing, and client-header spoofing bypasses without storing raw IPs or invasive device identifiers, the following architectural boundaries remain:
+While these controls close trivial guest-minting, refresh-TTL escalation, `clientInstallId` spoofing, client-header spoofing, and un-reserved concurrent stream-flood bypasses without storing raw IPs or invasive device identifiers, the following trade-offs and architectural boundaries remain:
 
-1. **Shared NAT / CGNAT / Public Wi-Fi**: Legitimate users sharing one outbound IPv4 NAT or IPv6 `/64` share the aggregate guest issuance (`SYPHER_GUEST_ISSUANCE_*`) and guest network quota (`SYPHER_GUEST_NETWORK_*`) pools. Signing into an account immediately grants an isolated per-user quota (`SYPHER_USER_*`).
-2. **Distributed IP Rotation / Botnets**: Because guest access intentionally requires no hardware attestation, Play Integrity, CAPTCHA, or device fingerprinting, clients rotating across many distinct IPv4 addresses or IPv6 `/64` allocations receive separate network buckets per exit network.
-3. **Proxy Hop Alignment**: When `SYPHER_TRUST_PROXY=true`, `SYPHER_TRUST_PROXY_HOPS` (default `1`) must match the exact count of trusted reverse proxies appending to `X-Forwarded-For`, and the Node server must not be directly internet-reachable bypassing the proxy.
-4. **Per-Minute Burst Scope Across Multi-Instance Replicas**: Persistent hourly/daily issuance and daily request/token ledgers (`guest_issuance_ledger`, `daily_usage_ledger`) synchronize atomically across horizontal instances when backed by PostgreSQL, whereas 60-second `SlidingWindowRateLimiter` (`*_RPM`) buckets remain per-process in memory. Adding Redis or a shared store would be needed for strict cluster-wide 1-minute burst counting.
-5. **Concurrent Stream Token Overrun**: Request counts are reserved atomically before upstream streaming begins, while `totalTokens` is added upon stream completion. Concurrent streams started just below the daily token ceiling can finish slightly over the token threshold (bounded by remaining request slots and provider `max_tokens`).
+1. **Reservation Size vs. Near-Exhaustion UX & Single-Stream Tail**: Reserving `estimatedInputTokens + 2048` (`SYPHER_GUEST_RESERVATION_OUTPUT_TOKENS`) prevents 10+ parallel streams from slipping past a daily budget simultaneously while allowing ~24 short-prompt turns under the `50,000`-token default guest quota. Raising the reservation toward full `max_tokens` (`4096`) tightens worst-case overrun on a single long completion, at the cost of rejecting users who still have `2,000–3,500` daily tokens remaining; lowering it improves near-limit UX while leaving slightly more slack if concurrent long responses all generate `> 2048` tokens before completion reconciliation. Because actual usage can exceed the `2048`-token output reserve on a single long generation (up to provider `max_tokens`), each already-admitted stream can overrun the ceiling by up to `actualTokens - reservedTokens`.
+2. **Interrupted Stream Heuristic**: When a client disconnects or an upstream stream drops before emitting provider usage telemetry, fallback token accounting (`estimatedInputTokens + ceil(chars / 3) + 128`) is a conservative approximation rather than exact provider billing (unless the provider already sent `inputTokens` / `totalTokens` earlier in the SSE stream).
+3. **Shared NAT / CGNAT / Public Wi-Fi**: Legitimate users sharing one outbound IPv4 NAT or IPv6 `/64` share the aggregate guest issuance (`SYPHER_GUEST_ISSUANCE_*`) and guest network quota (`SYPHER_GUEST_NETWORK_*`) pools. Signing into an account immediately grants an isolated per-user quota (`SYPHER_USER_*`).
+4. **Distributed IP Rotation / Botnets**: Because guest access intentionally requires no hardware attestation, Play Integrity, CAPTCHA, or device fingerprinting, clients rotating across many distinct IPv4 addresses or IPv6 `/64` allocations receive separate network buckets per exit network.
+5. **Proxy Hop Alignment**: When `SYPHER_TRUST_PROXY=true`, `SYPHER_TRUST_PROXY_HOPS` (default `1`) must match the exact count of trusted reverse proxies appending to `X-Forwarded-For`, and the Node server must not be directly internet-reachable bypassing the proxy.
+6. **Per-Minute Burst Scope Across Multi-Instance Replicas**: Persistent hourly/daily issuance, token reservations, and daily usage ledgers (`guest_issuance_ledger`, `quota_reservations`, `daily_usage_ledger`) synchronize atomically across horizontal instances when backed by PostgreSQL, whereas 60-second `SlidingWindowRateLimiter` (`*_RPM`) buckets remain per-process in memory. Adding Redis or a shared store would be needed for strict cluster-wide 1-minute burst counting.
 
 ## Local Development
 
@@ -45,11 +52,15 @@ npm run migrate
 npm start
 ```
 
-Run the full backend verification suite (uses Node 22 built-in test runner + local mock upstream):
+Run verification suites (uses Node 22 built-in test runner + local mock upstream):
 
 ```bash
 cd backend
-npm test
+npm test           # SQLite unit, integration, and concurrency tests
+npm run security-check
+# With a live temporary PostgreSQL database & `npm install` (for `pg`):
+DATABASE_URL=postgresql://user:pass@127.0.0.1:5432/sypher_test npm run migrate
+DATABASE_URL=postgresql://user:pass@127.0.0.1:5432/sypher_test npm run test:postgres
 ```
 
 ## Production Deployment

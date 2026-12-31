@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const MIGRATION_001_PATH = path.resolve(__dirname, '../../migrations/001_initial_postgres.sql');
 const MIGRATION_002_PATH = path.resolve(__dirname, '../../migrations/002_guest_abuse_controls_postgres.sql');
+const MIGRATION_003_PATH = path.resolve(__dirname, '../../migrations/003_token_reservations_postgres.sql');
 
 export class PostgresStore {
   constructor(databaseUrl) {
@@ -68,6 +69,15 @@ export class PostgresStore {
     await pool.query(
       `INSERT INTO schema_migrations (version, name, applied_at)
        VALUES (2, '002_guest_abuse_controls_postgres', $1)
+       ON CONFLICT (version) DO NOTHING`,
+      [Date.now()],
+    );
+
+    const sql003 = fs.readFileSync(MIGRATION_003_PATH, 'utf8');
+    await pool.query(sql003);
+    await pool.query(
+      `INSERT INTO schema_migrations (version, name, applied_at)
+       VALUES (3, '003_token_reservations_postgres', $1)
        ON CONFLICT (version) DO NOTHING`,
       [Date.now()],
     );
@@ -671,33 +681,69 @@ export class PostgresStore {
   async getDailyUsage({ subjectKey, dayUtc }) {
     const pool = await this.ensurePool();
     const res = await pool.query(
-      `SELECT requests_count, tokens_count FROM daily_usage_ledger WHERE subject_key = $1 AND day_utc = $2`,
+      `SELECT requests_count, tokens_count, reserved_tokens
+       FROM daily_usage_ledger
+       WHERE subject_key = $1 AND day_utc = $2`,
       [subjectKey, dayUtc],
     );
     const row = res.rows[0];
     return {
       requestsCount: Number(row?.requests_count ?? 0),
       tokensCount: Number(row?.tokens_count ?? 0),
+      reservedTokensCount: Number(row?.reserved_tokens ?? 0),
     };
   }
 
-  async reserveDailyRequest({
-    subjectKey,
-    secondarySubject = null,
+  async getQuotaReservation(reservationId) {
+    const pool = await this.ensurePool();
+    const res = await pool.query(`SELECT * FROM quota_reservations WHERE id = $1`, [reservationId]);
+    const row = res.rows[0];
+    if (!row) return null;
+    return {
+      id: row.id,
+      primarySubjectKey: row.primary_subject_key,
+      secondarySubjectKey: row.secondary_subject_key ?? null,
+      dayUtc: row.day_utc,
+      reservedRequests: Number(row.reserved_requests),
+      reservedTokens: Number(row.reserved_tokens),
+      actualTokens: row.actual_tokens != null ? Number(row.actual_tokens) : null,
+      status: row.status,
+      outcomeReason: row.outcome_reason ?? null,
+      createdAt: Number(row.created_at),
+      finalizedAt: row.finalized_at != null ? Number(row.finalized_at) : null,
+    };
+  }
+
+  async reserveStreamQuota({
+    reservationId,
+    primarySubjectKey,
+    secondarySubjectKey = null,
     dayUtc,
     requestLimit,
     tokenLimit,
-    now,
+    secondaryRequestLimit = null,
+    secondaryTokenLimit = null,
+    reservedTokens = 0,
+    now = Date.now(),
   }) {
+    const safeReserve = Math.max(0, Math.trunc(reservedTokens));
     return this.withTransaction(async (client) => {
+      const existing = await client.query(
+        `SELECT id FROM quota_reservations WHERE id = $1`,
+        [reservationId],
+      );
+      if (existing.rows.length > 0) {
+        return { allowed: false, reason: 'DUPLICATE_RESERVATION' };
+      }
+
       const targets = [
-        { key: subjectKey, requestLimit, tokenLimit, scope: 'session' },
+        { key: primarySubjectKey, requestLimit, tokenLimit, scope: 'session' },
       ];
-      if (secondarySubject && secondarySubject.subjectKey && secondarySubject.subjectKey !== subjectKey) {
+      if (secondarySubjectKey && secondarySubjectKey !== primarySubjectKey) {
         targets.push({
-          key: secondarySubject.subjectKey,
-          requestLimit: secondarySubject.requestLimit,
-          tokenLimit: secondarySubject.tokenLimit,
+          key: secondarySubjectKey,
+          requestLimit: secondaryRequestLimit ?? requestLimit,
+          tokenLimit: secondaryTokenLimit ?? tokenLimit,
           scope: 'network',
         });
       }
@@ -705,15 +751,15 @@ export class PostgresStore {
       const keysSorted = targets.map((t) => t.key).sort();
       for (const key of keysSorted) {
         await client.query(
-          `INSERT INTO daily_usage_ledger (subject_key, day_utc, requests_count, tokens_count, updated_at)
-           VALUES ($1, $2, 0, 0, $3)
+          `INSERT INTO daily_usage_ledger (subject_key, day_utc, requests_count, tokens_count, reserved_tokens, updated_at)
+           VALUES ($1, $2, 0, 0, 0, $3)
            ON CONFLICT (subject_key, day_utc) DO NOTHING`,
           [key, dayUtc, now],
         );
       }
 
       const res = await client.query(
-        `SELECT subject_key, requests_count, tokens_count
+        `SELECT subject_key, requests_count, tokens_count, reserved_tokens
          FROM daily_usage_ledger
          WHERE subject_key = ANY($1::text[]) AND day_utc = $2
          ORDER BY subject_key ASC
@@ -725,6 +771,7 @@ export class PostgresStore {
         const row = byKey.get(target.key);
         target.requestsCount = Number(row?.requests_count ?? 0);
         target.tokensCount = Number(row?.tokens_count ?? 0);
+        target.reservedTokensCount = Number(row?.reserved_tokens ?? 0);
       }
 
       for (const target of targets) {
@@ -738,9 +785,11 @@ export class PostgresStore {
             scope: target.scope,
             requestsCount: targets[0].requestsCount,
             tokensCount: targets[0].tokensCount,
+            reservedTokensCount: targets[0].reservedTokensCount,
           };
         }
-        if (target.tokensCount >= target.tokenLimit) {
+        const effectiveUsed = target.tokensCount + target.reservedTokensCount;
+        if (effectiveUsed >= target.tokenLimit || effectiveUsed + safeReserve > target.tokenLimit) {
           return {
             allowed: false,
             reason:
@@ -750,23 +799,216 @@ export class PostgresStore {
             scope: target.scope,
             requestsCount: targets[0].requestsCount,
             tokensCount: targets[0].tokensCount,
+            reservedTokensCount: targets[0].reservedTokensCount,
           };
         }
       }
 
       for (const key of keysSorted) {
         await client.query(
-          `UPDATE daily_usage_ledger SET requests_count = requests_count + 1, updated_at = $1
-           WHERE subject_key = $2 AND day_utc = $3`,
-          [now, key, dayUtc],
+          `UPDATE daily_usage_ledger
+           SET requests_count = requests_count + 1,
+               reserved_tokens = reserved_tokens + $1,
+               updated_at = $2
+           WHERE subject_key = $3 AND day_utc = $4`,
+          [safeReserve, now, key, dayUtc],
         );
       }
 
+      await client.query(
+        `INSERT INTO quota_reservations
+           (id, primary_subject_key, secondary_subject_key, day_utc, reserved_requests, reserved_tokens, actual_tokens, status, outcome_reason, created_at, finalized_at)
+         VALUES ($1, $2, $3, $4, 1, $5, NULL, 'RESERVED', NULL, $6, NULL)`,
+        [
+          reservationId,
+          primarySubjectKey,
+          secondarySubjectKey && secondarySubjectKey !== primarySubjectKey ? secondarySubjectKey : null,
+          dayUtc,
+          safeReserve,
+          now,
+        ],
+      );
+
       return {
         allowed: true,
+        reservationId,
+        reservedTokens: safeReserve,
         requestsCount: targets[0].requestsCount + 1,
         tokensCount: targets[0].tokensCount,
+        reservedTokensCount: targets[0].reservedTokensCount + safeReserve,
       };
+    });
+  }
+
+  async finalizeStreamQuota({
+    reservationId,
+    actualTokens = 0,
+    outcomeReason = 'COMPLETED',
+    refundRequest = false,
+    now = Date.now(),
+  }) {
+    return this.withTransaction(async (client) => {
+      const resLookup = await client.query(
+        `SELECT * FROM quota_reservations WHERE id = $1 FOR UPDATE`,
+        [reservationId],
+      );
+      const resRow = resLookup.rows[0];
+      if (!resRow) {
+        return { finalized: false, alreadySettled: false, reason: 'NOT_FOUND' };
+      }
+      if (resRow.status !== 'RESERVED') {
+        return {
+          finalized: false,
+          alreadySettled: true,
+          status: resRow.status,
+          outcomeReason: resRow.outcome_reason ?? null,
+          actualTokens: resRow.actual_tokens != null ? Number(resRow.actual_tokens) : null,
+        };
+      }
+
+      const keys = [resRow.primary_subject_key];
+      if (resRow.secondary_subject_key && resRow.secondary_subject_key !== resRow.primary_subject_key) {
+        keys.push(resRow.secondary_subject_key);
+      }
+      const keysSorted = keys.sort();
+
+      for (const key of keysSorted) {
+        await client.query(
+          `INSERT INTO daily_usage_ledger (subject_key, day_utc, requests_count, tokens_count, reserved_tokens, updated_at)
+           VALUES ($1, $2, 0, 0, 0, $3)
+           ON CONFLICT (subject_key, day_utc) DO NOTHING`,
+          [key, resRow.day_utc, now],
+        );
+      }
+
+      await client.query(
+        `SELECT subject_key
+         FROM daily_usage_ledger
+         WHERE subject_key = ANY($1::text[]) AND day_utc = $2
+         ORDER BY subject_key ASC
+         FOR UPDATE`,
+        [keysSorted, resRow.day_utc],
+      );
+
+      const reservedTok = Number(resRow.reserved_tokens);
+      const committedTok = refundRequest ? 0 : Math.max(0, Math.trunc(actualTokens));
+      const reqDelta = refundRequest ? Number(resRow.reserved_requests) : 0;
+      const nextStatus = refundRequest ? 'REFUNDED' : 'FINALIZED';
+
+      for (const key of keysSorted) {
+        await client.query(
+          `UPDATE daily_usage_ledger
+           SET requests_count = GREATEST(0, requests_count - $1),
+               reserved_tokens = GREATEST(0, reserved_tokens - $2),
+               tokens_count = tokens_count + $3,
+               updated_at = $4
+           WHERE subject_key = $5 AND day_utc = $6`,
+          [reqDelta, reservedTok, committedTok, now, key, resRow.day_utc],
+        );
+      }
+
+      await client.query(
+        `UPDATE quota_reservations
+         SET status = $1, actual_tokens = $2, outcome_reason = $3, finalized_at = $4
+         WHERE id = $5 AND status = 'RESERVED'`,
+        [nextStatus, committedTok, outcomeReason, now, reservationId],
+      );
+
+      return {
+        finalized: true,
+        alreadySettled: false,
+        status: nextStatus,
+        reservedTokens: reservedTok,
+        actualTokens: committedTok,
+        refundRequest: Boolean(refundRequest),
+      };
+    });
+  }
+
+  async reconcileStaleReservations({ staleBeforeMs, now = Date.now() }) {
+    return this.withTransaction(async (client) => {
+      const staleRes = await client.query(
+        `SELECT * FROM quota_reservations
+         WHERE status = 'RESERVED' AND created_at <= $1
+         ORDER BY id ASC
+         FOR UPDATE SKIP LOCKED`,
+        [staleBeforeMs],
+      );
+      const stale = staleRes.rows;
+      if (stale.length === 0) return { reconciledCount: 0 };
+
+      const ledgerDeltas = new Map();
+      for (const row of stale) {
+        const keys = [row.primary_subject_key];
+        if (row.secondary_subject_key && row.secondary_subject_key !== row.primary_subject_key) {
+          keys.push(row.secondary_subject_key);
+        }
+        const tok = Number(row.reserved_tokens);
+        for (const key of keys) {
+          const mapKey = `${row.day_utc}\u0000${key}`;
+          const prev = ledgerDeltas.get(mapKey) ?? { dayUtc: row.day_utc, key, tokens: 0 };
+          prev.tokens += tok;
+          ledgerDeltas.set(mapKey, prev);
+        }
+      }
+
+      const sortedDeltas = [...ledgerDeltas.values()].sort(
+        (a, b) => a.dayUtc.localeCompare(b.dayUtc) || a.key.localeCompare(b.key),
+      );
+      for (const entry of sortedDeltas) {
+        await client.query(
+          `SELECT subject_key
+           FROM daily_usage_ledger
+           WHERE subject_key = $1 AND day_utc = $2
+           FOR UPDATE`,
+          [entry.key, entry.dayUtc],
+        );
+        await client.query(
+          `UPDATE daily_usage_ledger
+           SET reserved_tokens = GREATEST(0, reserved_tokens - $1),
+               tokens_count = tokens_count + $2,
+               updated_at = $3
+           WHERE subject_key = $4 AND day_utc = $5`,
+          [entry.tokens, entry.tokens, now, entry.key, entry.dayUtc],
+        );
+      }
+
+      for (const row of stale) {
+        await client.query(
+          `UPDATE quota_reservations
+           SET status = 'FINALIZED',
+               actual_tokens = reserved_tokens,
+               outcome_reason = 'ORPHANED_STALE_RESERVATION',
+               finalized_at = $1
+           WHERE id = $2 AND status = 'RESERVED'`,
+          [now, row.id],
+        );
+      }
+
+      return { reconciledCount: stale.length };
+    });
+  }
+
+  async reserveDailyRequest({
+    subjectKey,
+    secondarySubject = null,
+    dayUtc,
+    requestLimit,
+    tokenLimit,
+    now,
+  }) {
+    const reservationId = crypto.randomUUID();
+    return this.reserveStreamQuota({
+      reservationId,
+      primarySubjectKey: subjectKey,
+      secondarySubjectKey: secondarySubject?.subjectKey ?? null,
+      dayUtc,
+      requestLimit,
+      tokenLimit,
+      secondaryRequestLimit: secondarySubject?.requestLimit ?? null,
+      secondaryTokenLimit: secondarySubject?.tokenLimit ?? null,
+      reservedTokens: 0,
+      now,
     });
   }
 
@@ -781,8 +1023,8 @@ export class PostgresStore {
     await this.withTransaction(async (client) => {
       for (const key of keysSorted) {
         await client.query(
-          `INSERT INTO daily_usage_ledger (subject_key, day_utc, requests_count, tokens_count, updated_at)
-           VALUES ($1, $2, 0, $3, $4)
+          `INSERT INTO daily_usage_ledger (subject_key, day_utc, requests_count, tokens_count, reserved_tokens, updated_at)
+           VALUES ($1, $2, 0, $3, 0, $4)
            ON CONFLICT (subject_key, day_utc) DO UPDATE SET
              tokens_count = daily_usage_ledger.tokens_count + EXCLUDED.tokens_count,
              updated_at = EXCLUDED.updated_at`,

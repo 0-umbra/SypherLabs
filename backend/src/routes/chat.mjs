@@ -13,6 +13,10 @@ import {
   utcDayKey,
 } from '../security/rateLimiter.mjs';
 import { collectKnownSecrets, sanitizeMessage } from '../security/sanitize.mjs';
+import {
+  computeStreamTokenReservation,
+  computeStreamTokenSettlement,
+} from '../security/tokenBudget.mjs';
 import { validateChatStreamBody } from '../security/validation.mjs';
 import { streamUpstreamChat, UpstreamGatewayError } from '../upstream/providerRouter.mjs';
 
@@ -96,21 +100,28 @@ export async function handleChatStream(req, res, { store, config, rateLimiter, c
     );
   }
 
-  // Atomically reserve daily quota BEFORE streaming (dual-keyed for guests across session + network signal)
+  // Atomically reserve request slot + conservative token budget BEFORE streaming
+  // (dual-keyed for guests across guest:<id> and guest_net:<hmac>).
+  const requestId = crypto.randomUUID();
   const now = Date.now();
   const dayUtc = utcDayKey(now);
-  const reservation = await store.reserveDailyRequest({
-    subjectKey: auth.subjectKey,
-    secondarySubject: networkSubjectKey
-      ? {
-          subjectKey: networkSubjectKey,
-          requestLimit: config.quotas.guestNetworkDailyRequests,
-          tokenLimit: config.quotas.guestNetworkDailyTokens,
-        }
-      : null,
+  const { estimatedInputTokens, reservedTokens } = computeStreamTokenReservation({
+    messages: input.messages,
+    systemDirective: input.systemDirective,
+    config,
+    isUser,
+  });
+
+  const reservation = await store.reserveStreamQuota({
+    reservationId: requestId,
+    primarySubjectKey: auth.subjectKey,
+    secondarySubjectKey: networkSubjectKey,
     dayUtc,
     requestLimit: isUser ? config.quotas.userDailyRequests : config.quotas.guestDailyRequests,
     tokenLimit: isUser ? config.quotas.userDailyTokens : config.quotas.guestDailyTokens,
+    secondaryRequestLimit: networkSubjectKey ? config.quotas.guestNetworkDailyRequests : null,
+    secondaryTokenLimit: networkSubjectKey ? config.quotas.guestNetworkDailyTokens : null,
+    reservedTokens,
     now,
   });
 
@@ -124,11 +135,10 @@ export async function handleChatStream(req, res, { store, config, rateLimiter, c
     throw new HttpError(429, reservation.reason, message, { retryAfterSeconds });
   }
 
-  const requestId = crypto.randomUUID();
   const knownSecrets = collectKnownSecrets(config);
   const streamAbort = new AbortController();
 
-  let clientClosed = false;
+  let clientClosed = Boolean(req.aborted || res.destroyed);
   const onDisconnect = () => {
     if (!res.writableEnded) {
       clientClosed = true;
@@ -138,26 +148,53 @@ export async function handleChatStream(req, res, { store, config, rateLimiter, c
   req.on('aborted', onDisconnect);
   res.on('close', onDisconnect);
 
-  setSecurityHeaders(res);
-  res.writeHead(200, {
-    'Content-Type': 'text/event-stream; charset=utf-8',
-    'Cache-Control': 'no-store, no-transform',
-    Connection: 'keep-alive',
-    'X-Accel-Buffering': 'no',
-  });
-
-  writeSseEvent(res, 'start', {
-    requestId,
-    modelId: resolvedModel.id,
-    provider: resolvedModel.provider,
-  });
-
   let assistantBuffer = '';
   let usageSummary = null;
   let emittedDelta = false;
   let finalized = false;
+  let settlementStarted = false;
+
+  const settleReservation = async ({ completed = false, err = null } = {}) => {
+    if (settlementStarted) return;
+    settlementStarted = true;
+    const settlement = computeStreamTokenSettlement({
+      completed,
+      err,
+      emittedDelta,
+      assistantCharsEmitted: assistantBuffer.length,
+      usageSummary,
+      estimatedInputTokens,
+      reservedTokens: reservation.reservedTokens,
+      interruptedOutputBufferTokens: config.quotas.interruptedOutputBufferTokens,
+    });
+    await store.finalizeStreamQuota({
+      reservationId: requestId,
+      actualTokens: settlement.actualTokens,
+      outcomeReason: settlement.outcomeReason,
+      refundRequest: settlement.refundRequest,
+      now: Date.now(),
+    });
+  };
 
   try {
+    if (clientClosed) {
+      throw new UpstreamGatewayError('CLIENT_CANCELLED', 'Client disconnected before stream start.', 499, false);
+    }
+
+    setSecurityHeaders(res);
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-store, no-transform',
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no',
+    });
+
+    writeSseEvent(res, 'start', {
+      requestId,
+      modelId: resolvedModel.id,
+      provider: resolvedModel.provider,
+    });
+
     for await (const event of streamUpstreamChat({
       provider: resolvedModel.provider,
       modelId: resolvedModel.id,
@@ -179,17 +216,7 @@ export async function handleChatStream(req, res, { store, config, rateLimiter, c
         finalized = true;
         usageSummary = event.usage ?? usageSummary;
 
-        const tokensToRecord = usageSummary?.totalTokens ??
-          ((usageSummary?.inputTokens ?? 0) + (usageSummary?.outputTokens ?? 0));
-        if (tokensToRecord > 0) {
-          await store.addDailyTokens({
-            subjectKey: auth.subjectKey,
-            secondarySubjectKey: networkSubjectKey,
-            dayUtc,
-            tokensDelta: tokensToRecord,
-            now: Date.now(),
-          });
-        }
+        await settleReservation({ completed: true });
 
         await persistTurnIfAttached({
           store,
@@ -214,6 +241,10 @@ export async function handleChatStream(req, res, { store, config, rateLimiter, c
     }
 
     if (clientClosed && !finalized) {
+      await settleReservation({
+        completed: false,
+        err: new UpstreamGatewayError('CLIENT_CANCELLED', 'Client disconnected.', 499, false),
+      });
       await persistTurnIfAttached({
         store,
         auth,
@@ -225,8 +256,16 @@ export async function handleChatStream(req, res, { store, config, rateLimiter, c
         usageSummary,
         errorDetail: 'Cancelled mid-stream.',
       });
+    } else if (!finalized && !settlementStarted) {
+      await settleReservation({ completed: false });
     }
   } catch (err) {
+    try {
+      await settleReservation({ completed: false, err });
+    } catch {
+      // Best-effort settlement on unexpected storage error; stale reaper settles orphaned rows
+    }
+
     if (err instanceof UpstreamGatewayError && err.code === 'CLIENT_CANCELLED') {
       await persistTurnIfAttached({
         store,
@@ -240,15 +279,6 @@ export async function handleChatStream(req, res, { store, config, rateLimiter, c
         errorDetail: 'Cancelled mid-stream.',
       });
     } else {
-      if (!emittedDelta && err instanceof UpstreamGatewayError && err.code === 'UPSTREAM_AUTH_ERROR') {
-        await store.refundDailyRequest({
-          subjectKey: auth.subjectKey,
-          secondarySubjectKey: networkSubjectKey,
-          dayUtc,
-          now: Date.now(),
-        });
-      }
-
       const code = err instanceof UpstreamGatewayError ? err.code : 'STREAM_ERROR';
       const retryable = err instanceof UpstreamGatewayError ? err.retryable : true;
       const safeMsg = sanitizeMessage(err?.message ?? 'Upstream streaming error.', knownSecrets);
@@ -263,6 +293,13 @@ export async function handleChatStream(req, res, { store, config, rateLimiter, c
       }
     }
   } finally {
+    if (!settlementStarted) {
+      try {
+        await settleReservation({ completed: false });
+      } catch {
+        // Ignore best-effort cleanup failure
+      }
+    }
     req.off('aborted', onDisconnect);
     res.off('close', onDisconnect);
     if (!res.writableEnded) {

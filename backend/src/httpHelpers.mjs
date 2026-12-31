@@ -187,7 +187,7 @@ export async function buildQuotaPayload(store, config, auth) {
     dayUtc,
     requestsUsedToday: usage.requestsCount,
     requestsLimitToday: isUser ? config.quotas.userDailyRequests : config.quotas.guestDailyRequests,
-    tokensUsedToday: usage.tokensCount,
+    tokensUsedToday: usage.tokensCount + (usage.reservedTokensCount ?? 0),
     tokensLimitToday: isUser ? config.quotas.userDailyTokens : config.quotas.guestDailyTokens,
     rpmLimit: isUser ? config.quotas.userRpm : config.quotas.guestRpm,
   };

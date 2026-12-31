@@ -28,6 +28,12 @@ import { ProviderCatalogService } from './upstream/providerCatalog.mjs';
 export async function createSypherCloudServer(config, { store: injectedStore } = {}) {
   const store = injectedStore ?? createStore(config);
   await store.migrate();
+  if (typeof store.reconcileStaleReservations === 'function') {
+    await store.reconcileStaleReservations({
+      staleBeforeMs: Date.now() - (config.limits.upstreamStreamTimeoutMs + 60_000),
+      now: Date.now(),
+    });
+  }
 
   const rateLimiter = new SlidingWindowRateLimiter();
   const catalogService = new ProviderCatalogService(config);

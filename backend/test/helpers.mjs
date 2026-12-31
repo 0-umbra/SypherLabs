@@ -12,6 +12,11 @@ export async function startMockUpstreamServer() {
     nextErrorStatus: null,
     nextErrorBody: null,
     slowStreamDelayMs: 0,
+    nextFirstByteDelayMs: 0,
+    nextAnthropicUsage: null,
+    nextMidStreamError: false,
+    omitNextOpenAiUsage: false,
+    streamBarrier: null, // optional () => Promise<void>
   };
 
   const server = http.createServer(async (req, res) => {
@@ -62,6 +67,24 @@ export async function startMockUpstreamServer() {
 
     if (req.method === 'POST' && url.pathname === '/v1/messages') {
       state.anthropicRequests.push({ headers: req.headers, body: bodyJson });
+
+      if (state.nextFirstByteDelayMs > 0) {
+        const delay = state.nextFirstByteDelayMs;
+        state.nextFirstByteDelayMs = 0;
+        await new Promise((r) => setTimeout(r, delay));
+        if (req.aborted || res.destroyed) return;
+      }
+
+      if (state.nextErrorStatus) {
+        const status = state.nextErrorStatus;
+        const errBody = state.nextErrorBody ?? JSON.stringify({ error: { message: 'Injected upstream failure' } });
+        state.nextErrorStatus = null;
+        state.nextErrorBody = null;
+        res.writeHead(status, { 'Content-Type': 'application/json' });
+        res.end(errBody);
+        return;
+      }
+
       res.writeHead(200, { 'Content-Type': 'text/event-stream' });
 
       let closed = false;
@@ -78,19 +101,34 @@ export async function startMockUpstreamServer() {
         }
       };
 
-      writeFrame('message_start', { type: 'message_start', message: { usage: { input_tokens: 18 } } });
+      const usageCfg = state.nextAnthropicUsage;
+      state.nextAnthropicUsage = null;
+      const inTok = usageCfg?.inputTokens ?? 18;
+      const outTok = usageCfg?.outputTokens ?? 12;
+
+      writeFrame('message_start', { type: 'message_start', message: { usage: { input_tokens: inTok } } });
       writeFrame('content_block_delta', { type: 'content_block_delta', delta: { text: 'Hello ' } });
 
+      if (typeof state.streamBarrier === 'function') {
+        await state.streamBarrier();
+      }
       if (state.slowStreamDelayMs > 0) {
         await new Promise((r) => setTimeout(r, state.slowStreamDelayMs));
       }
       if (closed) return;
 
+      if (state.nextMidStreamError) {
+        state.nextMidStreamError = false;
+        writeFrame('error', { type: 'error', error: { message: 'Injected mid-stream failure' } });
+        if (!res.writableEnded) res.end();
+        return;
+      }
+
       writeFrame('content_block_delta', { type: 'content_block_delta', delta: { text: 'from Claude' } });
       writeFrame('message_delta', {
         type: 'message_delta',
         delta: { stop_reason: 'end_turn' },
-        usage: { output_tokens: 12 },
+        usage: { output_tokens: outTok },
       });
       writeFrame('message_stop', { type: 'message_stop' });
       if (!res.writableEnded) res.end();
@@ -150,9 +188,38 @@ export async function startMockUpstreamServer() {
     if (req.method === 'POST' && url.pathname === '/v1/openai/chat/completions') {
       state.openAiRequests.push({ headers: req.headers, body: bodyJson });
       res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      let closed = false;
+      res.on('close', () => {
+        if (!res.writableEnded) {
+          closed = true;
+          state.abortedStreams += 1;
+        }
+      });
       res.write(
         `data: ${JSON.stringify({
-          choices: [{ delta: { content: 'OpenAI reply' }, finish_reason: null }],
+          choices: [{ delta: { content: 'OpenAI ' }, finish_reason: null }],
+        })}\n\n`,
+      );
+      if (typeof state.streamBarrier === 'function') {
+        await state.streamBarrier();
+      }
+      if (state.slowStreamDelayMs > 0) {
+        await new Promise((r) => setTimeout(r, state.slowStreamDelayMs));
+      }
+      if (closed) return;
+
+      const omitUsage = state.omitNextOpenAiUsage;
+      state.omitNextOpenAiUsage = false;
+      if (omitUsage) {
+        // Simulates upstream connection drop / error mid-stream without provider usage
+        res.write(`data: ${JSON.stringify({ error: { message: 'Mid-stream drop without usage' } })}\n\n`);
+        if (!res.writableEnded) res.end();
+        return;
+      }
+
+      res.write(
+        `data: ${JSON.stringify({
+          choices: [{ delta: { content: 'reply' }, finish_reason: null }],
         })}\n\n`,
       );
       res.write(

@@ -10,6 +10,7 @@
   "scripts": {
     "start": "node src/index.mjs",
     "test": "node --test test/*.test.mjs",
+    "test:postgres": "node --test test/postgres.integration.mjs",
     "security-check": "node test/security.test.mjs",
     "migrate": "node src/migrate.mjs"
   },

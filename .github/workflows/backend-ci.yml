@@ -36,14 +36,106 @@ jobs:
       - name: Run database migration check (SQLite)
         env:
           SQLITE_PATH: /tmp/sypher-ci-migrate.sqlite
-          JWT_SECRET: ci-test-secret-do-not-use-in-production-32chars
+          SYPHER_ACCESS_TOKEN_SECRET: ci-test-secret-do-not-use-in-production-32chars
         run: |
           rm -f "$SQLITE_PATH"
           npm run migrate
           rm -f "$SQLITE_PATH"
 
-      - name: Run backend unit and integration tests
+      - name: Run backend unit and integration tests (SQLite)
         run: npm test
 
       - name: Run backend security test suite
         run: npm run security-check
+
+  postgres-integration:
+    name: Sypher Cloud PostgreSQL Integration Tests
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: sypher_ci
+          POSTGRES_PASSWORD: sypher_ci_ephemeral_password
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U sypher_ci -d postgres"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=12
+
+    defaults:
+      run:
+        working-directory: backend
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install PostgreSQL driver (pg)
+        run: npm install --no-package-lock
+
+      - name: Provision dedicated temporary test database
+        run: |
+          set -e
+          EPHEMERAL_PW="sypher_ci_ephemeral_password"
+          TEST_DB="sypher_ci_temp_${GITHUB_RUN_ID}_${GITHUB_RUN_ATTEMPT}"
+          PG_ADMIN_URL="postgresql://sypher_ci:${EPHEMERAL_PW}@127.0.0.1:5432/postgres"
+          PG_TEST_URL="postgresql://sypher_ci:${EPHEMERAL_PW}@127.0.0.1:5432/${TEST_DB}"
+          echo "::add-mask::${EPHEMERAL_PW}"
+          echo "::add-mask::${PG_ADMIN_URL}"
+          echo "::add-mask::${PG_TEST_URL}"
+          node --input-type=module -e "
+            import pg from 'pg';
+            const { Client } = pg;
+            (async () => {
+              const client = new Client({ connectionString: process.argv[1] });
+              await client.connect();
+              const dbName = process.argv[2].replace(/[^a-zA-Z0-9_]/g, '');
+              await client.query('DROP DATABASE IF EXISTS ' + dbName);
+              await client.query('CREATE DATABASE ' + dbName);
+              await client.end();
+              console.log('[sypher-ci] Created dedicated temporary PostgreSQL database:', dbName);
+            })().catch((err) => { console.error(err); process.exit(1); });
+          " "${PG_ADMIN_URL}" "${TEST_DB}"
+          echo "TEST_DB_NAME=${TEST_DB}" >> "$GITHUB_ENV"
+          echo "DATABASE_URL=${PG_TEST_URL}" >> "$GITHUB_ENV"
+
+      - name: Run all PostgreSQL migrations
+        env:
+          SYPHER_ACCESS_TOKEN_SECRET: ci-postgres-migration-secret-minimum-32-chars
+        run: npm run migrate
+
+      - name: Run live PostgreSQL integration suite
+        env:
+          SYPHER_ACCESS_TOKEN_SECRET: ci-postgres-integration-secret-minimum-32-chars
+        run: npm run test:postgres
+
+      - name: Clean up temporary test database
+        if: always()
+        run: |
+          EPHEMERAL_PW="sypher_ci_ephemeral_password"
+          PG_ADMIN_URL="postgresql://sypher_ci:${EPHEMERAL_PW}@127.0.0.1:5432/postgres"
+          echo "::add-mask::${EPHEMERAL_PW}"
+          echo "::add-mask::${PG_ADMIN_URL}"
+          node --input-type=module -e "
+            import pg from 'pg';
+            const { Client } = pg;
+            (async () => {
+              const dbName = (process.env.TEST_DB_NAME || '').replace(/[^a-zA-Z0-9_]/g, '');
+              if (!dbName) return;
+              const client = new Client({ connectionString: process.argv[1] });
+              await client.connect();
+              await client.query('DROP DATABASE IF EXISTS ' + dbName + ' WITH (FORCE)');
+              await client.end();
+              console.log('[sypher-ci] Dropped temporary PostgreSQL database:', dbName);
+            })().catch((err) => { console.error(err); process.exit(1); });
+          " "${PG_ADMIN_URL}"
