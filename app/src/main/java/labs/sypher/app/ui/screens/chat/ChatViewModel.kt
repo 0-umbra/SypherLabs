@@ -8,48 +8,69 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import labs.sypher.app.domain.model.ActiveChatSelection
 import labs.sypher.app.domain.model.ChatDispatchResult
 import labs.sypher.app.domain.model.ChatMessage
-import labs.sypher.app.domain.model.ChatProviderAvailability
 import labs.sypher.app.domain.model.PromptStarter
+import labs.sypher.app.domain.model.ProviderConnectionProfile
 import labs.sypher.app.domain.repository.ChatRepository
+import labs.sypher.app.domain.repository.ConnectionRepository
+import labs.sypher.app.domain.repository.PreferencesRepository
 
 data class ChatUiState(
-    val availability: ChatProviderAvailability = ChatProviderAvailability.Unavailable(
-        headline = "Provider Unavailable",
-        explanation = "Checking provider status...",
+    val activeSelection: ActiveChatSelection = ActiveChatSelection.Unavailable(
+        headline = "Checking Provider",
+        explanation = "Loading configured connections...",
         configuredDraftCount = 0,
+        verifiedCount = 0,
     ),
+    val verifiedConnections: List<ProviderConnectionProfile> = emptyList(),
     val messages: List<ChatMessage> = emptyList(),
     val composerText: String = "",
     val validationError: String? = null,
     val starters: List<PromptStarter> = emptyList(),
-    val isSending: Boolean = false,
-)
+    val isStreaming: Boolean = false,
+    val showModelPicker: Boolean = false,
+) {
+    val canSend: Boolean
+        get() = activeSelection is ActiveChatSelection.Ready && !isStreaming
+}
 
 class ChatViewModel(
     private val chatRepository: ChatRepository,
+    connectionRepository: ConnectionRepository,
+    private val preferencesRepository: PreferencesRepository,
 ) : ViewModel() {
 
     private val composerText = MutableStateFlow("")
     private val validationError = MutableStateFlow<String?>(null)
-    private val isSending = MutableStateFlow(false)
+    private val showModelPicker = MutableStateFlow(false)
     private val starters = chatRepository.promptStarters()
 
-    val uiState: StateFlow<ChatUiState> = combine(
-        chatRepository.availability,
-        chatRepository.messages,
+    private val localUiFlags = combine(
         composerText,
         validationError,
-        isSending,
-    ) { availability, messages, text, error, sending ->
+        showModelPicker,
+    ) { text, error, picker ->
+        Triple(text, error, picker)
+    }
+
+    val uiState: StateFlow<ChatUiState> = combine(
+        chatRepository.activeSelection,
+        connectionRepository.connections,
+        chatRepository.messages,
+        chatRepository.isStreaming,
+        localUiFlags,
+    ) { selection, connections, messages, streaming, local ->
         ChatUiState(
-            availability = availability,
+            activeSelection = selection,
+            verifiedConnections = connections.filter { it.isVerified && it.discoveredModels.isNotEmpty() },
             messages = messages,
-            composerText = text,
-            validationError = error,
+            composerText = local.first,
+            validationError = local.second,
             starters = starters,
-            isSending = sending,
+            isStreaming = streaming,
+            showModelPicker = local.third,
         )
     }.stateIn(
         scope = viewModelScope,
@@ -70,22 +91,35 @@ class ChatViewModel(
     }
 
     fun sendPrompt() {
-        if (isSending.value) return
         val currentText = composerText.value
         viewModelScope.launch {
-            isSending.value = true
-            try {
-                when (val result = chatRepository.dispatchPrompt(currentText)) {
-                    is ChatDispatchResult.ValidationError -> {
-                        validationError.value = result.message
-                    }
-                    is ChatDispatchResult.ProviderUnavailable -> {
-                        composerText.value = ""
-                        validationError.value = null
-                    }
+            when (val result = chatRepository.sendMessage(currentText)) {
+                is ChatDispatchResult.Started -> {
+                    composerText.value = ""
+                    validationError.value = null
                 }
-            } finally {
-                isSending.value = false
+                is ChatDispatchResult.ValidationError -> {
+                    validationError.value = result.message
+                }
+                is ChatDispatchResult.ProviderUnavailable -> {
+                    validationError.value = result.explanation
+                }
+            }
+        }
+    }
+
+    fun cancelResponse() {
+        viewModelScope.launch {
+            chatRepository.cancelActiveResponse()
+        }
+    }
+
+    fun retryLastTurn() {
+        viewModelScope.launch {
+            when (val result = chatRepository.retryLastTurn()) {
+                is ChatDispatchResult.Started -> validationError.value = null
+                is ChatDispatchResult.ValidationError -> validationError.value = result.message
+                is ChatDispatchResult.ProviderUnavailable -> validationError.value = result.explanation
             }
         }
     }
@@ -93,6 +127,25 @@ class ChatViewModel(
     fun clearSession() {
         viewModelScope.launch {
             chatRepository.clearSession()
+            validationError.value = null
+        }
+    }
+
+    fun openModelPicker() {
+        showModelPicker.value = true
+    }
+
+    fun dismissModelPicker() {
+        showModelPicker.value = false
+    }
+
+    fun selectConnectionAndModel(connectionId: String, modelId: String) {
+        showModelPicker.value = false
+        viewModelScope.launch {
+            preferencesRepository.setActiveSelection(
+                connectionId = connectionId,
+                modelId = modelId,
+            )
             validationError.value = null
         }
     }

@@ -48,12 +48,118 @@ jobs:
         run: ./gradlew --version --no-daemon
 
       - name: Run unit tests, lint, and debug build
-        run: ./gradlew testDebugUnitTest lintDebug assembleDebug --no-daemon --stacktrace
+        run: |
+          set -o pipefail
+          ./gradlew testDebugUnitTest lintDebug assembleDebug --no-daemon --stacktrace 2>&1 | tee gradle-ci.log
+
+      - name: Summarize build failures in annotations
+        if: failure()
+        run: |
+          python3 - <<'EOF'
+          import glob, os, xml.etree.ElementTree as ET
+
+          messages = []
+
+          for path in sorted(glob.glob("app/build/test-results/testDebugUnitTest/TEST-*.xml")):
+              try:
+                  root = ET.parse(path).getroot()
+                  for tc in root.findall("testcase"):
+                      fail = tc.find("failure")
+                      if fail is None:
+                          fail = tc.find("error")
+                      if fail is not None:
+                          cls = tc.attrib.get("classname", "")
+                          name = tc.attrib.get("name", "")
+                          msg = (fail.attrib.get("message") or fail.text or "").strip().splitlines()[0:3]
+                          messages.append(f"TEST FAIL {cls}.{name}: {' | '.join(msg)}")
+              except Exception as exc:
+                  messages.append(f"XML parse err {path}: {exc}")
+
+          lint_xml = "app/build/reports/lint-results-debug.xml"
+          if os.path.exists(lint_xml):
+              try:
+                  root = ET.parse(lint_xml).getroot()
+                  for issue in root.findall("issue"):
+                      if issue.attrib.get("severity") in ("Error", "Fatal"):
+                          loc = issue.find("location")
+                          f = loc.attrib.get("file", "") if loc is not None else ""
+                          l = loc.attrib.get("line", "") if loc is not None else ""
+                          messages.append(f"LINT {issue.attrib.get('id')}: {f}:{l} {issue.attrib.get('message')}")
+              except Exception as exc:
+                  messages.append(f"Lint parse err: {exc}")
+
+          if not messages and os.path.exists("gradle-ci.log"):
+              lines = open("gradle-ci.log", errors="replace").read().splitlines()
+              for idx, ln in enumerate(lines):
+                  s = ln.strip()
+                  if s.startswith("e:") or "Unresolved reference" in s or s.startswith("> Task ") and "FAILED" in s:
+                      nxt = lines[idx + 1].strip() if idx + 1 < len(lines) else ""
+                      messages.append(f"{s} | {nxt}" if nxt and not nxt.startswith("at ") else s)
+              if "* What went wrong:" in lines:
+                  pos = lines.index("* What went wrong:")
+                  for ln in lines[pos + 1:pos + 10]:
+                      st = ln.strip()
+                      if st and not st.startswith("* Try:"):
+                          messages.append(st)
+              if not messages:
+                  for ln in lines[-15:]:
+                      messages.append(ln.strip())
+
+          for msg in messages[:10]:
+              clean = msg.replace("%", "%25").replace("\r", "").replace("\n", " ")[:400]
+              print(f"::error::{clean}")
+          EOF
+
+      - name: Summarize verification results
+        if: success()
+        run: |
+          python3 - <<'EOF'
+          import glob, hashlib, os, xml.etree.ElementTree as ET
+
+          suites = sorted(glob.glob("app/build/test-results/testDebugUnitTest/TEST-*.xml"))
+          total = failures = errors = skipped = 0
+          suite_details = []
+          for path in suites:
+              root = ET.parse(path).getroot()
+              t = int(root.attrib.get("tests", 0))
+              f = int(root.attrib.get("failures", 0))
+              e = int(root.attrib.get("errors", 0))
+              s = int(root.attrib.get("skipped", 0))
+              total += t
+              failures += f
+              errors += e
+              skipped += s
+              suite_details.append(f"{root.attrib.get('name', os.path.basename(path))}={t}")
+
+          lint_errors = lint_warnings = 0
+          lint_xml = "app/build/reports/lint-results-debug.xml"
+          if os.path.exists(lint_xml):
+              root = ET.parse(lint_xml).getroot()
+              for issue in root.findall("issue"):
+                  sev = issue.attrib.get("severity", "")
+                  if sev in ("Error", "Fatal"):
+                      lint_errors += 1
+                  elif sev == "Warning":
+                      lint_warnings += 1
+
+          apk_path = "app/build/outputs/apk/debug/app-debug.apk"
+          apk_sha = hashlib.sha256(open(apk_path, "rb").read()).hexdigest() if os.path.exists(apk_path) else "missing"
+          apk_size = os.path.getsize(apk_path) if os.path.exists(apk_path) else 0
+
+          summary = (
+              f"CI VERIFIED: suites={len(suites)} tests={total} failures={failures} errors={errors} "
+              f"skipped={skipped} lint_errors={lint_errors} lint_warnings={lint_warnings} "
+              f"apk_bytes={apk_size} apk_sha256={apk_sha}"
+          )
+          print(summary)
+          print(f"::notice::{summary}")
+          print(f"::notice::SUITES: {', '.join(suite_details)}")
+          EOF
 
       - name: Upload debug APK artifact
         if: success()
         uses: actions/upload-artifact@v7
         with:
-          name: sypher-labs-v0.1.0-debug-apk
+          name: sypher-labs-v0.2.0-debug-apk
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error

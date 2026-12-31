@@ -1,0 +1,579 @@
+package labs.sypher.app.data.repository
+
+import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.emptyPreferences
+import androidx.datastore.preferences.core.stringPreferencesKey
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.builtins.ListSerializer
+import kotlinx.serialization.json.Json
+import labs.sypher.app.data.network.GatewayResponseLimits
+import labs.sypher.app.domain.gateway.ProviderGatewayRegistry
+import labs.sypher.app.domain.model.ActiveChatSelection
+import labs.sypher.app.domain.model.ChatDispatchResult
+import labs.sypher.app.domain.model.ChatMessage
+import labs.sypher.app.domain.model.ChatMessageStatus
+import labs.sypher.app.domain.model.ChatRole
+import labs.sypher.app.domain.model.GatewayChatMessage
+import labs.sypher.app.domain.model.GatewayChatRequest
+import labs.sypher.app.domain.model.GatewayFailure
+import labs.sypher.app.domain.model.GatewayMessageRole
+import labs.sypher.app.domain.model.GatewayStreamEvent
+import labs.sypher.app.domain.model.PromptStarter
+import labs.sypher.app.domain.repository.ChatRepository
+import labs.sypher.app.domain.repository.ConnectionRepository
+import labs.sypher.app.domain.repository.PreferencesRepository
+import java.io.IOException
+import java.util.UUID
+
+interface ChatHistoryStore {
+    val messages: Flow<List<ChatMessage>>
+    suspend fun replaceAll(messages: List<ChatMessage>)
+    suspend fun append(message: ChatMessage)
+    suspend fun clear()
+}
+
+class InMemoryChatHistoryStore : ChatHistoryStore {
+    private val state = MutableStateFlow<List<ChatMessage>>(emptyList())
+    override val messages: Flow<List<ChatMessage>> = state.asStateFlow()
+
+    override suspend fun replaceAll(messages: List<ChatMessage>) {
+        state.value = messages
+    }
+
+    override suspend fun append(message: ChatMessage) {
+        state.update { it + message }
+    }
+
+    override suspend fun clear() {
+        state.value = emptyList()
+    }
+}
+
+@Serializable
+private data class PersistedChatMessageRecord(
+    val id: String,
+    val role: String,
+    val content: String,
+    val status: String,
+    val statusLabel: String,
+    val timestampEpochMs: Long,
+    val modelId: String? = null,
+    val connectionId: String? = null,
+    val errorDetail: String? = null,
+    val retryable: Boolean = false,
+)
+
+class DataStoreChatHistoryStore(
+    private val dataStore: DataStore<Preferences>,
+) : ChatHistoryStore {
+
+    private val json = Json {
+        ignoreUnknownKeys = true
+        explicitNulls = false
+    }
+
+    override val messages: Flow<List<ChatMessage>> = dataStore.data
+        .catch { error ->
+            if (error is IOException) emit(emptyPreferences()) else throw error
+        }
+        .map { prefs ->
+            val raw = prefs[KEY_CHAT_HISTORY].orEmpty()
+            if (raw.isBlank()) {
+                emptyList()
+            } else {
+                runCatching {
+                    json.decodeFromString(
+                        ListSerializer(PersistedChatMessageRecord.serializer()),
+                        raw,
+                    ).mapNotNull { it.toDomainOrNull() }
+                }.getOrDefault(emptyList())
+            }
+        }
+
+    override suspend fun replaceAll(messages: List<ChatMessage>) {
+        dataStore.edit { prefs ->
+            if (messages.isEmpty()) {
+                prefs.remove(KEY_CHAT_HISTORY)
+            } else {
+                prefs[KEY_CHAT_HISTORY] = json.encodeToString(
+                    ListSerializer(PersistedChatMessageRecord.serializer()),
+                    messages.map { it.toRecord() },
+                )
+            }
+        }
+    }
+
+    override suspend fun append(message: ChatMessage) {
+        dataStore.edit { prefs ->
+            val raw = prefs[KEY_CHAT_HISTORY].orEmpty()
+            val current = if (raw.isBlank()) {
+                emptyList()
+            } else {
+                runCatching {
+                    json.decodeFromString(
+                        ListSerializer(PersistedChatMessageRecord.serializer()),
+                        raw,
+                    ).mapNotNull { it.toDomainOrNull() }
+                }.getOrDefault(emptyList())
+            }
+            val updated = current + message
+            prefs[KEY_CHAT_HISTORY] = json.encodeToString(
+                ListSerializer(PersistedChatMessageRecord.serializer()),
+                updated.map { it.toRecord() },
+            )
+        }
+    }
+
+    override suspend fun clear() {
+        dataStore.edit { prefs ->
+            prefs.remove(KEY_CHAT_HISTORY)
+        }
+    }
+
+    private fun ChatMessage.toRecord(): PersistedChatMessageRecord =
+        PersistedChatMessageRecord(
+            id = id,
+            role = role.name,
+            content = content,
+            status = status.name,
+            statusLabel = statusLabel,
+            timestampEpochMs = timestampEpochMs,
+            modelId = modelId,
+            connectionId = connectionId,
+            errorDetail = errorDetail,
+            retryable = retryable,
+        )
+
+    private fun PersistedChatMessageRecord.toDomainOrNull(): ChatMessage? =
+        runCatching {
+            ChatMessage(
+                id = id,
+                role = ChatRole.entries.firstOrNull { it.name == role } ?: ChatRole.USER,
+                content = content,
+                status = ChatMessageStatus.entries.firstOrNull { it.name == status }
+                    ?: ChatMessageStatus.COMPLETED,
+                statusLabel = statusLabel,
+                timestampEpochMs = timestampEpochMs,
+                modelId = modelId,
+                connectionId = connectionId,
+                errorDetail = errorDetail,
+                retryable = retryable,
+            )
+        }.getOrNull()
+
+    private companion object {
+        val KEY_CHAT_HISTORY = stringPreferencesKey("chat_session_messages_v1")
+    }
+}
+
+class PersistentChatRepository(
+    private val historyStore: ChatHistoryStore,
+    private val connectionRepository: ConnectionRepository,
+    private val preferencesRepository: PreferencesRepository,
+    private val gatewayRegistry: ProviderGatewayRegistry,
+    private val repositoryScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
+    private val maxAssistantBufferChars: Int = GatewayResponseLimits.DEFAULT_MAX_SSE_ACCUMULATED_BYTES,
+    private val clock: () -> Long = { System.currentTimeMillis() },
+) : ChatRepository {
+
+    private val streamingDraft = MutableStateFlow<ChatMessage?>(null)
+    private val streamingFlag = MutableStateFlow(false)
+    private val dispatchMutex = Mutex()
+    private var activeJob: Job? = null
+
+    override val isStreaming: Flow<Boolean> = streamingFlag.asStateFlow()
+
+    override val messages: Flow<List<ChatMessage>> = combine(
+        historyStore.messages,
+        streamingDraft,
+    ) { persisted, liveDraft ->
+        if (liveDraft == null) persisted else persisted + liveDraft
+    }
+
+    override val activeSelection: Flow<ActiveChatSelection> = combine(
+        connectionRepository.connections,
+        preferencesRepository.preferences,
+    ) { connections, prefs ->
+        val verified = connections.filter { it.isVerified }
+        if (verified.isEmpty()) {
+            val explanation = if (connections.isEmpty()) {
+                "No verified AI provider is available. Add an OpenAI-compatible connection and run Test Connection first."
+            } else {
+                "You have ${connections.size} endpoint configuration(s), but none are verified. Verify a connection in Connections before chatting."
+            }
+            return@combine ActiveChatSelection.Unavailable(
+                headline = "No Verified Provider",
+                explanation = explanation,
+                configuredDraftCount = connections.size,
+                verifiedCount = 0,
+            )
+        }
+
+        val chosenConnection = verified.firstOrNull { it.id == prefs.activeConnectionId }
+            ?: verified.first()
+
+        val models = chosenConnection.discoveredModels
+        if (models.isEmpty()) {
+            return@combine ActiveChatSelection.Unavailable(
+                headline = "No Models Discovered",
+                explanation = "\"${chosenConnection.displayName}\" is verified, but /models returned zero selectable models. Refresh discovery or choose another verified endpoint.",
+                configuredDraftCount = connections.size,
+                verifiedCount = verified.size,
+            )
+        }
+
+        val chosenModel = models.firstOrNull { it.id == prefs.activeModelId }
+            ?: models.first()
+
+        ActiveChatSelection.Ready(
+            connection = chosenConnection,
+            model = chosenModel,
+        )
+    }
+
+    override fun promptStarters(): List<PromptStarter> = listOf(
+        PromptStarter(
+            id = "starter-arch",
+            label = "Architecture Review",
+            prompt = "Summarize the key security boundaries to verify before promoting an inference API to production.",
+        ),
+        PromptStarter(
+            id = "starter-code",
+            label = "Refactor Plan",
+            prompt = "Propose a concise step-by-step plan for adding retries and idempotency keys to an HTTP client.",
+        ),
+        PromptStarter(
+            id = "starter-eval",
+            label = "Model Evaluation",
+            prompt = "List practical criteria for evaluating latency, accuracy, and instruction adherence on a new model.",
+        ),
+    )
+
+    override suspend fun sendMessage(
+        rawPrompt: String,
+        systemDirective: String?,
+    ): ChatDispatchResult = dispatchMutex.withLock {
+        val trimmed = rawPrompt.trim()
+        if (trimmed.isEmpty()) {
+            return@withLock ChatDispatchResult.ValidationError("Enter a prompt message before sending.")
+        }
+        if (streamingFlag.value) {
+            return@withLock ChatDispatchResult.ValidationError("Cancel or wait for the active response first.")
+        }
+
+        val selection = activeSelection.first()
+        if (selection !is ActiveChatSelection.Ready) {
+            val unavailable = selection as ActiveChatSelection.Unavailable
+            return@withLock ChatDispatchResult.ProviderUnavailable(
+                headline = unavailable.headline,
+                explanation = unavailable.explanation,
+            )
+        }
+
+        val now = clock()
+        val userMessage = ChatMessage(
+            id = UUID.randomUUID().toString(),
+            role = ChatRole.USER,
+            content = trimmed,
+            status = ChatMessageStatus.COMPLETED,
+            statusLabel = "You",
+            timestampEpochMs = now,
+            modelId = selection.model.id,
+            connectionId = selection.connection.id,
+        )
+
+        val priorHistory = historyStore.messages.first()
+        historyStore.append(userMessage)
+        val fullConversation = priorHistory + userMessage
+
+        launchStreamForConversation(
+            selection = selection,
+            conversation = fullConversation,
+            userMessageId = userMessage.id,
+            systemDirective = systemDirective,
+        )
+    }
+
+    override suspend fun cancelActiveResponse() {
+        val job = activeJob
+        if (job != null && job.isActive) {
+            job.cancel(CancellationException("Cancelled by user."))
+            job.join()
+        }
+    }
+
+    override suspend fun retryLastTurn(): ChatDispatchResult = dispatchMutex.withLock {
+        if (streamingFlag.value) {
+            return@withLock ChatDispatchResult.ValidationError("A response is already streaming.")
+        }
+        val selection = activeSelection.first()
+        if (selection !is ActiveChatSelection.Ready) {
+            val unavailable = selection as ActiveChatSelection.Unavailable
+            return@withLock ChatDispatchResult.ProviderUnavailable(
+                headline = unavailable.headline,
+                explanation = unavailable.explanation,
+            )
+        }
+
+        val history = historyStore.messages.first()
+        val last = history.lastOrNull()
+            ?: return@withLock ChatDispatchResult.ValidationError("Nothing to retry yet.")
+        if (last.status != ChatMessageStatus.FAILED && last.status != ChatMessageStatus.CANCELLED) {
+            return@withLock ChatDispatchResult.ValidationError("The latest response did not fail or cancel.")
+        }
+
+        val trimmedHistory = history.dropLast(1)
+        val lastUser = trimmedHistory.lastOrNull { it.role == ChatRole.USER }
+            ?: return@withLock ChatDispatchResult.ValidationError("No prompt message found to retry.")
+
+        historyStore.replaceAll(trimmedHistory)
+        launchStreamForConversation(
+            selection = selection,
+            conversation = trimmedHistory,
+            userMessageId = lastUser.id,
+            systemDirective = null,
+        )
+    }
+
+    override suspend fun clearSession() {
+        cancelActiveResponse()
+        dispatchMutex.withLock {
+            streamingDraft.value = null
+            historyStore.clear()
+        }
+    }
+
+    private fun launchStreamForConversation(
+        selection: ActiveChatSelection.Ready,
+        conversation: List<ChatMessage>,
+        userMessageId: String,
+        systemDirective: String?,
+    ): ChatDispatchResult.Started {
+        val assistantId = UUID.randomUUID().toString()
+        val modelId = selection.model.id
+        val connection = selection.connection
+        val requestMessages = buildWireMessages(conversation)
+        val request = GatewayChatRequest(
+            requestId = UUID.randomUUID().toString(),
+            modelId = modelId,
+            messages = requestMessages,
+            systemDirective = systemDirective,
+            stream = true,
+        )
+
+        streamingFlag.value = true
+        streamingDraft.value = ChatMessage(
+            id = assistantId,
+            role = ChatRole.ASSISTANT,
+            content = "",
+            status = ChatMessageStatus.STREAMING,
+            statusLabel = "$modelId · Streaming...",
+            timestampEpochMs = clock(),
+            modelId = modelId,
+            connectionId = connection.id,
+        )
+
+        activeJob = repositoryScope.launch {
+            val buffer = StringBuilder()
+            var finalized = false
+            try {
+                val gateway = gatewayRegistry.gatewayFor(connection.kind)
+                gateway.streamCompletion(connection, request).collect { event ->
+                    if (finalized) return@collect
+                    when (event) {
+                        is GatewayStreamEvent.Started -> Unit
+                        is GatewayStreamEvent.Delta -> {
+                            if (buffer.length + event.text.length > maxAssistantBufferChars) {
+                                val failure = GatewayFailure.ResponseTooLarge(
+                                    maxBytes = maxAssistantBufferChars.toLong(),
+                                    userMessage = "Assistant response buffer exceeded the $maxAssistantBufferChars-character safety limit.",
+                                )
+                                val partial = buffer.toString()
+                                val failed = ChatMessage(
+                                    id = assistantId,
+                                    role = if (partial.isEmpty()) ChatRole.ERROR else ChatRole.ASSISTANT,
+                                    content = if (partial.isEmpty()) failure.userMessage else partial,
+                                    status = ChatMessageStatus.FAILED,
+                                    statusLabel = "$modelId · ${failureTitle(failure)}",
+                                    timestampEpochMs = clock(),
+                                    modelId = modelId,
+                                    connectionId = connection.id,
+                                    errorDetail = if (partial.isEmpty()) null else failure.userMessage,
+                                    retryable = false,
+                                )
+                                streamingDraft.value = null
+                                withContext(NonCancellable) {
+                                    historyStore.append(failed)
+                                }
+                                finalized = true
+                                activeJob?.cancel(CancellationException("Assistant buffer safety limit exceeded."))
+                            } else {
+                                buffer.append(event.text)
+                                streamingDraft.value = streamingDraft.value?.copy(
+                                    content = buffer.toString(),
+                                )
+                            }
+                        }
+                        is GatewayStreamEvent.Completed -> {
+                            val finalContent = buffer.toString()
+                            val completed = ChatMessage(
+                                id = assistantId,
+                                role = ChatRole.ASSISTANT,
+                                content = finalContent,
+                                status = ChatMessageStatus.COMPLETED,
+                                statusLabel = "$modelId · Completed",
+                                timestampEpochMs = clock(),
+                                modelId = modelId,
+                                connectionId = connection.id,
+                            )
+                            streamingDraft.value = null
+                            withContext(NonCancellable) {
+                                historyStore.append(completed)
+                            }
+                            finalized = true
+                        }
+                        is GatewayStreamEvent.Failed -> {
+                            val partial = buffer.toString()
+                            val failed = ChatMessage(
+                                id = assistantId,
+                                role = if (partial.isEmpty()) ChatRole.ERROR else ChatRole.ASSISTANT,
+                                content = if (partial.isEmpty()) event.failure.userMessage else partial,
+                                status = ChatMessageStatus.FAILED,
+                                statusLabel = "$modelId · ${failureTitle(event.failure)}",
+                                timestampEpochMs = clock(),
+                                modelId = modelId,
+                                connectionId = connection.id,
+                                errorDetail = if (partial.isEmpty()) null else event.failure.userMessage,
+                                retryable = event.failure.isRetryable || (
+                                    partial.isEmpty() &&
+                                        event.failure !is GatewayFailure.SecurityBlocked &&
+                                        event.failure !is GatewayFailure.ResponseTooLarge &&
+                                        event.failure !is GatewayFailure.UnsupportedProvider
+                                    ),
+                            )
+                            streamingDraft.value = null
+                            withContext(NonCancellable) {
+                                historyStore.append(failed)
+                            }
+                            finalized = true
+                        }
+                    }
+                }
+                if (!finalized) {
+                    val partial = buffer.toString()
+                    val fallbackMsg = ChatMessage(
+                        id = assistantId,
+                        role = if (partial.isEmpty()) ChatRole.ERROR else ChatRole.ASSISTANT,
+                        content = if (partial.isEmpty()) {
+                            "Provider stream closed without sending a completion signal."
+                        } else {
+                            partial
+                        },
+                        status = ChatMessageStatus.FAILED,
+                        statusLabel = "$modelId · Stream Ended",
+                        timestampEpochMs = clock(),
+                        modelId = modelId,
+                        connectionId = connection.id,
+                        errorDetail = if (partial.isEmpty()) null else "Stream ended before completion signal.",
+                        retryable = true,
+                    )
+                    streamingDraft.value = null
+                    withContext(NonCancellable) {
+                        historyStore.append(fallbackMsg)
+                    }
+                    finalized = true
+                }
+            } catch (_: CancellationException) {
+                if (!finalized) {
+                    val partial = buffer.toString()
+                    val cancelledMsg = ChatMessage(
+                        id = assistantId,
+                        role = ChatRole.ASSISTANT,
+                        content = partial,
+                        status = ChatMessageStatus.CANCELLED,
+                        statusLabel = "$modelId · Cancelled",
+                        timestampEpochMs = clock(),
+                        modelId = modelId,
+                        connectionId = connection.id,
+                        errorDetail = if (partial.isEmpty()) {
+                            "Request cancelled before receiving tokens."
+                        } else {
+                            "Response cancelled mid-stream."
+                        },
+                        retryable = true,
+                    )
+                    streamingDraft.value = null
+                    withContext(NonCancellable) {
+                        historyStore.append(cancelledMsg)
+                    }
+                    finalized = true
+                }
+            } finally {
+                streamingDraft.value = null
+                streamingFlag.value = false
+                activeJob = null
+            }
+        }
+
+        return ChatDispatchResult.Started(
+            userMessageId = userMessageId,
+            assistantMessageId = assistantId,
+        )
+    }
+
+    private fun buildWireMessages(history: List<ChatMessage>): List<GatewayChatMessage> =
+        history.mapNotNull { msg ->
+            when (msg.role) {
+                ChatRole.USER -> GatewayChatMessage(
+                    role = GatewayMessageRole.USER,
+                    content = msg.content,
+                )
+                ChatRole.ASSISTANT -> if (
+                    msg.content.isNotBlank() &&
+                    (msg.status == ChatMessageStatus.COMPLETED || msg.status == ChatMessageStatus.CANCELLED)
+                ) {
+                    GatewayChatMessage(
+                        role = GatewayMessageRole.ASSISTANT,
+                        content = msg.content,
+                    )
+                } else {
+                    null
+                }
+                ChatRole.SYSTEM_NOTICE,
+                ChatRole.ERROR -> null
+            }
+        }
+
+    private fun failureTitle(failure: GatewayFailure): String = when (failure) {
+        is GatewayFailure.Authentication -> "Auth Failed"
+        is GatewayFailure.RateLimited -> "Rate Limited"
+        is GatewayFailure.Timeout -> "Timed Out"
+        is GatewayFailure.SecurityBlocked -> "Blocked"
+        is GatewayFailure.CredentialUnavailable -> "Credential Error"
+        is GatewayFailure.MalformedResponse -> "Bad Response"
+        is GatewayFailure.ResponseTooLarge -> "Response Too Large"
+        is GatewayFailure.UnsupportedProvider -> "Unsupported"
+        is GatewayFailure.Http -> "HTTP ${failure.httpStatus}"
+        is GatewayFailure.Network -> "Network Error"
+    }
+}

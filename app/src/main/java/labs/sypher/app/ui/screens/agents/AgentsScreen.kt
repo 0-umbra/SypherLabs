@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -40,6 +41,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import labs.sypher.app.domain.model.AgentBlueprint
 import labs.sypher.app.domain.model.AgentExecutionMode
 import labs.sypher.app.domain.model.ReasoningPreset
@@ -84,8 +86,8 @@ fun AgentsScreen(
         item {
             NoticeBanner(
                 icon = Icons.Outlined.SmartToy,
-                title = "Agent Foundation Mode",
-                message = "Author reusable system directives, execution modes, and reasoning presets now. Autonomous runs activate when the Phase 2 Provider Gateway is connected.",
+                title = "Agent Blueprint Mode",
+                message = "Author reusable system directives, execution modes, and reasoning presets now. Autonomous agent execution and tool pipelines arrive in Phase 4.",
                 actionLabel = "Connections",
                 onAction = onNavigateToConnections,
             )
@@ -149,11 +151,11 @@ fun AgentsScreen(
             containerColor = tokens.cardSurface,
             titleContentColor = tokens.primaryText,
             textContentColor = tokens.secondaryText,
-            title = { Text("Execution Unavailable in v0.1.0") },
+            title = { Text("Execution Arrives in Phase 4") },
             text = {
                 Text(
                     "\"${agent.name}\" is saved as a local blueprint (${agent.executionMode.displayName}). " +
-                        "Live agent execution requires a connected Phase 2 provider gateway with streaming and cancellation support.",
+                        "Autonomous multi-step agent execution and tool invocation arrive in Phase 4. You can test prompts live in Chat using any verified OpenAI-compatible connection.",
                 )
             },
             confirmButton = {
@@ -307,9 +309,15 @@ private fun AgentEditorDialog(
 ) {
     val tokens = LocalSypherTokens.current
 
-    Dialog(onDismissRequest = onDismiss) {
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
         Surface(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp)
+                .imePadding(),
             shape = RoundedCornerShape(18.dp),
             color = tokens.cardSurface,
             border = BorderStroke(1.dp, tokens.hairline),

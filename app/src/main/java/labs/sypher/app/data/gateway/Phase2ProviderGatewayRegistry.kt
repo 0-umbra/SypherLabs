@@ -1,25 +1,43 @@
 package labs.sypher.app.data.gateway
 
-import labs.sypher.app.domain.gateway.EndpointValidationResult
-import labs.sypher.app.domain.gateway.EndpointValidator
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flowOf
+import labs.sypher.app.data.network.GatewayResponseLimits
+import labs.sypher.app.data.network.ProviderHttpClientFactory
+import labs.sypher.app.domain.gateway.CredentialVault
 import labs.sypher.app.domain.gateway.ProviderGateway
 import labs.sypher.app.domain.gateway.ProviderGatewayRegistry
 import labs.sypher.app.domain.model.DiscoveryCategory
 import labs.sypher.app.domain.model.GatewayCapabilities
 import labs.sypher.app.domain.model.GatewayChatRequest
 import labs.sypher.app.domain.model.GatewayChatResponse
+import labs.sypher.app.domain.model.GatewayFailure
 import labs.sypher.app.domain.model.GatewayProbeResult
+import labs.sypher.app.domain.model.GatewayStreamEvent
 import labs.sypher.app.domain.model.ModelCatalogState
 import labs.sypher.app.domain.model.PlannedCatalogSource
-import labs.sypher.app.domain.model.ProviderConnectionDraft
 import labs.sypher.app.domain.model.ProviderConnectionProfile
 import labs.sypher.app.domain.model.ProviderDescriptor
 import labs.sypher.app.domain.model.ProviderKind
 
-class UnlinkedProviderGatewayRegistry : ProviderGatewayRegistry {
+class Phase2ProviderGatewayRegistry(
+    credentialVault: CredentialVault,
+    clientFactory: ProviderHttpClientFactory = ProviderHttpClientFactory(),
+    responseLimits: GatewayResponseLimits = GatewayResponseLimits(),
+) : ProviderGatewayRegistry {
 
     private val gateways: Map<ProviderKind, ProviderGateway> = ProviderKind.entries.associateWith { kind ->
-        FoundationProviderGateway(descriptorFor(kind))
+        val descriptor = descriptorFor(kind)
+        if (kind == ProviderKind.LOCAL_INFERENCE) {
+            LocalInferencePlannedGateway(descriptor)
+        } else {
+            OpenAiCompatibleGateway(
+                descriptor = descriptor,
+                credentialVault = credentialVault,
+                clientFactory = clientFactory,
+                responseLimits = responseLimits,
+            )
+        }
     }
 
     override fun listDescriptors(): List<ProviderDescriptor> =
@@ -31,46 +49,7 @@ class UnlinkedProviderGatewayRegistry : ProviderGatewayRegistry {
     private fun descriptorFor(kind: ProviderKind): ProviderDescriptor = when (kind) {
         ProviderKind.OPENAI_COMPATIBLE -> ProviderDescriptor(
             kind = kind,
-            protocolSummary = "HTTP/HTTPS REST + SSE (/v1/models, /v1/chat/completions)",
-            requiresTlsForRemote = true,
-            plannedCapabilities = GatewayCapabilities(
-                supportsStreaming = true,
-                supportsCancellation = true,
-                supportsModelDiscovery = true,
-                supportsToolCalling = true,
-                supportsLocalExecution = false,
-            ),
-            isOperationalInCurrentVersion = false,
-        )
-        ProviderKind.CUSTOM_BASE_URL -> ProviderDescriptor(
-            kind = kind,
-            protocolSummary = "Configurable base URL routing with custom header contracts",
-            requiresTlsForRemote = true,
-            plannedCapabilities = GatewayCapabilities(
-                supportsStreaming = true,
-                supportsCancellation = true,
-                supportsModelDiscovery = true,
-                supportsToolCalling = true,
-                supportsLocalExecution = false,
-            ),
-            isOperationalInCurrentVersion = false,
-        )
-        ProviderKind.CLOUD_API -> ProviderDescriptor(
-            kind = kind,
-            protocolSummary = "HTTPS managed cloud inference adapters with Keystore credentials",
-            requiresTlsForRemote = true,
-            plannedCapabilities = GatewayCapabilities(
-                supportsStreaming = true,
-                supportsCancellation = true,
-                supportsModelDiscovery = true,
-                supportsToolCalling = true,
-                supportsLocalExecution = false,
-            ),
-            isOperationalInCurrentVersion = false,
-        )
-        ProviderKind.SELF_HOSTED -> ProviderDescriptor(
-            kind = kind,
-            protocolSummary = "Private LAN / homelab endpoint transport with optional local HTTP",
+            protocolSummary = "OpenAI-compatible REST + SSE (/v1/models, /v1/chat/completions)",
             requiresTlsForRemote = true,
             plannedCapabilities = GatewayCapabilities(
                 supportsStreaming = true,
@@ -79,11 +58,50 @@ class UnlinkedProviderGatewayRegistry : ProviderGatewayRegistry {
                 supportsToolCalling = false,
                 supportsLocalExecution = false,
             ),
-            isOperationalInCurrentVersion = false,
+            isOperationalInCurrentVersion = true,
+        )
+        ProviderKind.CUSTOM_BASE_URL -> ProviderDescriptor(
+            kind = kind,
+            protocolSummary = "Configurable OpenAI-compatible base URL with custom auth headers",
+            requiresTlsForRemote = true,
+            plannedCapabilities = GatewayCapabilities(
+                supportsStreaming = true,
+                supportsCancellation = true,
+                supportsModelDiscovery = true,
+                supportsToolCalling = false,
+                supportsLocalExecution = false,
+            ),
+            isOperationalInCurrentVersion = true,
+        )
+        ProviderKind.CLOUD_API -> ProviderDescriptor(
+            kind = kind,
+            protocolSummary = "HTTPS OpenAI-compatible cloud providers with Keystore sealing",
+            requiresTlsForRemote = true,
+            plannedCapabilities = GatewayCapabilities(
+                supportsStreaming = true,
+                supportsCancellation = true,
+                supportsModelDiscovery = true,
+                supportsToolCalling = false,
+                supportsLocalExecution = false,
+            ),
+            isOperationalInCurrentVersion = true,
+        )
+        ProviderKind.SELF_HOSTED -> ProviderDescriptor(
+            kind = kind,
+            protocolSummary = "Self-hosted OpenAI-compatible servers (HTTPS or loopback HTTP)",
+            requiresTlsForRemote = true,
+            plannedCapabilities = GatewayCapabilities(
+                supportsStreaming = true,
+                supportsCancellation = true,
+                supportsModelDiscovery = true,
+                supportsToolCalling = false,
+                supportsLocalExecution = false,
+            ),
+            isOperationalInCurrentVersion = true,
         )
         ProviderKind.LOCAL_INFERENCE -> ProviderDescriptor(
             kind = kind,
-            protocolSummary = "Optional on-device inference runtime isolation boundary",
+            protocolSummary = "Optional on-device inference runtime isolation boundary (Phase 4)",
             requiresTlsForRemote = false,
             plannedCapabilities = GatewayCapabilities(
                 supportsStreaming = true,
@@ -96,76 +114,63 @@ class UnlinkedProviderGatewayRegistry : ProviderGatewayRegistry {
         )
     }
 
-    private class FoundationProviderGateway(
+    private class LocalInferencePlannedGateway(
         override val descriptor: ProviderDescriptor,
     ) : ProviderGateway {
 
-        override suspend fun probeConnection(profile: ProviderConnectionProfile): GatewayProbeResult {
-            val validation = EndpointValidator.validate(
-                ProviderConnectionDraft(
-                    id = profile.id,
-                    displayName = profile.displayName,
-                    kind = profile.kind,
-                    baseUrl = profile.baseUrl,
-                    authScheme = profile.authScheme,
-                    notes = profile.notes,
-                ),
+        override suspend fun probeConnection(profile: ProviderConnectionProfile): GatewayProbeResult =
+            GatewayProbeResult.GatewayUnavailable(
+                summary = "On-device runtime not active yet",
+                detail = "Optional on-device local:// inference arrives in Phase 4. Configure an OpenAI-compatible remote or loopback server in Phase 2.",
             )
-            return when (validation) {
-                is EndpointValidationResult.Invalid -> GatewayProbeResult.ValidationFailed(
-                    reasons = validation.errors,
-                )
-                is EndpointValidationResult.Valid -> GatewayProbeResult.GatewayUnavailable(
-                    summary = "Configuration syntax verified · Live gateway inactive",
-                    detail = "${profile.kind.displayName} is validated as a foundation draft (${validation.normalizedBaseUrl}). " +
-                        "Live network connection testing, streaming transport, and Keystore authentication arrive in Phase 2.",
-                )
-            }
-        }
 
         override suspend fun fetchCatalog(profile: ProviderConnectionProfile): ModelCatalogState =
             ModelCatalogState.Unconfigured(
-                reason = "Model catalogue introspection is not active in v0.1.0.",
+                reason = "On-device model runtime is scheduled for Phase 4.",
                 plannedSources = defaultPlannedSources(),
             )
+
+        override fun streamCompletion(
+            profile: ProviderConnectionProfile,
+            request: GatewayChatRequest,
+        ): Flow<GatewayStreamEvent> = flowOf(
+            GatewayStreamEvent.Failed(
+                GatewayFailure.UnsupportedProvider(
+                    "On-device local:// execution is scheduled for Phase 4.",
+                ),
+            ),
+        )
 
         override suspend fun sendCompletion(
             profile: ProviderConnectionProfile,
             request: GatewayChatRequest,
         ): GatewayChatResponse = GatewayChatResponse.Unavailable(
-            reason = "Live provider inference is unavailable in v0.1.0.",
+            reason = "On-device local:// execution is scheduled for Phase 4.",
         )
     }
 
     companion object {
         fun defaultPlannedSources(): List<PlannedCatalogSource> = listOf(
             PlannedCatalogSource(
-                id = "source-cloud",
-                title = "Cloud Provider Directories",
-                mechanism = "Authenticated HTTPS capability sync via Keystore-backed credentials.",
-                category = DiscoveryCategory.CLOUD,
-                readinessLabel = "Phase 2",
-            ),
-            PlannedCatalogSource(
                 id = "source-openai-compat",
                 title = "OpenAI-Compatible /v1/models",
-                mechanism = "Live endpoint introspection for custom base URLs and gateways.",
+                mechanism = "Live endpoint introspection across verified cloud, custom, and loopback servers.",
                 category = DiscoveryCategory.SELF_HOSTED,
-                readinessLabel = "Phase 2",
+                readinessLabel = "Active · Verify Connection",
             ),
             PlannedCatalogSource(
                 id = "source-on-device",
                 title = "Imported & On-Device Runtimes",
                 mechanism = "Optional local model manifests verified on-device.",
                 category = DiscoveryCategory.ON_DEVICE,
-                readinessLabel = "Planned",
+                readinessLabel = "Phase 4",
             ),
             PlannedCatalogSource(
                 id = "source-capabilities",
-                title = "Modality & Tool Inspection",
-                mechanism = "Structured context window, vision, and tool-calling metadata.",
+                title = "Extended Tool & Modality Metadata",
+                mechanism = "Structured multi-provider capability indexing beyond OpenAI-compatible adapters.",
                 category = DiscoveryCategory.MULTIMODAL,
-                readinessLabel = "Planned",
+                readinessLabel = "Phase 3",
             ),
         )
     }

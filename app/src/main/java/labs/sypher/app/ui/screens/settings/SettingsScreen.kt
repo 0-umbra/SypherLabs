@@ -1,9 +1,7 @@
 package labs.sypher.app.ui.screens.settings
 
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -16,6 +14,8 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Check
@@ -106,7 +106,8 @@ fun SettingsScreen(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(10.dp))
-                                .clickable(
+                                .selectable(
+                                    selected = selected,
                                     role = Role.RadioButton,
                                     onClick = { onSelectTheme(mode) },
                                 )
@@ -256,12 +257,12 @@ fun SettingsScreen(
                     HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp), thickness = 1.dp, color = tokens.hairline)
                     InfoRow(
                         label = "Saved Workspace Items",
-                        value = "${uiState.connectionDraftCount} endpoints · ${uiState.agentBlueprintCount} agents",
+                        value = "${uiState.verifiedConnectionCount}/${uiState.connectionDraftCount} verified · ${uiState.agentBlueprintCount} agents",
                     )
 
                     Spacer(modifier = Modifier.height(12.dp))
                     OutlinedMonoButton(
-                        text = "View v0.1.0 Release Scope",
+                        text = "View v${uiState.appVersionName} Release Scope",
                         onClick = onOpenReleaseScopeDialog,
                         icon = Icons.Outlined.Info,
                         modifier = Modifier.fillMaxWidth(),
@@ -300,13 +301,14 @@ fun SettingsScreen(
             containerColor = tokens.cardSurface,
             titleContentColor = tokens.primaryText,
             textContentColor = tokens.secondaryText,
-            title = { Text("Sypher Labs v0.1.0 Foundation") },
+            title = { Text("Sypher Labs v${uiState.appVersionName} · Phase 2") },
             text = {
                 Text(
-                    "This release establishes the native Android monochrome workspace, navigation architecture, " +
-                        "non-secret endpoint validation, agent blueprint drafting, and provider gateway boundaries.\n\n" +
-                        "Live AI inference, /v1/models catalogue sync, streaming responses, and Android Keystore " +
-                        "credential sealing are intentionally deferred to Phase 2 without mock or fabricated integrations.",
+                    "Phase 2 enables real OpenAI-compatible AI provider integration (GET /v1/models and " +
+                        "streaming SSE POST /v1/chat/completions), Android Keystore AES-256-GCM credential sealing, " +
+                        "strict HTTPS/SSRF/redirect protections, and persistent multi-turn chat.\n\n" +
+                        "Non-OpenAI proprietary provider schemas (Phase 3), autonomous agent execution, and on-device " +
+                        "local:// runtimes (Phase 4) remain deferred without mock integrations.",
                 )
             },
             confirmButton = {
@@ -326,8 +328,8 @@ fun SettingsScreen(
             title = { Text("Reset Local Workspace Data?") },
             text = {
                 Text(
-                    "This removes saved connection drafts, agent blueprints, unsent chat drafts, and checklist progress. " +
-                        "Your theme preference will be kept.",
+                    "This removes saved connections, Keystore-sealed API credentials, agent blueprints, " +
+                        "chat history, and checklist progress. Your theme preference will be kept.",
                 )
             },
             confirmButton = {
@@ -355,7 +357,11 @@ private fun SettingsSwitchRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(role = Role.Switch, onClick = { onCheckedChange(!checked) }),
+            .toggleable(
+                value = checked,
+                role = Role.Switch,
+                onValueChange = onCheckedChange,
+            ),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
@@ -373,7 +379,7 @@ private fun SettingsSwitchRow(
         }
         Switch(
             checked = checked,
-            onCheckedChange = onCheckedChange,
+            onCheckedChange = null,
             colors = SwitchDefaults.colors(
                 checkedThumbColor = tokens.invertedFg,
                 checkedTrackColor = tokens.invertedBg,

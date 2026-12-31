@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowForward
@@ -42,6 +43,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import labs.sypher.app.BuildConfig
 import labs.sypher.app.domain.model.OnboardingStepId
 import labs.sypher.app.ui.components.OutlinedMonoButton
 import labs.sypher.app.ui.components.PrimaryMonoButton
@@ -159,7 +161,8 @@ private fun WorkspaceOverviewCard(
     onOpenChat: () -> Unit,
 ) {
     val tokens = LocalSypherTokens.current
-    val draftCount = data.readiness.configuredDraftConnections
+    val totalConnections = data.readiness.configuredDraftConnections
+    val verifiedConnections = data.readiness.activeVerifiedConnections
 
     SypherCard {
         Row(
@@ -189,7 +192,7 @@ private fun WorkspaceOverviewCard(
                 }
             }
             StatusPill(
-                text = "v0.1.0",
+                text = "v${BuildConfig.VERSION_NAME}",
                 inverted = true,
                 leadingDot = false,
             )
@@ -198,10 +201,13 @@ private fun WorkspaceOverviewCard(
         Spacer(modifier = Modifier.height(14.dp))
 
         Text(
-            text = if (draftCount == 0) {
-                "Your intelligence workspace foundation is ready. Prepare endpoint profiles in Connections, draft agent blueprints, and explore the layout before Phase 2 live inference."
-            } else {
-                "$draftCount endpoint draft${if (draftCount == 1) "" else "s"} configured. Live provider transport, Android Keystore credential sealing, and model streaming arrive in Phase 2."
+            text = when {
+                verifiedConnections > 0 && data.activeModelLabel != null ->
+                    "$verifiedConnections verified connection${if (verifiedConnections == 1) "" else "s"} ready with ${data.totalDiscoveredModels} discovered model${if (data.totalDiscoveredModels == 1) "" else "s"}. Active model: ${data.activeModelLabel}."
+                totalConnections == 0 ->
+                    "Connect an OpenAI-compatible provider in Connections, seal your API key in Android Keystore, and run Test Connection to enable streaming chat."
+                else ->
+                    "$totalConnections connection${if (totalConnections == 1) "" else "s"} saved. Run Test Connection in Connections to verify endpoint authentication and discover models."
             },
             style = MaterialTheme.typography.bodyMedium,
             color = tokens.secondaryText,
@@ -214,15 +220,15 @@ private fun WorkspaceOverviewCard(
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             PrimaryMonoButton(
-                text = if (draftCount == 0) "Add Connection" else "Connections",
-                onClick = onOpenConnections,
-                icon = Icons.Outlined.Hub,
+                text = if (verifiedConnections == 0) "Connections" else "Open Chat",
+                onClick = if (verifiedConnections == 0) onOpenConnections else onOpenChat,
+                icon = if (verifiedConnections == 0) Icons.Outlined.Hub else Icons.Outlined.ChatBubbleOutline,
                 modifier = Modifier.weight(1f),
             )
             OutlinedMonoButton(
-                text = "Open Chat",
-                onClick = onOpenChat,
-                icon = Icons.Outlined.ChatBubbleOutline,
+                text = if (verifiedConnections == 0) "Open Chat" else "Connections",
+                onClick = if (verifiedConnections == 0) onOpenChat else onOpenConnections,
+                icon = if (verifiedConnections == 0) Icons.Outlined.ChatBubbleOutline else Icons.Outlined.Hub,
                 modifier = Modifier.weight(1f),
             )
         }
@@ -240,13 +246,13 @@ private fun ReadinessMetricsRow(data: DashboardUiData) {
         MetricCell(
             label = "VERIFIED",
             value = "${readiness.activeVerifiedConnections}",
-            caption = "${readiness.configuredDraftConnections} draft(s)",
+            caption = "${readiness.configuredDraftConnections} saved",
             modifier = Modifier.weight(1f),
         )
         MetricCell(
-            label = "CATALOG",
+            label = "MODELS",
             value = readiness.catalogStatusLabel,
-            caption = "Phase 2 sync",
+            caption = if (readiness.activeVerifiedConnections > 0) "Discovered" else "Verify endpoint",
             modifier = Modifier.weight(1f),
         )
         MetricCell(
@@ -318,43 +324,36 @@ private fun GettingStartedSection(
     val tokens = LocalSypherTokens.current
     val items = listOf(
         GettingStartedItem(
-            id = OnboardingStepId.REVIEW_GATEWAY,
-            title = "Inspect gateway protocol foundation",
-            description = "Review OpenAI-compatible, custom URL, self-hosted, and local adapter contracts.",
+            id = OnboardingStepId.CONFIGURE_CONNECTION,
+            title = "Add & verify an OpenAI-compatible connection",
+            description = "Seal credentials in Android Keystore and run Test Connection.",
             destination = SypherDestination.Connections,
         ),
         GettingStartedItem(
-            id = OnboardingStepId.CONFIGURE_CONNECTION,
-            title = "Draft a provider endpoint profile",
-            description = "Validate base URL syntax without storing plaintext secrets.",
-            destination = SypherDestination.Connections,
+            id = OnboardingStepId.REVIEW_GATEWAY,
+            title = "Select a discovered model in Discover",
+            description = "Browse models returned from /v1/models and mark an active model.",
+            destination = SypherDestination.Discover,
         ),
         GettingStartedItem(
             id = OnboardingStepId.INSPECT_WORKSPACE_MODULES,
-            title = "Create an agent blueprint or chat draft",
-            description = "Define structured directives and explore the provider-guarded chat canvas.",
-            destination = SypherDestination.Agents,
+            title = "Start a streaming Chat session or Agent draft",
+            description = "Run multi-turn streaming completions with cancellation and persistent history.",
+            destination = SypherDestination.Chat,
         ),
         GettingStartedItem(
             id = OnboardingStepId.REVIEW_SETTINGS,
-            title = "Set theme & workspace density",
-            description = "Switch between System, Light, and Dark monochrome surfaces.",
+            title = "Set theme & security preferences",
+            description = "Switch monochrome surfaces and inspect Keystore posture.",
             destination = SypherDestination.Settings,
         ),
     )
 
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            SectionHeader(
-                title = "Getting Started",
-                trailing = "${completedSteps.size}/${items.size} done",
-                modifier = Modifier.weight(1f),
-            )
-        }
+        SectionHeader(
+            title = "Getting Started",
+            trailing = "${completedSteps.size}/${items.size} done",
+        )
 
         SypherCard {
             items.forEachIndexed { index, step ->
@@ -367,23 +366,18 @@ private fun GettingStartedSection(
                             role = Role.Button,
                             onClick = { onActivateStep(step.id, step.destination) },
                         )
-                        .padding(vertical = 8.dp),
+                        .padding(vertical = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     Box(
                         modifier = Modifier
-                            .size(24.dp)
-                            .clip(RoundedCornerShape(6.dp))
-                            .background(if (isDone) tokens.invertedBg else tokens.insetSurface)
-                            .border(
-                                width = 1.dp,
-                                color = if (isDone) tokens.invertedBg else tokens.hairline,
-                                shape = RoundedCornerShape(6.dp),
-                            )
-                            .clickable(
+                            .size(48.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .toggleable(
+                                value = isDone,
                                 role = Role.Checkbox,
-                                onClick = { onToggleStep(step.id) },
+                                onValueChange = { onToggleStep(step.id) },
                             )
                             .semantics {
                                 contentDescription = if (isDone) {
@@ -394,13 +388,26 @@ private fun GettingStartedSection(
                             },
                         contentAlignment = Alignment.Center,
                     ) {
-                        if (isDone) {
-                            Icon(
-                                imageVector = Icons.Outlined.Check,
-                                contentDescription = null,
-                                tint = tokens.invertedFg,
-                                modifier = Modifier.size(15.dp),
-                            )
+                        Box(
+                            modifier = Modifier
+                                .size(24.dp)
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(if (isDone) tokens.invertedBg else tokens.insetSurface)
+                                .border(
+                                    width = 1.dp,
+                                    color = if (isDone) tokens.invertedBg else tokens.hairline,
+                                    shape = RoundedCornerShape(6.dp),
+                                ),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            if (isDone) {
+                                Icon(
+                                    imageVector = Icons.Outlined.Check,
+                                    contentDescription = null,
+                                    tint = tokens.invertedFg,
+                                    modifier = Modifier.size(15.dp),
+                                )
+                            }
                         }
                     }
 
@@ -465,15 +472,15 @@ private fun WorkspaceModulesSection(
         ModuleShortcut(
             destination = SypherDestination.Discover,
             title = "Discover",
-            subtitle = "Model catalogue sources and protocol readiness.",
-            status = "Unlinked",
+            subtitle = "Live /v1/models catalogue across verified endpoints.",
+            status = if (data.totalDiscoveredModels > 0) "${data.totalDiscoveredModels} Models" else "Unlinked",
             icon = Icons.Outlined.Explore,
         ),
         ModuleShortcut(
             destination = SypherDestination.Chat,
             title = "Chat",
-            subtitle = "Prompt drafting with honest provider availability guard.",
-            status = "No Provider",
+            subtitle = "Multi-turn SSE streaming chat with cancellation and persistence.",
+            status = data.activeModelLabel ?: if (data.readiness.activeVerifiedConnections > 0) "Ready" else "No Provider",
             icon = Icons.Outlined.ChatBubbleOutline,
         ),
         ModuleShortcut(
@@ -486,8 +493,8 @@ private fun WorkspaceModulesSection(
         ModuleShortcut(
             destination = SypherDestination.Connections,
             title = "Connections",
-            subtitle = "Endpoint config drafts for cloud, custom, and local gateways.",
-            status = "${data.readiness.configuredDraftConnections} Saved",
+            subtitle = "Keystore-secured OpenAI-compatible gateway profiles.",
+            status = "${data.readiness.activeVerifiedConnections}/${data.readiness.configuredDraftConnections} Verified",
             icon = Icons.Outlined.Hub,
         ),
         ModuleShortcut(

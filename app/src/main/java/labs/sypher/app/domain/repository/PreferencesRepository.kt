@@ -18,5 +18,7 @@ interface PreferencesRepository {
 
     suspend fun toggleStepCompleted(stepId: OnboardingStepId)
 
+    suspend fun setActiveSelection(connectionId: String?, modelId: String?)
+
     suspend fun resetOnboarding()
 }
