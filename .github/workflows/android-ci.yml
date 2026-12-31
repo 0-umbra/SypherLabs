@@ -64,7 +64,9 @@ jobs:
               try:
                   root = ET.parse(path).getroot()
                   for tc in root.findall("testcase"):
-                      fail = tc.find("failure") or tc.find("error")
+                      fail = tc.find("failure")
+                      if fail is None:
+                          fail = tc.find("error")
                       if fail is not None:
                           cls = tc.attrib.get("classname", "")
                           name = tc.attrib.get("name", "")
@@ -90,9 +92,15 @@ jobs:
               lines = open("gradle-ci.log", errors="replace").read().splitlines()
               for idx, ln in enumerate(lines):
                   s = ln.strip()
-                  if s.startswith("e:") or "Unresolved reference" in s:
+                  if s.startswith("e:") or "Unresolved reference" in s or s.startswith("> Task ") and "FAILED" in s:
                       nxt = lines[idx + 1].strip() if idx + 1 < len(lines) else ""
-                      messages.append(f"{s} | {nxt}" if nxt else s)
+                      messages.append(f"{s} | {nxt}" if nxt and not nxt.startswith("at ") else s)
+              if "* What went wrong:" in lines:
+                  pos = lines.index("* What went wrong:")
+                  for ln in lines[pos + 1:pos + 10]:
+                      st = ln.strip()
+                      if st and not st.startswith("* Try:"):
+                          messages.append(st)
               if not messages:
                   for ln in lines[-15:]:
                       messages.append(ln.strip())
