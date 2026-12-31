@@ -46,7 +46,6 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
-import okhttp3.internal.closeQuietly
 import java.io.IOException
 import java.net.SocketTimeoutException
 import java.net.URI

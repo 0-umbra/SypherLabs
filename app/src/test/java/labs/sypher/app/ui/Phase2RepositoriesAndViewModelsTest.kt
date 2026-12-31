@@ -1,6 +1,7 @@
 package labs.sypher.app.ui
 
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
@@ -321,17 +322,19 @@ class Phase2RepositoriesAndViewModelsTest {
         }
 
         val collectJobs = listOf(
-            launch { connectionsVm.uiState.collect {} },
-            launch { discoverVm.uiState.collect {} },
-            launch { chatVm.uiState.collect {} },
-            launch { dashboardVm.uiState.collect {} },
-            launch { agentsVm.uiState.collect {} },
-            launch { settingsVm.uiState.collect {} },
+            launch(start = CoroutineStart.UNDISPATCHED) { connectionsVm.uiState.collect {} },
+            launch(start = CoroutineStart.UNDISPATCHED) { discoverVm.uiState.collect {} },
+            launch(start = CoroutineStart.UNDISPATCHED) { chatVm.uiState.collect {} },
+            launch(start = CoroutineStart.UNDISPATCHED) { dashboardVm.uiState.collect {} },
+            launch(start = CoroutineStart.UNDISPATCHED) { agentsVm.uiState.collect {} },
+            launch(start = CoroutineStart.UNDISPATCHED) { settingsVm.uiState.collect {} },
         )
 
         // Initially unconfigured
-        assertTrue(discoverVm.uiState.value.catalogState is ModelCatalogState.Unconfigured)
-        assertTrue(chatVm.uiState.value.activeSelection is ActiveChatSelection.Unavailable)
+        withTimeout(10_000) {
+            discoverVm.uiState.first { it.catalogState is ModelCatalogState.Unconfigured }
+            chatVm.uiState.first { it.activeSelection is ActiveChatSelection.Unavailable }
+        }
 
         // Add & save via ConnectionsViewModel
         connectionsVm.openNewConnection(ProviderKind.OPENAI_COMPATIBLE)
@@ -371,18 +374,31 @@ class Phase2RepositoriesAndViewModelsTest {
             }
         }
 
-        val readyCatalog = discoverVm.uiState.value.catalogState as ModelCatalogState.Ready
+        val readyCatalog = withTimeout(10_000) {
+            discoverVm.uiState.first { it.catalogState is ModelCatalogState.Ready }.catalogState as ModelCatalogState.Ready
+        }
         assertEquals(2, readyCatalog.models.size)
 
         discoverVm.selectModel(readyCatalog.models[1])
-        assertEquals("beta-2", (chatVm.uiState.value.activeSelection as ActiveChatSelection.Ready).model.id)
+        withTimeout(10_000) {
+            chatVm.uiState.first {
+                (it.activeSelection as? ActiveChatSelection.Ready)?.model?.id == "beta-2"
+            }
+        }
 
         discoverVm.onQueryChange("beta")
         discoverVm.onCategorySelected(DiscoveryCategory.CLOUD)
-        val filtered = discoverVm.uiState.value.catalogState as ModelCatalogState.Ready
+        val filtered = withTimeout(10_000) {
+            discoverVm.uiState.first {
+                val ready = it.catalogState as? ModelCatalogState.Ready
+                ready != null && ready.models.size == 1
+            }.catalogState as ModelCatalogState.Ready
+        }
         assertEquals("beta-2", filtered.models.single().id)
 
-        val dashReady = dashboardVm.uiState.value as AsyncState.Ready
+        val dashReady = withTimeout(10_000) {
+            dashboardVm.uiState.first { it is AsyncState.Ready } as AsyncState.Ready
+        }
         assertEquals(1, dashReady.data.readiness.activeVerifiedConnections)
         assertEquals("2", dashReady.data.readiness.catalogStatusLabel)
 
@@ -396,17 +412,17 @@ class Phase2RepositoriesAndViewModelsTest {
             )
         }
         agentsVm.saveEditor()
-        assertEquals(1, agentsVm.uiState.value.blueprints.size)
+        withTimeout(10_000) {
+            agentsVm.uiState.first { it.blueprints.size == 1 }
+        }
 
         // Reset workspace from SettingsViewModel
         settingsVm.confirmResetWorkspace()
         withTimeout(10_000) {
-            while (connectionsVm.uiState.value.connections.isNotEmpty()) {
-                delay(20)
-            }
+            connectionsVm.uiState.first { it.connections.isEmpty() }
+            agentsVm.uiState.first { it.blueprints.isEmpty() }
+            chatVm.uiState.first { it.activeSelection is ActiveChatSelection.Unavailable }
         }
-        assertTrue(agentsVm.uiState.value.blueprints.isEmpty())
-        assertTrue(chatVm.uiState.value.activeSelection is ActiveChatSelection.Unavailable)
 
         collectJobs.forEach { it.cancel() }
     }

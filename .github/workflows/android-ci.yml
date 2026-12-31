@@ -48,7 +48,55 @@ jobs:
         run: ./gradlew --version --no-daemon
 
       - name: Run unit tests, lint, and debug build
-        run: ./gradlew testDebugUnitTest lintDebug assembleDebug --no-daemon --stacktrace
+        run: |
+          set -o pipefail
+          ./gradlew testDebugUnitTest lintDebug assembleDebug --no-daemon --stacktrace 2>&1 | tee gradle-ci.log
+
+      - name: Summarize build failures in annotations
+        if: failure()
+        run: |
+          python3 - <<'EOF'
+          import glob, os, xml.etree.ElementTree as ET
+
+          messages = []
+
+          for path in sorted(glob.glob("app/build/test-results/testDebugUnitTest/TEST-*.xml")):
+              try:
+                  root = ET.parse(path).getroot()
+                  for tc in root.findall("testcase"):
+                      fail = tc.find("failure") or tc.find("error")
+                      if fail is not None:
+                          cls = tc.attrib.get("classname", "")
+                          name = tc.attrib.get("name", "")
+                          msg = (fail.attrib.get("message") or fail.text or "").strip().splitlines()[0:3]
+                          messages.append(f"TEST FAIL {cls}.{name}: {' | '.join(msg)}")
+              except Exception as exc:
+                  messages.append(f"XML parse err {path}: {exc}")
+
+          lint_xml = "app/build/reports/lint-results-debug.xml"
+          if os.path.exists(lint_xml):
+              try:
+                  root = ET.parse(lint_xml).getroot()
+                  for issue in root.findall("issue"):
+                      if issue.attrib.get("severity") in ("Error", "Fatal"):
+                          loc = issue.find("location")
+                          f = loc.attrib.get("file", "") if loc is not None else ""
+                          l = loc.attrib.get("line", "") if loc is not None else ""
+                          messages.append(f"LINT {issue.attrib.get('id')}: {f}:{l} {issue.attrib.get('message')}")
+              except Exception as exc:
+                  messages.append(f"Lint parse err: {exc}")
+
+          if not messages and os.path.exists("gradle-ci.log"):
+              lines = open("gradle-ci.log", errors="replace").read().splitlines()
+              err_lines = [ln for ln in lines if ln.startswith("e: ") or "FAILURE:" in ln or "Execution failed for task" in ln or "> " in ln]
+              sample = err_lines[-8:] if err_lines else lines[-15:]
+              for ln in sample:
+                  messages.append(ln)
+
+          for msg in messages[:10]:
+              clean = msg.replace("%", "%25").replace("\r", "").replace("\n", " ")[:400]
+              print(f"::error::{clean}")
+          EOF
 
       - name: Upload debug APK artifact
         if: success()

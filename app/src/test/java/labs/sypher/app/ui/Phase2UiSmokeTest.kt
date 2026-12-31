@@ -35,7 +35,11 @@ import org.junit.runner.RunWith
 import org.robolectric.annotation.Config
 
 @RunWith(AndroidJUnit4::class)
-@Config(application = Application::class, sdk = [35])
+@Config(
+    application = Application::class,
+    sdk = [35],
+    qualifiers = "w412dp-h915dp-xxhdpi",
+)
 class Phase2UiSmokeTest {
 
     @get:Rule
