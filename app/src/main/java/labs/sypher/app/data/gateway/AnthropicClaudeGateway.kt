@@ -11,9 +11,14 @@ import labs.sypher.app.data.network.AnthropicSseParser
 import labs.sypher.app.data.network.AnthropicWireMessageDto
 import labs.sypher.app.data.network.GatewayResponseLimits
 import labs.sypher.app.data.network.HardenedProviderTransport
+import labs.sypher.app.data.network.HardenedProviderTransport.ApprovedQueryParam
+import labs.sypher.app.data.network.HardenedProviderTransport.PageParseResult
+import labs.sypher.app.data.network.HardenedProviderTransport.PaginatedOutcome
+import labs.sypher.app.data.network.HardenedProviderTransport.PaginationNext
 import labs.sypher.app.data.network.ProviderHttpClientFactory
 import labs.sypher.app.data.network.ProviderWireJson
 import labs.sypher.app.domain.gateway.CredentialVault
+import labs.sypher.app.domain.gateway.EndpointValidator
 import labs.sypher.app.domain.gateway.ProviderGateway
 import labs.sypher.app.domain.model.DiscoveryCategory
 import labs.sypher.app.domain.model.GatewayChatRequest
@@ -29,9 +34,10 @@ import labs.sypher.app.domain.model.ProviderConnectionProfile
 import labs.sypher.app.domain.model.ProviderDescriptor
 
 /**
- * Native Anthropic Claude Messages API gateway (`/v1/models` and `/v1/messages`).
- * Authenticates via Keystore-sealed credentials (`x-api-key` or Bearer) plus
- * required `anthropic-version` header, reusing [HardenedProviderTransport] and bounded SSE framing.
+ * Native Anthropic Claude Messages API gateway (`/v1/models` with cursor pagination
+ * and `/v1/messages`). Authenticates via Keystore-sealed credentials (`x-api-key` or
+ * Bearer) plus required `anthropic-version` header, reusing [HardenedProviderTransport]
+ * and bounded SSE framing.
  */
 class AnthropicClaudeGateway(
     override val descriptor: ProviderDescriptor,
@@ -39,8 +45,15 @@ class AnthropicClaudeGateway(
     clientFactory: ProviderHttpClientFactory = ProviderHttpClientFactory(),
     private val responseLimits: GatewayResponseLimits = GatewayResponseLimits(),
     ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val catalogPageSize: Int? = null,
     private val clock: () -> Long = { System.currentTimeMillis() },
 ) : ProviderGateway {
+
+    init {
+        require(catalogPageSize == null || catalogPageSize in 1..HardenedProviderTransport.MAX_APPROVED_PAGE_SIZE) {
+            "catalogPageSize must be between 1 and ${HardenedProviderTransport.MAX_APPROVED_PAGE_SIZE}."
+        }
+    }
 
     private val transport = HardenedProviderTransport(
         credentialVault = credentialVault,
@@ -68,7 +81,13 @@ class AnthropicClaudeGateway(
                 val detail = buildString {
                     append("Authenticated Anthropic GET /models succeeded in ")
                     append(latency)
-                    append(" ms.")
+                    append(" ms")
+                    if (outcome.pagesFetched > 1) {
+                        append(" across ")
+                        append(outcome.pagesFetched)
+                        append(" pages")
+                    }
+                    append('.')
                     if (outcome.warnings.isNotEmpty()) {
                         append(' ')
                         append(outcome.warnings.joinToString(" "))
@@ -175,30 +194,108 @@ class AnthropicClaudeGateway(
             is HardenedProviderTransport.EndpointPrep.Ready -> prep
         }
 
-        val url = ProviderHttpClientFactory.buildEndpointUrl(
+        val baseModelsUrl = ProviderHttpClientFactory.buildEndpointUrl(
             normalizedBaseUrl = prepared.normalizedBaseUrl,
             resourcePath = "/models",
             defaultVersionPrefix = "/v1",
         )
+        val initialParams = catalogPageSize?.let {
+            listOf(ApprovedQueryParam.ANTHROPIC_LIMIT to it.toString())
+        }.orEmpty()
 
         return when (
-            val outcome = transport.getJsonWithRetry(
+            val outcome = transport.getPaginatedJson(
                 profile = profile,
                 prepared = prepared,
-                url = url,
-                maxBytes = responseLimits.maxModelCatalogBytes,
+                baseResourceUrl = baseModelsUrl,
+                allowedQueryParams = ALLOWED_CATALOG_QUERY_PARAMS,
+                initialQueryParams = initialParams,
                 label = "Anthropic model catalogue",
                 extraHeaders = ANTHROPIC_HEADERS,
                 mapHttpError = ::mapHttpFailure,
+                parsePage = ::parseModelsPage,
+                nextCursor = ::resolveNextCursor,
+                cursorToQueryParams = { afterId ->
+                    buildList {
+                        catalogPageSize?.let { add(ApprovedQueryParam.ANTHROPIC_LIMIT to it.toString()) }
+                        add(ApprovedQueryParam.ANTHROPIC_AFTER_ID to afterId)
+                    }
+                },
+                collectItems = { page, itemsById ->
+                    collectModelsFromPage(profile, page, itemsById)
+                },
             )
         ) {
-            is HardenedProviderTransport.TransportJsonOutcome.Failed -> ModelsOutcome.Failed(outcome.failure)
-            is HardenedProviderTransport.TransportJsonOutcome.Success -> {
-                when (val parsed = parseModelsPayload(profile, outcome.body)) {
-                    is ModelsOutcome.Success -> parsed.copy(warnings = prepared.warnings)
-                    else -> parsed
+            is PaginatedOutcome.Failed -> ModelsOutcome.Failed(outcome.failure)
+            is PaginatedOutcome.Success -> ModelsOutcome.Success(
+                models = outcome.items,
+                pagesFetched = outcome.pagesFetched,
+                warnings = outcome.warnings,
+            )
+        }
+    }
+
+    private fun parseModelsPage(bodyText: String): PageParseResult<AnthropicModelsResponse> {
+        val parsed = runCatching {
+            ProviderWireJson.decodeFromString(AnthropicModelsResponse.serializer(), bodyText)
+        }.getOrElse {
+            return PageParseResult.Failed(
+                GatewayFailure.MalformedResponse(
+                    "Anthropic /models response was not valid JSON.",
+                ),
+            )
+        }
+        if (parsed.data == null) {
+            return PageParseResult.Failed(
+                GatewayFailure.MalformedResponse(
+                    "Anthropic /models response is missing the required \"data\" array.",
+                ),
+            )
+        }
+        return PageParseResult.Success(parsed)
+    }
+
+    private fun collectModelsFromPage(
+        profile: ProviderConnectionProfile,
+        page: AnthropicModelsResponse,
+        itemsById: MutableMap<String, ModelDescriptor>,
+    ) {
+        for (item in page.data.orEmpty()) {
+            if (item == null) continue
+            val id = item.id?.trim()?.takeIf { it.isNotEmpty() } ?: continue
+            if (!EndpointValidator.isSafeModelPathSegment(id)) continue
+            itemsById.putIfAbsent(
+                id,
+                ModelDescriptor(
+                    id = id,
+                    displayName = item.displayName?.trim()?.takeIf { it.isNotEmpty() } ?: id,
+                    sourceConnectionId = profile.id,
+                    sourceConnectionName = profile.displayName,
+                    ownedBy = "Anthropic",
+                    category = DiscoveryCategory.CLOUD,
+                    contextWindowTokens = null,
+                    supportsStreaming = true,
+                    supportsTools = false,
+                ),
+            )
+        }
+    }
+
+    private fun resolveNextCursor(page: AnthropicModelsResponse): PaginationNext {
+        return when (page.hasMore) {
+            true -> {
+                val lastId = page.lastId
+                when {
+                    lastId == null || lastId.isEmpty() -> PaginationNext.Malformed(
+                        "Anthropic /models response set has_more=true without a last_id cursor.",
+                    )
+                    !HardenedProviderTransport.isValidPaginationCursor(lastId) -> PaginationNext.Malformed(
+                        "Anthropic /models response returned an invalid last_id pagination cursor.",
+                    )
+                    else -> PaginationNext.Cursor(lastId)
                 }
             }
+            false, null -> PaginationNext.Done
         }
     }
 
@@ -244,45 +341,6 @@ class AnthropicClaudeGateway(
             temperature = request.temperature?.takeIf { it.isFinite() },
         )
         return ProviderWireJson.encodeToString(AnthropicMessageRequestDto.serializer(), dto)
-    }
-
-    private fun parseModelsPayload(
-        profile: ProviderConnectionProfile,
-        bodyText: String,
-    ): ModelsOutcome {
-        val parsed = runCatching {
-            ProviderWireJson.decodeFromString(AnthropicModelsResponse.serializer(), bodyText)
-        }.getOrElse {
-            return ModelsOutcome.Failed(
-                GatewayFailure.MalformedResponse(
-                    "Anthropic /models response was not valid JSON.",
-                ),
-            )
-        }
-
-        val rawItems = parsed.data
-            ?: return ModelsOutcome.Failed(
-                GatewayFailure.MalformedResponse(
-                    "Anthropic /models response is missing the required \"data\" array.",
-                ),
-            )
-
-        val models = rawItems.mapNotNull { item ->
-            val id = item.id?.trim()?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
-            ModelDescriptor(
-                id = id,
-                displayName = item.displayName?.trim()?.takeIf { it.isNotEmpty() } ?: id,
-                sourceConnectionId = profile.id,
-                sourceConnectionName = profile.displayName,
-                ownedBy = "Anthropic",
-                category = DiscoveryCategory.CLOUD,
-                contextWindowTokens = null,
-                supportsStreaming = true,
-                supportsTools = false,
-            )
-        }.distinctBy { it.id }
-
-        return ModelsOutcome.Success(models = models, warnings = emptyList())
     }
 
     private fun parseNonStreamingMessage(rawBody: String): GatewayChatResponse {
@@ -359,6 +417,7 @@ class AnthropicClaudeGateway(
     private sealed interface ModelsOutcome {
         data class Success(
             val models: List<ModelDescriptor>,
+            val pagesFetched: Int,
             val warnings: List<String>,
         ) : ModelsOutcome
 
@@ -370,5 +429,9 @@ class AnthropicClaudeGateway(
         const val ANTHROPIC_VERSION = "2023-06-01"
         const val DEFAULT_MAX_TOKENS = 4096
         private val ANTHROPIC_HEADERS = mapOf("anthropic-version" to ANTHROPIC_VERSION)
+        private val ALLOWED_CATALOG_QUERY_PARAMS = setOf(
+            ApprovedQueryParam.ANTHROPIC_AFTER_ID,
+            ApprovedQueryParam.ANTHROPIC_LIMIT,
+        )
     }
 }

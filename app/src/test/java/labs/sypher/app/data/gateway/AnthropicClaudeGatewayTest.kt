@@ -32,8 +32,10 @@ import labs.sypher.app.domain.model.ProviderDescriptor
 import labs.sypher.app.domain.model.ProviderKind
 import okhttp3.Dns
 import okhttp3.OkHttpClient
+import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
 import okio.Buffer
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -496,5 +498,296 @@ class AnthropicClaudeGatewayTest {
         assertTrue(result is GatewayProbeResult.Failed)
         assertTrue((result as GatewayProbeResult.Failed).failure is GatewayFailure.CredentialUnavailable)
         assertEquals(0, server.requestCount)
+    }
+
+    @Test
+    fun `paginates multiple claude pages using after_id and terminates cleanly on has_more false`() = runBlocking {
+        fakeVault.storeCredential("claude-1", "sk-ant-page-key".toCharArray())
+
+        // 1. Default pagination without configured limit query param
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """{"data":[{"id":"claude-1","display_name":"Claude 1"},{"id":"claude-2","display_name":"Claude 2"}],"has_more":true,"first_id":"claude-1","last_id":"claude-2"}""",
+            ),
+        )
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """{"data":[{"id":"claude-3","display_name":"Claude 3"}],"has_more":true,"first_id":"claude-3","last_id":"claude-3"}""",
+            ),
+        )
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """{"data":[{"id":"claude-4","display_name":"Claude 4"}],"has_more":false,"first_id":"claude-4","last_id":"claude-4"}""",
+            ),
+        )
+
+        val verified = gateway.probeConnection(testProfile()) as GatewayProbeResult.Verified
+        assertEquals(
+            listOf("claude-1", "claude-2", "claude-3", "claude-4"),
+            verified.models.map { it.id },
+        )
+        assertTrue(verified.detail.contains("across 3 pages"))
+        assertEquals(3, server.requestCount)
+
+        val req1 = server.takeRequest()
+        val req2 = server.takeRequest()
+        val req3 = server.takeRequest()
+        assertEquals("/v1/models", req1.path)
+        assertEquals("/v1/models?after_id=claude-2", req2.path)
+        assertEquals("/v1/models?after_id=claude-3", req3.path)
+        for (req in listOf(req1, req2, req3)) {
+            assertEquals("sk-ant-page-key", req.getHeader("x-api-key"))
+            assertEquals(AnthropicClaudeGateway.ANTHROPIC_VERSION, req.getHeader("anthropic-version"))
+            assertFalse(req.path!!.contains("key="))
+        }
+
+        // 2. Explicit catalogPageSize sends official limit param alongside after_id
+        val pagedGateway = AnthropicClaudeGateway(
+            descriptor = testDescriptor,
+            credentialVault = fakeVault,
+            clientFactory = ProviderHttpClientFactory(
+                baseClient = OkHttpClient.Builder()
+                    .connectTimeout(2, TimeUnit.SECONDS)
+                    .readTimeout(2, TimeUnit.SECONDS)
+                    .followRedirects(false)
+                    .followSslRedirects(false)
+                    .build(),
+            ),
+            catalogPageSize = 2,
+        )
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """{"data":[{"id":"claude-a"}],"has_more":true,"last_id":"cur-a"}""",
+            ),
+        )
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """{"data":[{"id":"claude-b"}],"has_more":false,"last_id":"cur-b"}""",
+            ),
+        )
+        val pagedCatalog = pagedGateway.fetchCatalog(testProfile()) as ModelCatalogState.Ready
+        assertEquals(listOf("claude-a", "claude-b"), pagedCatalog.models.map { it.id })
+        assertEquals("/v1/models?limit=2", server.takeRequest().path)
+        assertEquals("/v1/models?limit=2&after_id=cur-a", server.takeRequest().path)
+    }
+
+    @Test
+    fun `prevents duplicate claude model ids and skips malformed or incomplete entries`() = runBlocking {
+        fakeVault.storeCredential("claude-1", "sk-ant-dedup".toCharArray())
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """
+                {
+                  "data": [
+                    null,
+                    {"id": null, "display_name": "Missing Id"},
+                    {"id": "   ", "display_name": "Blank Id"},
+                    {"id": "../evil-path", "display_name": "Unsafe Path"},
+                    {"id": "claude-1", "display_name": "Claude First"},
+                    {"id": "claude-1", "display_name": "Claude Intra-Page Duplicate"}
+                  ],
+                  "has_more": true,
+                  "last_id": "cursor-next"
+                }
+                """.trimIndent(),
+            ),
+        )
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """
+                {
+                  "data": [
+                    {"id": "claude-1", "display_name": "Claude Cross-Page Duplicate"},
+                    {"id": "claude-2", "display_name": "  "}
+                  ],
+                  "has_more": false
+                }
+                """.trimIndent(),
+            ),
+        )
+
+        val catalog = gateway.fetchCatalog(testProfile()) as ModelCatalogState.Ready
+        assertEquals(2, catalog.models.size)
+        assertEquals("claude-1", catalog.models[0].id)
+        assertEquals("Claude First", catalog.models[0].displayName)
+        assertEquals("claude-2", catalog.models[1].id)
+        assertEquals("claude-2", catalog.models[1].displayName)
+    }
+
+    @Test
+    fun `rejects malformed anthropic pagination responses and repeating cursors`() = runBlocking {
+        fakeVault.storeCredential("claude-1", "sk-ant-malformed".toCharArray())
+
+        // 1. has_more=true without last_id
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """{"data":[{"id":"claude-1"}],"has_more":true}""",
+            ),
+        )
+        val missingLastId = gateway.probeConnection(testProfile()) as GatewayProbeResult.Failed
+        assertTrue(missingLastId.failure is GatewayFailure.MalformedResponse)
+
+        // 2. has_more=true with blank last_id
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """{"data":[{"id":"claude-1"}],"has_more":true,"last_id":"   "}""",
+            ),
+        )
+        val blankLastId = gateway.probeConnection(testProfile()) as GatewayProbeResult.Failed
+        assertTrue(blankLastId.failure is GatewayFailure.MalformedResponse)
+
+        // 3. Repeating last_id cursor cycle
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """{"data":[{"id":"claude-1"}],"has_more":true,"last_id":"stuck-cursor"}""",
+            ),
+        )
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """{"data":[{"id":"claude-2"}],"has_more":true,"last_id":"stuck-cursor"}""",
+            ),
+        )
+        val cycleCountBefore = server.requestCount
+        val repeatingCursor = gateway.probeConnection(testProfile()) as GatewayProbeResult.Failed
+        assertTrue(repeatingCursor.failure is GatewayFailure.MalformedResponse)
+        assertEquals(2, server.requestCount - cycleCountBefore)
+
+        // 4. Malformed JSON on page 2 fails entire pagination rather than returning partial catalog
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """{"data":[{"id":"claude-1"}],"has_more":true,"last_id":"p2"}""",
+            ),
+        )
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody("""{"missing_data":true}"""),
+        )
+        val page2Malformed = gateway.fetchCatalog(testProfile())
+        assertTrue(page2Malformed is ModelCatalogState.Error)
+    }
+
+    @Test
+    fun `enforces anthropic page limit total response size limit and mid-pagination redirect blocking`() = runBlocking {
+        fakeVault.storeCredential("claude-1", "sk-ant-limits".toCharArray())
+
+        // 1. Bounded page count limit (maxModelCatalogPages = 2)
+        val pageLimitedGateway = AnthropicClaudeGateway(
+            descriptor = testDescriptor,
+            credentialVault = fakeVault,
+            clientFactory = ProviderHttpClientFactory(
+                baseClient = OkHttpClient.Builder()
+                    .connectTimeout(2, TimeUnit.SECONDS)
+                    .readTimeout(2, TimeUnit.SECONDS)
+                    .followRedirects(false)
+                    .followSslRedirects(false)
+                    .build(),
+            ),
+            responseLimits = GatewayResponseLimits(maxModelCatalogPages = 2),
+        )
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """{"data":[{"id":"c-1"}],"has_more":true,"last_id":"c-1"}""",
+            ),
+        )
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """{"data":[{"id":"c-2"}],"has_more":true,"last_id":"c-2"}""",
+            ),
+        )
+        val beforePageLimit = server.requestCount
+        val pageCapResult = pageLimitedGateway.probeConnection(testProfile()) as GatewayProbeResult.Failed
+        assertTrue(pageCapResult.failure is GatewayFailure.ResponseTooLarge)
+        assertEquals(2, server.requestCount - beforePageLimit)
+
+        // 2. Bounded total response-size limit across pages (per-page fits under maxModelCatalogBytes, sum exceeds total)
+        val totalSizeGateway = AnthropicClaudeGateway(
+            descriptor = testDescriptor,
+            credentialVault = fakeVault,
+            clientFactory = ProviderHttpClientFactory(
+                baseClient = OkHttpClient.Builder()
+                    .connectTimeout(2, TimeUnit.SECONDS)
+                    .readTimeout(2, TimeUnit.SECONDS)
+                    .followRedirects(false)
+                    .followSslRedirects(false)
+                    .build(),
+            ),
+            responseLimits = GatewayResponseLimits(
+                maxModelCatalogBytes = 500L,
+                maxModelCatalogTotalBytes = 140L,
+            ),
+        )
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """{"data":[{"id":"claude-page-1-model"}],"has_more":true,"last_id":"p1"}""",
+            ),
+        )
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """{"data":[{"id":"claude-page-2-model-exceeding-cumulative-cap"}],"has_more":false}""",
+            ),
+        )
+        val totalCapResult = totalSizeGateway.probeConnection(testProfile()) as GatewayProbeResult.Failed
+        assertTrue(totalCapResult.failure is GatewayFailure.ResponseTooLarge)
+        assertEquals(140L, (totalCapResult.failure as GatewayFailure.ResponseTooLarge).maxBytes)
+
+        // 3. Redirect blocked on page 2 without leaking x-api-key
+        val targetServer = MockWebServer()
+        targetServer.start()
+        try {
+            server.enqueue(
+                MockResponse().setResponseCode(200).setBody(
+                    """{"data":[{"id":"claude-1"}],"has_more":true,"last_id":"p2-redir"}""",
+                ),
+            )
+            server.enqueue(
+                MockResponse()
+                    .setResponseCode(302)
+                    .addHeader("Location", targetServer.url("/v1/models").toString()),
+            )
+            val redirResult = gateway.probeConnection(testProfile()) as GatewayProbeResult.Failed
+            assertTrue(redirResult.failure is GatewayFailure.SecurityBlocked)
+            assertEquals(0, targetServer.requestCount)
+        } finally {
+            targetServer.shutdown()
+        }
+    }
+
+    @Test
+    fun `cancellation during anthropic pagination aborts in-flight page immediately`() = runBlocking {
+        fakeVault.storeCredential("claude-cancel", "sk-ant-cancel".toCharArray())
+        val page2Started = CompletableDeferred<Unit>()
+        val cancelServer = MockWebServer()
+        cancelServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                return if (request.path == "/v1/models") {
+                    MockResponse().setResponseCode(200).setBody(
+                        """{"data":[{"id":"claude-1"}],"has_more":true,"last_id":"cur-2"}""",
+                    )
+                } else {
+                    page2Started.complete(Unit)
+                    MockResponse()
+                        .setResponseCode(200)
+                        .setBody("""{"data":[{"id":"${"m".repeat(4096)}"}],"has_more":false}""")
+                        .throttleBody(8, 250, TimeUnit.MILLISECONDS)
+                }
+            }
+        }
+        cancelServer.start()
+        try {
+            val profile = testProfile(
+                id = "claude-cancel",
+                baseUrl = cancelServer.url("/").toString().trimEnd('/'),
+            )
+            val job = launch(Dispatchers.IO) {
+                gateway.fetchCatalog(profile)
+            }
+            withTimeout(10_000) {
+                page2Started.await()
+                job.cancelAndJoin()
+            }
+            assertTrue(job.isCancelled)
+            assertEquals(2, cancelServer.requestCount)
+        } finally {
+            cancelServer.shutdown()
+        }
     }
 }

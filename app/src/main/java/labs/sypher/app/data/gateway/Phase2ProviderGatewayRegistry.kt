@@ -29,6 +29,8 @@ class Phase2ProviderGatewayRegistry(
     credentialVault: CredentialVault,
     clientFactory: ProviderHttpClientFactory = ProviderHttpClientFactory(),
     responseLimits: GatewayResponseLimits = GatewayResponseLimits(),
+    anthropicCatalogPageSize: Int? = DEFAULT_CATALOG_PAGE_SIZE,
+    geminiCatalogPageSize: Int? = DEFAULT_CATALOG_PAGE_SIZE,
 ) : ProviderGatewayRegistry {
 
     private val openAiCompatibleDescriptor = ProviderDescriptor(
@@ -123,6 +125,7 @@ class Phase2ProviderGatewayRegistry(
         credentialVault = credentialVault,
         clientFactory = clientFactory,
         responseLimits = responseLimits,
+        catalogPageSize = anthropicCatalogPageSize,
     )
 
     private val geminiGateway = GoogleGeminiGateway(
@@ -130,6 +133,7 @@ class Phase2ProviderGatewayRegistry(
         credentialVault = credentialVault,
         clientFactory = clientFactory,
         responseLimits = responseLimits,
+        catalogPageSize = geminiCatalogPageSize,
     )
 
     private val unavailableLocalGateway = object : ProviderGateway {
@@ -208,6 +212,8 @@ class Phase2ProviderGatewayRegistry(
         gatewaysByKind.getValue(kind)
 
     companion object {
+        const val DEFAULT_CATALOG_PAGE_SIZE = 100
+
         fun defaultPlannedSources(): List<PlannedCatalogSource> = listOf(
             PlannedCatalogSource(
                 id = "src-anthropic",

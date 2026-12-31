@@ -45,6 +45,7 @@ import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
@@ -355,6 +356,101 @@ class Phase3MultiProviderIntegrationTest {
             assertEquals(38, geminiReply.totalTokens)
         } finally {
             jobs.forEach { it.cancel() }
+        }
+    }
+
+    @Test
+    fun `registry multi-page discovery paginates deduplicates and filters capabilities end to end`() = runBlocking {
+        val discoverVm = DiscoverViewModel(catalogRepo, prefsRepo)
+        val collectJob = launch(start = CoroutineStart.UNDISPATCHED) {
+            discoverVm.uiState.collect {}
+        }
+        try {
+            val claudeSave = connectionRepo.saveConnection(
+                draft = ProviderConnectionDraft(
+                    displayName = "Claude Paged",
+                    kind = ProviderKind.ANTHROPIC_CLAUDE,
+                    baseUrl = claudeServer.url("/").toString(),
+                    authScheme = AuthScheme.CUSTOM_HEADER_KEYSTORE,
+                    customHeaderName = "x-api-key",
+                ),
+                apiKey = "sk-ant-paged-e2e".toCharArray(),
+            ) as ConnectionMutationResult.Saved
+
+            val geminiSave = connectionRepo.saveConnection(
+                draft = ProviderConnectionDraft(
+                    displayName = "Gemini Paged",
+                    kind = ProviderKind.GOOGLE_GEMINI,
+                    baseUrl = geminiServer.url("/").toString(),
+                    authScheme = AuthScheme.CUSTOM_HEADER_KEYSTORE,
+                    customHeaderName = "x-goog-api-key",
+                ),
+                apiKey = "AIzaPagedE2E123".toCharArray(),
+            ) as ConnectionMutationResult.Saved
+
+            claudeServer.enqueue(
+                MockResponse().setResponseCode(200).setBody(
+                    """{"data":[{"id":"claude-page-1"}],"has_more":true,"last_id":"cur-1"}""",
+                ),
+            )
+            claudeServer.enqueue(
+                MockResponse().setResponseCode(200).setBody(
+                    """{"data":[{"id":"claude-page-1"},{"id":"claude-page-2"}],"has_more":false}""",
+                ),
+            )
+
+            geminiServer.enqueue(
+                MockResponse().setResponseCode(200).setBody(
+                    """
+                    {
+                      "models": [
+                        {"name": "models/gemini-missing-caps"},
+                        {"name": "models/gemini-empty-caps", "supportedGenerationMethods": []},
+                        {"name": "models/gemini-page-1", "supportedGenerationMethods": ["generateContent"]}
+                      ],
+                      "nextPageToken": "gem-tok-2"
+                    }
+                    """.trimIndent(),
+                ),
+            )
+            geminiServer.enqueue(
+                MockResponse().setResponseCode(200).setBody(
+                    """
+                    {
+                      "models": [
+                        {"name": "models/gemini-page-1", "supportedGenerationMethods": ["generateContent"]},
+                        {"name": "models/gemini-page-2", "supportedGenerationMethods": ["generateContent"]}
+                      ]
+                    }
+                    """.trimIndent(),
+                ),
+            )
+
+            connectionRepo.probeConnection(claudeSave.profile.id)
+            connectionRepo.probeConnection(geminiSave.profile.id)
+
+            val readyCatalog = withTimeout(10_000) {
+                discoverVm.uiState.first {
+                    val cat = it.catalogState as? ModelCatalogState.Ready
+                    cat != null && cat.models.size == 4
+                }.catalogState as ModelCatalogState.Ready
+            }
+
+            assertEquals(
+                listOf("claude-page-1", "claude-page-2", "gemini-page-1", "gemini-page-2"),
+                readyCatalog.models.map { it.id },
+            )
+            assertEquals("/v1/models?limit=100", claudeServer.takeRequest().path)
+            assertEquals("/v1/models?limit=100&after_id=cur-1", claudeServer.takeRequest().path)
+
+            val gReq1 = geminiServer.takeRequest()
+            val gReq2 = geminiServer.takeRequest()
+            assertEquals("/v1beta/models?pageSize=100", gReq1.path)
+            assertEquals("/v1beta/models?pageSize=100&pageToken=gem-tok-2", gReq2.path)
+            assertFalse(gReq1.path!!.contains("key="))
+            assertFalse(gReq2.path!!.contains("key="))
+        } finally {
+            collectJob.cancel()
         }
     }
 }

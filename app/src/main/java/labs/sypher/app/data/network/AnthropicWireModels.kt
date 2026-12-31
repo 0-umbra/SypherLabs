@@ -9,8 +9,10 @@ import okio.BufferedSource
 
 @Serializable
 internal data class AnthropicModelsResponse(
-    val data: List<AnthropicModelItem>? = null,
+    val data: List<AnthropicModelItem?>? = null,
     @SerialName("has_more") val hasMore: Boolean? = null,
+    @SerialName("first_id") val firstId: String? = null,
+    @SerialName("last_id") val lastId: String? = null,
 )
 
 @Serializable

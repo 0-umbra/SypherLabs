@@ -13,6 +13,10 @@ import labs.sypher.app.data.network.GeminiModelsResponse
 import labs.sypher.app.data.network.GeminiPartDto
 import labs.sypher.app.data.network.GeminiSseParser
 import labs.sypher.app.data.network.HardenedProviderTransport
+import labs.sypher.app.data.network.HardenedProviderTransport.ApprovedQueryParam
+import labs.sypher.app.data.network.HardenedProviderTransport.PageParseResult
+import labs.sypher.app.data.network.HardenedProviderTransport.PaginatedOutcome
+import labs.sypher.app.data.network.HardenedProviderTransport.PaginationNext
 import labs.sypher.app.data.network.ProviderHttpClientFactory
 import labs.sypher.app.data.network.ProviderWireJson
 import labs.sypher.app.domain.gateway.CredentialVault
@@ -31,8 +35,9 @@ import labs.sypher.app.domain.model.ProviderConnectionProfile
 import labs.sypher.app.domain.model.ProviderDescriptor
 
 /**
- * Native Google Gemini GenerateContent API gateway (`/v1beta/models`,
- * `/v1beta/models/{model}:generateContent`, and `:streamGenerateContent?alt=sse`).
+ * Native Google Gemini GenerateContent API gateway (`/v1beta/models` with `pageToken`/
+ * `pageSize` pagination, `/v1beta/models/{model}:generateContent`, and
+ * `:streamGenerateContent?alt=sse`).
  *
  * Authenticates exclusively via Keystore-protected request headers (`x-goog-api-key`
  * or `Authorization: Bearer`) — never places credentials in URL query strings.
@@ -43,8 +48,15 @@ class GoogleGeminiGateway(
     clientFactory: ProviderHttpClientFactory = ProviderHttpClientFactory(),
     private val responseLimits: GatewayResponseLimits = GatewayResponseLimits(),
     ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val catalogPageSize: Int? = null,
     private val clock: () -> Long = { System.currentTimeMillis() },
 ) : ProviderGateway {
+
+    init {
+        require(catalogPageSize == null || catalogPageSize in 1..HardenedProviderTransport.MAX_APPROVED_PAGE_SIZE) {
+            "catalogPageSize must be between 1 and ${HardenedProviderTransport.MAX_APPROVED_PAGE_SIZE}."
+        }
+    }
 
     private val transport = HardenedProviderTransport(
         credentialVault = credentialVault,
@@ -72,7 +84,13 @@ class GoogleGeminiGateway(
                 val detail = buildString {
                     append("Authenticated Gemini GET /models succeeded in ")
                     append(latency)
-                    append(" ms.")
+                    append(" ms")
+                    if (outcome.pagesFetched > 1) {
+                        append(" across ")
+                        append(outcome.pagesFetched)
+                        append(" pages")
+                    }
+                    append('.')
                     if (outcome.warnings.isNotEmpty()) {
                         append(' ')
                         append(outcome.warnings.joinToString(" "))
@@ -126,8 +144,9 @@ class GoogleGeminiGateway(
                 )
                 Result.success(
                     HardenedProviderTransport.PreparedStreamTarget(
-                        url = "$baseStreamUrl?alt=sse",
-                        allowedQuery = "alt=sse",
+                        url = baseStreamUrl,
+                        approvedQueryParams = listOf(ApprovedQueryParam.GEMINI_ALT to "sse"),
+                        allowedQueryParams = ALLOWED_STREAM_QUERY_PARAMS,
                     ),
                 )
             },
@@ -188,29 +207,112 @@ class GoogleGeminiGateway(
             is HardenedProviderTransport.EndpointPrep.Ready -> prep
         }
 
-        val url = ProviderHttpClientFactory.buildEndpointUrl(
+        val baseModelsUrl = ProviderHttpClientFactory.buildEndpointUrl(
             normalizedBaseUrl = prepared.normalizedBaseUrl,
             resourcePath = "/models",
             defaultVersionPrefix = "/v1beta",
         )
+        val initialParams = catalogPageSize?.let {
+            listOf(ApprovedQueryParam.GEMINI_PAGE_SIZE to it.toString())
+        }.orEmpty()
 
         return when (
-            val outcome = transport.getJsonWithRetry(
+            val outcome = transport.getPaginatedJson(
                 profile = profile,
                 prepared = prepared,
-                url = url,
-                maxBytes = responseLimits.maxModelCatalogBytes,
+                baseResourceUrl = baseModelsUrl,
+                allowedQueryParams = ALLOWED_CATALOG_QUERY_PARAMS,
+                initialQueryParams = initialParams,
                 label = "Gemini model catalogue",
                 mapHttpError = ::mapHttpFailure,
+                parsePage = ::parseModelsPage,
+                nextCursor = ::resolveNextCursor,
+                cursorToQueryParams = { pageToken ->
+                    buildList {
+                        catalogPageSize?.let { add(ApprovedQueryParam.GEMINI_PAGE_SIZE to it.toString()) }
+                        add(ApprovedQueryParam.GEMINI_PAGE_TOKEN to pageToken)
+                    }
+                },
+                collectItems = { page, itemsById ->
+                    collectModelsFromPage(profile, page, itemsById)
+                },
             )
         ) {
-            is HardenedProviderTransport.TransportJsonOutcome.Failed -> ModelsOutcome.Failed(outcome.failure)
-            is HardenedProviderTransport.TransportJsonOutcome.Success -> {
-                when (val parsed = parseModelsPayload(profile, outcome.body)) {
-                    is ModelsOutcome.Success -> parsed.copy(warnings = prepared.warnings)
-                    else -> parsed
-                }
+            is PaginatedOutcome.Failed -> ModelsOutcome.Failed(outcome.failure)
+            is PaginatedOutcome.Success -> ModelsOutcome.Success(
+                models = outcome.items,
+                pagesFetched = outcome.pagesFetched,
+                warnings = outcome.warnings,
+            )
+        }
+    }
+
+    private fun parseModelsPage(bodyText: String): PageParseResult<GeminiModelsResponse> {
+        val parsed = runCatching {
+            ProviderWireJson.decodeFromString(GeminiModelsResponse.serializer(), bodyText)
+        }.getOrElse {
+            return PageParseResult.Failed(
+                GatewayFailure.MalformedResponse(
+                    "Gemini /models response was not valid JSON.",
+                ),
+            )
+        }
+        if (parsed.models == null) {
+            return PageParseResult.Failed(
+                GatewayFailure.MalformedResponse(
+                    "Gemini /models response is missing the required \"models\" array.",
+                ),
+            )
+        }
+        if (parsed.pageSize != null && parsed.pageSize <= 0) {
+            return PageParseResult.Failed(
+                GatewayFailure.MalformedResponse(
+                    "Gemini /models response returned an invalid non-positive pageSize.",
+                ),
+            )
+        }
+        return PageParseResult.Success(parsed)
+    }
+
+    private fun collectModelsFromPage(
+        profile: ProviderConnectionProfile,
+        page: GeminiModelsResponse,
+        itemsById: MutableMap<String, ModelDescriptor>,
+    ) {
+        for (item in page.models.orEmpty()) {
+            if (item == null) continue
+            val methods = item.supportedGenerationMethods
+            // Strictly require explicit "generateContent" capability — never accept missing or empty metadata.
+            if (methods.isNullOrEmpty() || "generateContent" !in methods) {
+                continue
             }
+            val rawName = item.name ?: continue
+            val cleanId = normalizeAndValidateModelId(rawName) ?: continue
+            itemsById.putIfAbsent(
+                cleanId,
+                ModelDescriptor(
+                    id = cleanId,
+                    displayName = item.displayName?.trim()?.takeIf { it.isNotEmpty() } ?: cleanId,
+                    sourceConnectionId = profile.id,
+                    sourceConnectionName = profile.displayName,
+                    ownedBy = "Google",
+                    category = DiscoveryCategory.CLOUD,
+                    contextWindowTokens = item.inputTokenLimit?.takeIf { it > 0 },
+                    supportsStreaming = true,
+                    supportsTools = false,
+                ),
+            )
+        }
+    }
+
+    private fun resolveNextCursor(page: GeminiModelsResponse): PaginationNext {
+        val token = page.nextPageToken
+        return when {
+            token == null || token.isEmpty() -> PaginationNext.Done
+            !HardenedProviderTransport.isValidPaginationCursor(token) -> PaginationNext.Malformed(
+                "Gemini /models response returned an invalid nextPageToken.",
+            )
+            else -> PaginationNext.Cursor(token)
         }
     }
 
@@ -268,50 +370,6 @@ class GoogleGeminiGateway(
             generationConfig = config,
         )
         return ProviderWireJson.encodeToString(GeminiGenerateContentRequestDto.serializer(), dto)
-    }
-
-    private fun parseModelsPayload(
-        profile: ProviderConnectionProfile,
-        bodyText: String,
-    ): ModelsOutcome {
-        val parsed = runCatching {
-            ProviderWireJson.decodeFromString(GeminiModelsResponse.serializer(), bodyText)
-        }.getOrElse {
-            return ModelsOutcome.Failed(
-                GatewayFailure.MalformedResponse(
-                    "Gemini /models response was not valid JSON.",
-                ),
-            )
-        }
-
-        val rawItems = parsed.models
-            ?: return ModelsOutcome.Failed(
-                GatewayFailure.MalformedResponse(
-                    "Gemini /models response is missing the required \"models\" array.",
-                ),
-            )
-
-        val models = rawItems.mapNotNull { item ->
-            val methods = item.supportedGenerationMethods
-            if (!methods.isNullOrEmpty() && "generateContent" !in methods) {
-                return@mapNotNull null
-            }
-            val rawName = item.name ?: return@mapNotNull null
-            val cleanId = normalizeAndValidateModelId(rawName) ?: return@mapNotNull null
-            ModelDescriptor(
-                id = cleanId,
-                displayName = item.displayName?.trim()?.takeIf { it.isNotEmpty() } ?: cleanId,
-                sourceConnectionId = profile.id,
-                sourceConnectionName = profile.displayName,
-                ownedBy = "Google",
-                category = DiscoveryCategory.CLOUD,
-                contextWindowTokens = item.inputTokenLimit,
-                supportsStreaming = true,
-                supportsTools = false,
-            )
-        }.distinctBy { it.id }
-
-        return ModelsOutcome.Success(models = models, warnings = emptyList())
     }
 
     private fun parseNonStreamingResponse(rawBody: String): GatewayChatResponse {
@@ -397,10 +455,21 @@ class GoogleGeminiGateway(
     private sealed interface ModelsOutcome {
         data class Success(
             val models: List<ModelDescriptor>,
+            val pagesFetched: Int,
             val warnings: List<String>,
         ) : ModelsOutcome
 
         data class ValidationError(val errors: List<String>) : ModelsOutcome
         data class Failed(val failure: GatewayFailure) : ModelsOutcome
+    }
+
+    companion object {
+        private val ALLOWED_CATALOG_QUERY_PARAMS = setOf(
+            ApprovedQueryParam.GEMINI_PAGE_TOKEN,
+            ApprovedQueryParam.GEMINI_PAGE_SIZE,
+        )
+        private val ALLOWED_STREAM_QUERY_PARAMS = setOf(
+            ApprovedQueryParam.GEMINI_ALT,
+        )
     }
 }

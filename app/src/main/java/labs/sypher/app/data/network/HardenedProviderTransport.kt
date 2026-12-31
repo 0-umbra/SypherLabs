@@ -26,6 +26,7 @@ import labs.sypher.app.domain.model.ProviderConnectionProfile
 import labs.sypher.app.domain.model.ProviderKind
 import okhttp3.Call
 import okhttp3.Callback
+import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
@@ -45,8 +46,9 @@ import kotlin.coroutines.resumeWithException
 /**
  * Shared hardened HTTP/SSE execution layer for provider gateways.
  * Enforces endpoint validation, Keystore credential header injection & buffer wiping,
- * scheme/host/port pinning, redirect blocking, SSRF DNS pinning, bounded body reads,
- * and cooperative coroutine socket cancellation without duplicating transport code across providers.
+ * scheme/host/port pinning, strict query-parameter allowlisting, redirect blocking,
+ * SSRF DNS pinning, bounded single-page and paginated body reads, and cooperative
+ * coroutine socket cancellation without duplicating transport code across providers.
  */
 internal class HardenedProviderTransport(
     private val credentialVault: CredentialVault,
@@ -122,6 +124,8 @@ internal class HardenedProviderTransport(
         maxBytes: Long,
         label: String,
         extraHeaders: Map<String, String> = emptyMap(),
+        approvedQueryParams: List<Pair<ApprovedQueryParam, String>> = emptyList(),
+        allowedQueryParams: Set<ApprovedQueryParam> = emptySet(),
         mapHttpError: (statusCode: Int, rawBody: String?, retryAfterHeader: String?) -> GatewayFailure,
     ): TransportJsonOutcome = withContext(ioDispatcher) {
         val httpRequest = when (
@@ -132,6 +136,8 @@ internal class HardenedProviderTransport(
                 methodPostJson = null,
                 acceptHeader = "application/json",
                 extraHeaders = extraHeaders,
+                approvedQueryParams = approvedQueryParams,
+                allowedQueryParams = allowedQueryParams,
             )
         ) {
             is RequestBuildOutcome.Failed -> return@withContext TransportJsonOutcome.Failed(built.failure)
@@ -208,7 +214,10 @@ internal class HardenedProviderTransport(
                                 GatewayFailure.MalformedResponse("Provider returned an empty $label response."),
                             )
                         } else {
-                            TransportJsonOutcome.Success(bounded.text)
+                            TransportJsonOutcome.Success(
+                                body = bounded.text,
+                                byteCount = bounded.byteCount,
+                            )
                         }
                     }
                 }
@@ -236,6 +245,132 @@ internal class HardenedProviderTransport(
         TransportJsonOutcome.Failed(
             lastFailure ?: GatewayFailure.Network("Failed to reach provider $label endpoint."),
         )
+    }
+
+    suspend fun <Page, Item> getPaginatedJson(
+        profile: ProviderConnectionProfile,
+        prepared: EndpointPrep.Ready,
+        baseResourceUrl: String,
+        allowedQueryParams: Set<ApprovedQueryParam>,
+        initialQueryParams: List<Pair<ApprovedQueryParam, String>> = emptyList(),
+        label: String,
+        extraHeaders: Map<String, String> = emptyMap(),
+        mapHttpError: (statusCode: Int, rawBody: String?, retryAfterHeader: String?) -> GatewayFailure,
+        parsePage: (String) -> PageParseResult<Page>,
+        nextCursor: (Page) -> PaginationNext,
+        cursorToQueryParams: (String) -> List<Pair<ApprovedQueryParam, String>>,
+        collectItems: (Page, MutableMap<String, Item>) -> Unit,
+    ): PaginatedOutcome<Item> {
+        val itemsById = LinkedHashMap<String, Item>()
+        val seenCursors = HashSet<String>()
+        var currentQueryParams = initialQueryParams
+        var cumulativeBytes = 0L
+        var pageCount = 0
+
+        while (true) {
+            currentCoroutineContext().ensureActive()
+
+            val remainingTotalBytes = responseLimits.maxModelCatalogTotalBytes - cumulativeBytes
+            if (remainingTotalBytes <= 0L) {
+                return PaginatedOutcome.Failed(
+                    GatewayFailure.ResponseTooLarge(
+                        maxBytes = responseLimits.maxModelCatalogTotalBytes,
+                        userMessage = "$label total paginated response exceeded the ${responseLimits.maxModelCatalogTotalBytes}-byte safety limit.",
+                    ),
+                )
+            }
+
+            val perPageLimit = minOf(responseLimits.maxModelCatalogBytes, remainingTotalBytes)
+            val totalCapIsTighter = remainingTotalBytes < responseLimits.maxModelCatalogBytes
+
+            val outcome = getJsonWithRetry(
+                profile = profile,
+                prepared = prepared,
+                url = baseResourceUrl,
+                maxBytes = perPageLimit,
+                label = label,
+                extraHeaders = extraHeaders,
+                approvedQueryParams = currentQueryParams,
+                allowedQueryParams = allowedQueryParams,
+                mapHttpError = mapHttpError,
+            )
+
+            when (outcome) {
+                is TransportJsonOutcome.Failed -> {
+                    val failure = outcome.failure
+                    if (failure is GatewayFailure.ResponseTooLarge && totalCapIsTighter) {
+                        return PaginatedOutcome.Failed(
+                            GatewayFailure.ResponseTooLarge(
+                                maxBytes = responseLimits.maxModelCatalogTotalBytes,
+                                userMessage = "$label total paginated response exceeded the ${responseLimits.maxModelCatalogTotalBytes}-byte safety limit.",
+                            ),
+                        )
+                    }
+                    return PaginatedOutcome.Failed(failure)
+                }
+                is TransportJsonOutcome.Success -> {
+                    cumulativeBytes += outcome.byteCount
+                    pageCount++
+                    if (cumulativeBytes > responseLimits.maxModelCatalogTotalBytes) {
+                        return PaginatedOutcome.Failed(
+                            GatewayFailure.ResponseTooLarge(
+                                maxBytes = responseLimits.maxModelCatalogTotalBytes,
+                                userMessage = "$label total paginated response exceeded the ${responseLimits.maxModelCatalogTotalBytes}-byte safety limit.",
+                            ),
+                        )
+                    }
+
+                    val parsedPage = when (val pageResult = parsePage(outcome.body)) {
+                        is PageParseResult.Failed -> return PaginatedOutcome.Failed(pageResult.failure)
+                        is PageParseResult.Success -> pageResult.page
+                    }
+
+                    collectItems(parsedPage, itemsById)
+
+                    when (val next = nextCursor(parsedPage)) {
+                        PaginationNext.Done -> {
+                            return PaginatedOutcome.Success(
+                                items = itemsById.values.toList(),
+                                pagesFetched = pageCount,
+                                totalBytes = cumulativeBytes,
+                                warnings = prepared.warnings,
+                            )
+                        }
+                        is PaginationNext.Malformed -> {
+                            return PaginatedOutcome.Failed(
+                                GatewayFailure.MalformedResponse(next.reason),
+                            )
+                        }
+                        is PaginationNext.Cursor -> {
+                            if (!seenCursors.add(next.token)) {
+                                return PaginatedOutcome.Failed(
+                                    GatewayFailure.MalformedResponse(
+                                        "$label pagination returned a repeating cursor token.",
+                                    ),
+                                )
+                            }
+                            if (pageCount >= responseLimits.maxModelCatalogPages) {
+                                return PaginatedOutcome.Failed(
+                                    GatewayFailure.ResponseTooLarge(
+                                        maxBytes = null,
+                                        userMessage = "$label pagination exceeded the ${responseLimits.maxModelCatalogPages}-page safety limit.",
+                                    ),
+                                )
+                            }
+                            if (cumulativeBytes >= responseLimits.maxModelCatalogTotalBytes) {
+                                return PaginatedOutcome.Failed(
+                                    GatewayFailure.ResponseTooLarge(
+                                        maxBytes = responseLimits.maxModelCatalogTotalBytes,
+                                        userMessage = "$label total paginated response exceeded the ${responseLimits.maxModelCatalogTotalBytes}-byte safety limit.",
+                                    ),
+                                )
+                            }
+                            currentQueryParams = cursorToQueryParams(next.token)
+                        }
+                    }
+                }
+            }
+        }
     }
 
     suspend fun postJson(
@@ -319,7 +454,10 @@ internal class HardenedProviderTransport(
                         userMessage = bounded.reason,
                     ),
                 )
-                is BoundedBodyRead.Content -> TransportJsonOutcome.Success(bounded.text)
+                is BoundedBodyRead.Content -> TransportJsonOutcome.Success(
+                    body = bounded.text,
+                    byteCount = bounded.byteCount,
+                )
             }
         } catch (cancelled: CancellationException) {
             call.cancel()
@@ -381,7 +519,8 @@ internal class HardenedProviderTransport(
                 methodPostJson = payloadJson,
                 acceptHeader = "text/event-stream, application/json",
                 extraHeaders = extraHeaders,
-                allowedQuery = target.allowedQuery,
+                approvedQueryParams = target.approvedQueryParams,
+                allowedQueryParams = target.allowedQueryParams,
             )
         ) {
             is RequestBuildOutcome.Failed -> {
@@ -521,6 +660,97 @@ internal class HardenedProviderTransport(
         }
     }.flowOn(ioDispatcher)
 
+    internal fun buildApprovedHttpUrl(
+        prepared: EndpointPrep.Ready,
+        baseUrl: String,
+        approvedQueryParams: List<Pair<ApprovedQueryParam, String>>,
+        allowedQueryParams: Set<ApprovedQueryParam>,
+    ): ApprovedUrlOutcome {
+        val parsedBaseUrl = baseUrl.toHttpUrlOrNull()
+            ?: return ApprovedUrlOutcome.Blocked(
+                GatewayFailure.SecurityBlocked(
+                    "Target endpoint URL could not be safely parsed.",
+                ),
+            )
+
+        val baseHost = parsedBaseUrl.host.removeSurrounding("[", "]")
+        if (!parsedBaseUrl.scheme.equals(prepared.scheme, ignoreCase = true) ||
+            !baseHost.equals(prepared.host, ignoreCase = true) ||
+            parsedBaseUrl.port != prepared.port ||
+            parsedBaseUrl.username.isNotEmpty() ||
+            parsedBaseUrl.password.isNotEmpty() ||
+            parsedBaseUrl.query != null ||
+            parsedBaseUrl.querySize > 0 ||
+            parsedBaseUrl.fragment != null
+        ) {
+            return ApprovedUrlOutcome.Blocked(
+                GatewayFailure.SecurityBlocked(
+                    "Target URL failed scheme, host, port, or query-free base URL verification.",
+                ),
+            )
+        }
+
+        if (approvedQueryParams.isEmpty()) {
+            return ApprovedUrlOutcome.Valid(parsedBaseUrl)
+        }
+
+        val seenParams = HashSet<ApprovedQueryParam>()
+        val urlBuilder = parsedBaseUrl.newBuilder()
+        for ((param, value) in approvedQueryParams) {
+            if (param !in allowedQueryParams) {
+                return ApprovedUrlOutcome.Blocked(
+                    GatewayFailure.SecurityBlocked(
+                        "Query parameter \"${param.wireName}\" is not approved for this provider endpoint.",
+                    ),
+                )
+            }
+            if (!seenParams.add(param)) {
+                return ApprovedUrlOutcome.Blocked(
+                    GatewayFailure.SecurityBlocked(
+                        "Duplicate query parameter \"${param.wireName}\" is blocked.",
+                    ),
+                )
+            }
+            if (!isValidQueryParamValue(param, value)) {
+                return ApprovedUrlOutcome.Blocked(
+                    GatewayFailure.SecurityBlocked(
+                        "Query parameter \"${param.wireName}\" contains an invalid value.",
+                    ),
+                )
+            }
+            urlBuilder.addQueryParameter(param.wireName, value)
+        }
+
+        val finalUrl = urlBuilder.build()
+        val finalHost = finalUrl.host.removeSurrounding("[", "]")
+        val expectedWireNames = approvedQueryParams.map { it.first.wireName }.toSet()
+        if (!finalUrl.scheme.equals(prepared.scheme, ignoreCase = true) ||
+            !finalHost.equals(prepared.host, ignoreCase = true) ||
+            finalUrl.port != prepared.port ||
+            finalUrl.username.isNotEmpty() ||
+            finalUrl.password.isNotEmpty() ||
+            finalUrl.fragment != null ||
+            finalUrl.queryParameterNames != expectedWireNames
+        ) {
+            return ApprovedUrlOutcome.Blocked(
+                GatewayFailure.SecurityBlocked(
+                    "Constructed target URL failed post-build security pinning checks.",
+                ),
+            )
+        }
+        for ((param, value) in approvedQueryParams) {
+            if (finalUrl.queryParameterValues(param.wireName) != listOf(value)) {
+                return ApprovedUrlOutcome.Blocked(
+                    GatewayFailure.SecurityBlocked(
+                        "Constructed query parameter \"${param.wireName}\" failed integrity verification.",
+                    ),
+                )
+            }
+        }
+
+        return ApprovedUrlOutcome.Valid(finalUrl)
+    }
+
     private suspend fun buildRequest(
         profile: ProviderConnectionProfile,
         prepared: EndpointPrep.Ready,
@@ -528,33 +758,23 @@ internal class HardenedProviderTransport(
         methodPostJson: String?,
         acceptHeader: String,
         extraHeaders: Map<String, String>,
-        allowedQuery: String? = null,
+        approvedQueryParams: List<Pair<ApprovedQueryParam, String>> = emptyList(),
+        allowedQueryParams: Set<ApprovedQueryParam> = emptySet(),
     ): RequestBuildOutcome {
-        val parsedHttpUrl = url.toHttpUrlOrNull()
-            ?: return RequestBuildOutcome.Failed(
-                GatewayFailure.SecurityBlocked(
-                    "Target endpoint URL could not be safely parsed.",
-                ),
+        val finalUrl = when (
+            val urlOutcome = buildApprovedHttpUrl(
+                prepared = prepared,
+                baseUrl = url,
+                approvedQueryParams = approvedQueryParams,
+                allowedQueryParams = allowedQueryParams,
             )
-
-        val builtHost = parsedHttpUrl.host.removeSurrounding("[", "]")
-        if (!parsedHttpUrl.scheme.equals(prepared.scheme, ignoreCase = true) ||
-            !builtHost.equals(prepared.host, ignoreCase = true) ||
-            parsedHttpUrl.port != prepared.port ||
-            parsedHttpUrl.username.isNotEmpty() ||
-            parsedHttpUrl.password.isNotEmpty() ||
-            parsedHttpUrl.query != allowedQuery ||
-            parsedHttpUrl.fragment != null
         ) {
-            return RequestBuildOutcome.Failed(
-                GatewayFailure.SecurityBlocked(
-                    "Target URL does not match configured endpoint scheme, host, or port.",
-                ),
-            )
+            is ApprovedUrlOutcome.Blocked -> return RequestBuildOutcome.Failed(urlOutcome.failure)
+            is ApprovedUrlOutcome.Valid -> urlOutcome.url
         }
 
         val builder = Request.Builder()
-            .url(parsedHttpUrl)
+            .url(finalUrl)
             .header("Accept", acceptHeader)
 
         extraHeaders.forEach { (name, value) ->
@@ -637,6 +857,19 @@ internal class HardenedProviderTransport(
         }
     }
 
+    private fun isValidQueryParamValue(param: ApprovedQueryParam, value: String): Boolean {
+        if (!isValidPaginationCursor(value)) return false
+        return when (param) {
+            ApprovedQueryParam.ANTHROPIC_LIMIT,
+            ApprovedQueryParam.GEMINI_PAGE_SIZE,
+            -> value.all { it in '0'..'9' } && (value.toIntOrNull() ?: 0) in 1..MAX_APPROVED_PAGE_SIZE
+            ApprovedQueryParam.GEMINI_ALT -> value == "sse"
+            ApprovedQueryParam.ANTHROPIC_AFTER_ID,
+            ApprovedQueryParam.GEMINI_PAGE_TOKEN,
+            -> true
+        }
+    }
+
     private fun isValidHeaderValueChars(chars: CharArray): Boolean {
         if (chars.isEmpty()) return false
         for (c in chars) {
@@ -696,7 +929,10 @@ internal class HardenedProviderTransport(
                     )
                 }
             }
-            return BoundedBodyRead.Content(buffer.readUtf8())
+            return BoundedBodyRead.Content(
+                text = buffer.readUtf8(),
+                byteCount = totalRead,
+            )
         } finally {
             buffer.clear()
         }
@@ -747,6 +983,14 @@ internal class HardenedProviderTransport(
             )
         }
 
+    enum class ApprovedQueryParam(val wireName: String) {
+        ANTHROPIC_AFTER_ID("after_id"),
+        ANTHROPIC_LIMIT("limit"),
+        GEMINI_PAGE_TOKEN("pageToken"),
+        GEMINI_PAGE_SIZE("pageSize"),
+        GEMINI_ALT("alt"),
+    }
+
     sealed interface EndpointPrep {
         data class Ready(
             val normalizedBaseUrl: String,
@@ -764,12 +1008,44 @@ internal class HardenedProviderTransport(
 
     data class PreparedStreamTarget(
         val url: String,
-        val allowedQuery: String? = null,
+        val approvedQueryParams: List<Pair<ApprovedQueryParam, String>> = emptyList(),
+        val allowedQueryParams: Set<ApprovedQueryParam> = emptySet(),
     )
 
     sealed interface TransportJsonOutcome {
-        data class Success(val body: String) : TransportJsonOutcome
+        data class Success(
+            val body: String,
+            val byteCount: Long,
+        ) : TransportJsonOutcome
+
         data class Failed(val failure: GatewayFailure) : TransportJsonOutcome
+    }
+
+    sealed interface PageParseResult<out Page> {
+        data class Success<Page>(val page: Page) : PageParseResult<Page>
+        data class Failed(val failure: GatewayFailure) : PageParseResult<Nothing>
+    }
+
+    sealed interface PaginationNext {
+        data object Done : PaginationNext
+        data class Cursor(val token: String) : PaginationNext
+        data class Malformed(val reason: String) : PaginationNext
+    }
+
+    sealed interface PaginatedOutcome<out Item> {
+        data class Success<Item>(
+            val items: List<Item>,
+            val pagesFetched: Int,
+            val totalBytes: Long,
+            val warnings: List<String>,
+        ) : PaginatedOutcome<Item>
+
+        data class Failed(val failure: GatewayFailure) : PaginatedOutcome<Nothing>
+    }
+
+    internal sealed interface ApprovedUrlOutcome {
+        data class Valid(val url: HttpUrl) : ApprovedUrlOutcome
+        data class Blocked(val failure: GatewayFailure.SecurityBlocked) : ApprovedUrlOutcome
     }
 
     private sealed interface RequestBuildOutcome {
@@ -778,7 +1054,11 @@ internal class HardenedProviderTransport(
     }
 
     private sealed interface BoundedBodyRead {
-        data class Content(val text: String) : BoundedBodyRead
+        data class Content(
+            val text: String,
+            val byteCount: Long,
+        ) : BoundedBodyRead
+
         data class TooLarge(val reason: String) : BoundedBodyRead
     }
 
@@ -787,9 +1067,17 @@ internal class HardenedProviderTransport(
         data class TooLarge(val failure: GatewayFailure.ResponseTooLarge) : BoundedErrorRead
     }
 
-    private companion object {
+    companion object {
         val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         val BEARER_PREFIX = "Bearer ".toCharArray()
         const val READ_CHUNK_BYTES = 8192L
+        const val MAX_QUERY_PARAM_VALUE_LENGTH = 2048
+        const val MAX_APPROVED_PAGE_SIZE = 1000
+
+        fun isValidPaginationCursor(cursor: String): Boolean {
+            if (cursor.isEmpty() || cursor.length > MAX_QUERY_PARAM_VALUE_LENGTH) return false
+            if (cursor != cursor.trim() || cursor.isBlank()) return false
+            return cursor.none { it.isISOControl() }
+        }
     }
 }

@@ -9,7 +9,9 @@ import okio.BufferedSource
 
 @Serializable
 internal data class GeminiModelsResponse(
-    val models: List<GeminiModelItem>? = null,
+    val models: List<GeminiModelItem?>? = null,
+    val nextPageToken: String? = null,
+    val pageSize: Int? = null,
 )
 
 @Serializable

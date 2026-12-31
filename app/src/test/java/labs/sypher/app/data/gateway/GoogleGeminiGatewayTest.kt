@@ -26,13 +26,16 @@ import labs.sypher.app.domain.model.GatewayFailure
 import labs.sypher.app.domain.model.GatewayMessageRole
 import labs.sypher.app.domain.model.GatewayProbeResult
 import labs.sypher.app.domain.model.GatewayStreamEvent
+import labs.sypher.app.domain.model.ModelCatalogState
 import labs.sypher.app.domain.model.ProviderConnectionProfile
 import labs.sypher.app.domain.model.ProviderDescriptor
 import labs.sypher.app.domain.model.ProviderKind
 import okhttp3.Dns
 import okhttp3.OkHttpClient
+import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
 import okio.Buffer
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -492,5 +495,409 @@ class GoogleGeminiGatewayTest {
         }
         assertTrue(collected.any { it is GatewayStreamEvent.Delta })
         assertFalse(collected.any { it is GatewayStreamEvent.Completed })
+    }
+
+    @Test
+    fun `paginates multiple gemini pages using pageToken and pageSize and terminates cleanly`() = runBlocking {
+        fakeVault.storeCredential("gemini-1", "AIzaSyPagination123".toCharArray())
+
+        // 1. Default multi-page pagination with pageToken and empty-string termination
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """
+                {
+                  "models": [
+                    {
+                      "name": "models/gemini-2.5-pro",
+                      "displayName": "Gemini 2.5 Pro",
+                      "supportedGenerationMethods": ["generateContent"]
+                    }
+                  ],
+                  "nextPageToken": "tok/2+a=="
+                }
+                """.trimIndent(),
+            ),
+        )
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """
+                {
+                  "models": [
+                    {
+                      "name": "models/gemini-2.5-flash",
+                      "displayName": "Gemini 2.5 Flash",
+                      "supportedGenerationMethods": ["generateContent"]
+                    }
+                  ],
+                  "nextPageToken": ""
+                }
+                """.trimIndent(),
+            ),
+        )
+
+        val verified = gateway.probeConnection(testProfile()) as GatewayProbeResult.Verified
+        assertEquals(listOf("gemini-2.5-pro", "gemini-2.5-flash"), verified.models.map { it.id })
+        assertTrue(verified.detail.contains("across 2 pages"))
+        assertEquals(2, server.requestCount)
+
+        val req1 = server.takeRequest()
+        val req2 = server.takeRequest()
+        assertEquals("/v1beta/models", req1.path)
+        assertEquals("/v1beta/models?pageToken=tok%2F2%2Ba%3D%3D", req2.path)
+        assertEquals("AIzaSyPagination123", req1.getHeader("x-goog-api-key"))
+        assertEquals("AIzaSyPagination123", req2.getHeader("x-goog-api-key"))
+        assertFalse(req1.path!!.contains("key="))
+        assertFalse(req2.path!!.contains("key="))
+
+        // 2. Explicit catalogPageSize sends pageSize on all pages even when filtered results < pageSize
+        val pagedGateway = GoogleGeminiGateway(
+            descriptor = testDescriptor,
+            credentialVault = fakeVault,
+            clientFactory = ProviderHttpClientFactory(
+                baseClient = OkHttpClient.Builder()
+                    .connectTimeout(2, TimeUnit.SECONDS)
+                    .readTimeout(2, TimeUnit.SECONDS)
+                    .followRedirects(false)
+                    .followSslRedirects(false)
+                    .build(),
+            ),
+            catalogPageSize = 2,
+        )
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """
+                {
+                  "models": [
+                    {"name": "models/text-embedding-004", "supportedGenerationMethods": ["embedContent"]},
+                    {"name": "models/gemini-a", "supportedGenerationMethods": ["generateContent"]}
+                  ],
+                  "nextPageToken": "page-2-token"
+                }
+                """.trimIndent(),
+            ),
+        )
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """
+                {
+                  "models": [
+                    {"name": "models/gemini-b", "supportedGenerationMethods": ["generateContent"]}
+                  ]
+                }
+                """.trimIndent(),
+            ),
+        )
+
+        val pagedCatalog = pagedGateway.fetchCatalog(testProfile()) as ModelCatalogState.Ready
+        assertEquals(listOf("gemini-a", "gemini-b"), pagedCatalog.models.map { it.id })
+        assertEquals("/v1beta/models?pageSize=2", server.takeRequest().path)
+        assertEquals("/v1beta/models?pageSize=2&pageToken=page-2-token", server.takeRequest().path)
+    }
+
+    @Test
+    fun `strictly filters gemini models requiring generateContent and rejects missing empty or incomplete entries`() = runBlocking {
+        fakeVault.storeCredential("gemini-1", "AIzaSyFilter123".toCharArray())
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """
+                {
+                  "models": [
+                    null,
+                    {
+                      "name": "models/gemini-missing-capabilities",
+                      "displayName": "Missing Capabilities"
+                    },
+                    {
+                      "name": "models/gemini-empty-capabilities",
+                      "displayName": "Empty Capabilities",
+                      "supportedGenerationMethods": []
+                    },
+                    {
+                      "name": "models/gemini-blank-capabilities",
+                      "supportedGenerationMethods": ["", "   "]
+                    },
+                    {
+                      "name": "models/text-embedding-004",
+                      "supportedGenerationMethods": ["embedContent", "countTokens"]
+                    },
+                    {
+                      "name": "models/",
+                      "supportedGenerationMethods": ["generateContent"]
+                    },
+                    {
+                      "name": "models/../traversal",
+                      "supportedGenerationMethods": ["generateContent"]
+                    },
+                    {
+                      "name": "models/bad?key=leak",
+                      "supportedGenerationMethods": ["generateContent"]
+                    },
+                    {
+                      "name": "models/gemini-2.5-flash",
+                      "displayName": "Gemini 2.5 Flash",
+                      "inputTokenLimit": 1048576,
+                      "supportedGenerationMethods": ["generateContent", "countTokens"]
+                    },
+                    {
+                      "name": "models/gemini-2.0-flash",
+                      "displayName": "   ",
+                      "inputTokenLimit": -100,
+                      "supportedGenerationMethods": ["generateContent"]
+                    }
+                  ]
+                }
+                """.trimIndent(),
+            ),
+        )
+
+        val catalog = gateway.fetchCatalog(testProfile()) as ModelCatalogState.Ready
+        assertEquals(2, catalog.models.size)
+        assertEquals("gemini-2.5-flash", catalog.models[0].id)
+        assertEquals(1048576, catalog.models[0].contextWindowTokens)
+        assertEquals("gemini-2.0-flash", catalog.models[1].id)
+        assertEquals("gemini-2.0-flash", catalog.models[1].displayName)
+        assertNull(catalog.models[1].contextWindowTokens)
+
+        // When only missing/empty capability entries exist, catalog must report Empty (never Ready)
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """
+                {
+                  "models": [
+                    {"name": "models/gemini-no-caps"},
+                    {"name": "models/gemini-empty-caps", "supportedGenerationMethods": []}
+                  ]
+                }
+                """.trimIndent(),
+            ),
+        )
+        val emptyCatalog = gateway.fetchCatalog(testProfile())
+        assertTrue(emptyCatalog is ModelCatalogState.Empty)
+    }
+
+    @Test
+    fun `prevents duplicate gemini model ids across and within pages`() = runBlocking {
+        fakeVault.storeCredential("gemini-1", "AIzaSyDedup123".toCharArray())
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """
+                {
+                  "models": [
+                    {
+                      "name": "models/gemini-2.5-flash",
+                      "displayName": "First Flash",
+                      "supportedGenerationMethods": ["generateContent"]
+                    },
+                    {
+                      "name": "gemini-2.5-flash",
+                      "displayName": "Duplicate Without Prefix",
+                      "supportedGenerationMethods": ["generateContent"]
+                    }
+                  ],
+                  "nextPageToken": "p2"
+                }
+                """.trimIndent(),
+            ),
+        )
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """
+                {
+                  "models": [
+                    {
+                      "name": "models/gemini-2.5-flash",
+                      "displayName": "Cross-Page Duplicate",
+                      "supportedGenerationMethods": ["generateContent"]
+                    },
+                    {
+                      "name": "models/gemini-2.5-pro",
+                      "displayName": "Gemini 2.5 Pro",
+                      "supportedGenerationMethods": ["generateContent"]
+                    }
+                  ]
+                }
+                """.trimIndent(),
+            ),
+        )
+
+        val catalog = gateway.fetchCatalog(testProfile()) as ModelCatalogState.Ready
+        assertEquals(listOf("gemini-2.5-flash", "gemini-2.5-pro"), catalog.models.map { it.id })
+        assertEquals("First Flash", catalog.models[0].displayName)
+    }
+
+    @Test
+    fun `rejects malformed gemini pagination responses and repeating nextPageToken cycles`() = runBlocking {
+        fakeVault.storeCredential("gemini-1", "AIzaSyBadPage123".toCharArray())
+
+        // 1. Whitespace-only nextPageToken
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """{"models":[{"name":"models/gemini-2.5-flash","supportedGenerationMethods":["generateContent"]}],"nextPageToken":"   "}""",
+            ),
+        )
+        assertTrue((gateway.probeConnection(testProfile()) as GatewayProbeResult.Failed).failure is GatewayFailure.MalformedResponse)
+
+        // 2. Control characters in nextPageToken
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """{"models":[{"name":"models/gemini-2.5-flash","supportedGenerationMethods":["generateContent"]}],"nextPageToken":"bad\ntok"}""",
+            ),
+        )
+        assertTrue((gateway.probeConnection(testProfile()) as GatewayProbeResult.Failed).failure is GatewayFailure.MalformedResponse)
+
+        // 3. Invalid non-positive pageSize field in response
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """{"models":[{"name":"models/gemini-2.5-flash","supportedGenerationMethods":["generateContent"]}],"pageSize":0}""",
+            ),
+        )
+        assertTrue((gateway.probeConnection(testProfile()) as GatewayProbeResult.Failed).failure is GatewayFailure.MalformedResponse)
+
+        // 4. Repeating nextPageToken cycle
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """{"models":[{"name":"models/gemini-1","supportedGenerationMethods":["generateContent"]}],"nextPageToken":"loop-tok"}""",
+            ),
+        )
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """{"models":[{"name":"models/gemini-2","supportedGenerationMethods":["generateContent"]}],"nextPageToken":"loop-tok"}""",
+            ),
+        )
+        val countBeforeCycle = server.requestCount
+        assertTrue((gateway.probeConnection(testProfile()) as GatewayProbeResult.Failed).failure is GatewayFailure.MalformedResponse)
+        assertEquals(2, server.requestCount - countBeforeCycle)
+
+        // 5. Missing models array on page 2 fails entire pagination
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """{"models":[{"name":"models/gemini-1","supportedGenerationMethods":["generateContent"]}],"nextPageToken":"p2"}""",
+            ),
+        )
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody("""{"nextPageToken":null}"""),
+        )
+        assertTrue(gateway.fetchCatalog(testProfile()) is ModelCatalogState.Error)
+    }
+
+    @Test
+    fun `enforces gemini page limit total response size limit mid-pagination redirects and cancellation`() = runBlocking {
+        fakeVault.storeCredential("gemini-1", "AIzaSyBounds123".toCharArray())
+
+        // 1. Bounded page limit (maxModelCatalogPages = 2)
+        val pageLimitedGateway = GoogleGeminiGateway(
+            descriptor = testDescriptor,
+            credentialVault = fakeVault,
+            clientFactory = ProviderHttpClientFactory(
+                baseClient = OkHttpClient.Builder()
+                    .connectTimeout(2, TimeUnit.SECONDS)
+                    .readTimeout(2, TimeUnit.SECONDS)
+                    .followRedirects(false)
+                    .followSslRedirects(false)
+                    .build(),
+            ),
+            responseLimits = GatewayResponseLimits(maxModelCatalogPages = 2),
+        )
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """{"models":[{"name":"models/g-1","supportedGenerationMethods":["generateContent"]}],"nextPageToken":"t1"}""",
+            ),
+        )
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """{"models":[{"name":"models/g-2","supportedGenerationMethods":["generateContent"]}],"nextPageToken":"t2"}""",
+            ),
+        )
+        val countBeforeLimit = server.requestCount
+        val pageCapResult = pageLimitedGateway.probeConnection(testProfile()) as GatewayProbeResult.Failed
+        assertTrue(pageCapResult.failure is GatewayFailure.ResponseTooLarge)
+        assertEquals(2, server.requestCount - countBeforeLimit)
+
+        // 2. Bounded total response-size limit across pages
+        val totalSizeGateway = GoogleGeminiGateway(
+            descriptor = testDescriptor,
+            credentialVault = fakeVault,
+            clientFactory = ProviderHttpClientFactory(
+                baseClient = OkHttpClient.Builder()
+                    .connectTimeout(2, TimeUnit.SECONDS)
+                    .readTimeout(2, TimeUnit.SECONDS)
+                    .followRedirects(false)
+                    .followSslRedirects(false)
+                    .build(),
+            ),
+            responseLimits = GatewayResponseLimits(
+                maxModelCatalogBytes = 500L,
+                maxModelCatalogTotalBytes = 190L,
+            ),
+        )
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """{"models":[{"name":"models/g-p1","supportedGenerationMethods":["generateContent"]}],"nextPageToken":"p2"}""",
+            ),
+        )
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """{"models":[{"name":"models/g-p2-exceeding-total-byte-cap","supportedGenerationMethods":["generateContent"]}]}""",
+            ),
+        )
+        val totalCapResult = totalSizeGateway.probeConnection(testProfile()) as GatewayProbeResult.Failed
+        assertTrue(totalCapResult.failure is GatewayFailure.ResponseTooLarge)
+        assertEquals(190L, (totalCapResult.failure as GatewayFailure.ResponseTooLarge).maxBytes)
+
+        // 3. Redirect blocked on page 2 without leaking x-goog-api-key
+        val targetServer = MockWebServer()
+        targetServer.start()
+        try {
+            server.enqueue(
+                MockResponse().setResponseCode(200).setBody(
+                    """{"models":[{"name":"models/g-1","supportedGenerationMethods":["generateContent"]}],"nextPageToken":"redir"}""",
+                ),
+            )
+            server.enqueue(
+                MockResponse()
+                    .setResponseCode(302)
+                    .addHeader("Location", targetServer.url("/v1beta/models").toString()),
+            )
+            val redirResult = gateway.probeConnection(testProfile()) as GatewayProbeResult.Failed
+            assertTrue(redirResult.failure is GatewayFailure.SecurityBlocked)
+            assertEquals(0, targetServer.requestCount)
+        } finally {
+            targetServer.shutdown()
+        }
+
+        // 4. Cooperative coroutine cancellation during page 2 aborts HTTP request immediately
+        val page2Started = CompletableDeferred<Unit>()
+        val cancelServer = MockWebServer()
+        cancelServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                return if (request.path == "/v1beta/models") {
+                    MockResponse().setResponseCode(200).setBody(
+                        """{"models":[{"name":"models/g-1","supportedGenerationMethods":["generateContent"]}],"nextPageToken":"t2"}""",
+                    )
+                } else {
+                    page2Started.complete(Unit)
+                    MockResponse()
+                        .setResponseCode(200)
+                        .setBody("""{"models":[{"name":"models/${"x".repeat(4096)}","supportedGenerationMethods":["generateContent"]}]}""")
+                        .throttleBody(8, 250, TimeUnit.MILLISECONDS)
+                }
+            }
+        }
+        cancelServer.start()
+        try {
+            val job = launch(Dispatchers.IO) {
+                gateway.fetchCatalog(
+                    testProfile(baseUrl = cancelServer.url("/").toString().trimEnd('/')),
+                )
+            }
+            withTimeout(10_000) {
+                page2Started.await()
+                job.cancelAndJoin()
+            }
+            assertTrue(job.isCancelled)
+            assertEquals(2, cancelServer.requestCount)
+        } finally {
+            cancelServer.shutdown()
+        }
     }
 }
