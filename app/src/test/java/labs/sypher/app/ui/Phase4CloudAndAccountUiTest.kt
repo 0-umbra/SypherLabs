@@ -6,6 +6,7 @@ import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextInput
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import labs.sypher.app.domain.gateway.CredentialVaultPosture
@@ -312,9 +313,10 @@ class Phase4CloudAndAccountUiTest {
         }
 
         composeRule.onNodeWithText("Sypher Cloud Account").assertIsDisplayed()
-        composeRule.onNodeWithText("Username").performTextInput("alice")
-        composeRule.onNodeWithText("Password").performTextInput("password123")
-        composeRule.onNodeWithText("Sign In to Cloud").performClick()
+        composeRule.onNodeWithText("Username").performScrollTo().performTextInput("alice")
+        composeRule.onNodeWithText("Password").performScrollTo().performTextInput("password123")
+        composeRule.onNodeWithText("Sign In to Cloud").performScrollTo().performClick()
+        composeRule.waitForIdle()
         assertEquals("alice", signedInUser)
     }
 
@@ -371,9 +373,9 @@ class Phase4CloudAndAccountUiTest {
             }
         }
 
-        composeRule.onNodeWithText("Gateway Not Configured").assertIsDisplayed()
-        composeRule.onNodeWithText("Sypher Cloud Gateway URL").assertIsDisplayed()
-        composeRule.onNodeWithText("Create Cloud Account").assertIsNotEnabled()
+        composeRule.onNodeWithText("Gateway Not Configured").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("Sypher Cloud Gateway URL").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("Create Cloud Account").performScrollTo().assertIsNotEnabled()
     }
 
     @Test

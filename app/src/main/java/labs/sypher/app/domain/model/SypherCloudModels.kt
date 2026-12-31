@@ -1,5 +1,10 @@
 package labs.sypher.app.domain.model
 
+enum class CloudAccessMode {
+    GUEST,
+    SIGNED_IN,
+}
+
 data class CloudQuotaStatus(
     val dayUtc: String = "",
     val requestsUsedToday: Int = 0,

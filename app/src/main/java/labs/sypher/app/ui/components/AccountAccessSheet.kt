@@ -13,9 +13,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.Logout
 import androidx.compose.material.icons.outlined.AccountCircle
 import androidx.compose.material.icons.outlined.Cloud
-import androidx.compose.material.icons.outlined.Logout
 import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material.icons.outlined.VisibilityOff
 import androidx.compose.material3.AlertDialog
@@ -165,7 +165,7 @@ fun AccountAccessDialog(
                                     }
                                 }
                             },
-                            icon = Icons.Outlined.Logout,
+                            icon = Icons.AutoMirrored.Outlined.Logout,
                             modifier = Modifier.fillMaxWidth(),
                         )
                     }

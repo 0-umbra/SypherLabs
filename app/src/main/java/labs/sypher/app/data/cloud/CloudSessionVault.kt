@@ -145,10 +145,10 @@ class CloudSessionVault(
         val accessChars = accessToken.toCharArray()
         val refreshChars = refreshToken.toCharArray()
         return try {
-            val accessSealed = credentialVault.sealCredential(ALIAS_ACCESS_TOKEN, accessChars)
-            val refreshSealed = credentialVault.sealCredential(ALIAS_REFRESH_TOKEN, refreshChars)
-            if (accessSealed is CredentialVaultResult.Sealed &&
-                refreshSealed is CredentialVaultResult.Sealed
+            val accessSealed = credentialVault.storeCredential(ALIAS_ACCESS_TOKEN, accessChars)
+            val refreshSealed = credentialVault.storeCredential(ALIAS_REFRESH_TOKEN, refreshChars)
+            if (accessSealed is CredentialVaultResult.Stored &&
+                refreshSealed is CredentialVaultResult.Stored
             ) {
                 val installId = metadataStore.getOrCreateInstallId()
                 metadataStore.saveSession(meta.copy(clientInstallId = installId))
@@ -181,8 +181,8 @@ class CloudSessionVault(
         credentialVault.hasCredential(ALIAS_REFRESH_TOKEN)
 
     suspend fun clearSession() {
-        runCatching { credentialVault.deleteCredential(ALIAS_ACCESS_TOKEN) }
-        runCatching { credentialVault.deleteCredential(ALIAS_REFRESH_TOKEN) }
+        runCatching { credentialVault.revokeCredential(ALIAS_ACCESS_TOKEN) }
+        runCatching { credentialVault.revokeCredential(ALIAS_REFRESH_TOKEN) }
         metadataStore.clearSessionExceptInstallId()
     }
 
