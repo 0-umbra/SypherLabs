@@ -541,7 +541,7 @@ private fun DescriptorCard(descriptor: ProviderDescriptor) {
                 modifier = Modifier.weight(1f),
             )
             StatusPill(
-                text = if (descriptor.isOperationalInCurrentVersion) "Active" else "Phase 4",
+                text = if (descriptor.isOperationalInCurrentVersion) "Active" else "Planned",
                 inverted = descriptor.isOperationalInCurrentVersion,
                 leadingDot = false,
             )

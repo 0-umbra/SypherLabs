@@ -1,0 +1,49 @@
+name: Backend CI
+
+on:
+  push:
+    branches:
+      - develop
+      - 'arena/**'
+      - 'feature/**'
+      - 'feat/**'
+  pull_request:
+    branches:
+      - develop
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  backend-verify:
+    name: Sypher Cloud Gateway Tests & Security Checks
+    runs-on: ubuntu-latest
+
+    defaults:
+      run:
+        working-directory: backend
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Run database migration check (SQLite)
+        env:
+          SQLITE_PATH: /tmp/sypher-ci-migrate.sqlite
+          JWT_SECRET: ci-test-secret-do-not-use-in-production-32chars
+        run: |
+          rm -f "$SQLITE_PATH"
+          npm run migrate
+          rm -f "$SQLITE_PATH"
+
+      - name: Run backend unit and integration tests
+        run: npm test
+
+      - name: Run backend security test suite
+        run: npm run security-check

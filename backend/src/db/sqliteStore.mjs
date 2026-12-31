@@ -1,0 +1,659 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { fileURLToPath } from 'node:url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const MIGRATION_PATH = path.resolve(__dirname, '../../migrations/001_initial_sqlite.sql');
+
+export class SqliteStore {
+  constructor(sqlitePath = ':memory:') {
+    if (sqlitePath !== ':memory:') {
+      fs.mkdirSync(path.dirname(sqlitePath), { recursive: true });
+    }
+    this.db = new DatabaseSync(sqlitePath);
+    this.db.exec('PRAGMA foreign_keys = ON;');
+    this.db.exec('PRAGMA journal_mode = WAL;');
+    this.db.exec('PRAGMA busy_timeout = 5000;');
+  }
+
+  async migrate() {
+    const sql = fs.readFileSync(MIGRATION_PATH, 'utf8');
+    this.db.exec(sql);
+    this.db
+      .prepare(
+        `INSERT OR IGNORE INTO schema_migrations (version, name, applied_at)
+         VALUES (1, '001_initial_sqlite', ?)`,
+      )
+      .run(Date.now());
+  }
+
+  withTransaction(fn) {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const result = fn();
+      this.db.exec('COMMIT');
+      return result;
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {
+        // Ignore rollback failure when transaction already aborted
+      }
+      throw err;
+    }
+  }
+
+  async createUser({ id, username, passwordHash, now }) {
+    const usernameLower = username.toLowerCase();
+    try {
+      this.db
+        .prepare(
+          `INSERT INTO users (id, username, username_lower, password_hash, created_at)
+           VALUES (?, ?, ?, ?, ?)`,
+        )
+        .run(id, username, usernameLower, passwordHash, now);
+      return { conflict: false, user: { id, username, createdAt: now } };
+    } catch (err) {
+      if (String(err?.message ?? '').includes('UNIQUE')) {
+        return { conflict: true };
+      }
+      throw err;
+    }
+  }
+
+  async findUserByUsername(username) {
+    const row = this.db
+      .prepare(
+        `SELECT id, username, password_hash, created_at
+         FROM users WHERE username_lower = ?`,
+      )
+      .get(username.toLowerCase());
+    if (!row) return null;
+    return {
+      id: row.id,
+      username: row.username,
+      passwordHash: row.password_hash,
+      createdAt: Number(row.created_at),
+    };
+  }
+
+  async findUserById(userId) {
+    const row = this.db
+      .prepare(`SELECT id, username, created_at FROM users WHERE id = ?`)
+      .get(userId);
+    if (!row) return null;
+    return {
+      id: row.id,
+      username: row.username,
+      createdAt: Number(row.created_at),
+    };
+  }
+
+  async createGuestAndSession({
+    guestId,
+    installIdHash,
+    sessionId,
+    refreshTokenHash,
+    refreshFamilyId,
+    guestExpiresAt,
+    sessionExpiresAt,
+    now,
+  }) {
+    return this.withTransaction(() => {
+      this.db
+        .prepare(
+          `INSERT INTO guest_sessions (id, install_id_hash, created_at, expires_at, revoked_at)
+           VALUES (?, ?, ?, ?, NULL)`,
+        )
+        .run(guestId, installIdHash, now, guestExpiresAt);
+
+      this.db
+        .prepare(
+          `INSERT INTO auth_sessions
+             (id, subject_type, user_id, guest_id, refresh_token_hash, refresh_family_id, replaced_by_session_id, created_at, expires_at, revoked_at, last_seen_at)
+           VALUES (?, 'guest', NULL, ?, ?, ?, NULL, ?, ?, NULL, ?)`,
+        )
+        .run(sessionId, guestId, refreshTokenHash, refreshFamilyId, now, sessionExpiresAt, now);
+
+      return { guestId, sessionId, refreshFamilyId };
+    });
+  }
+
+  async createUserSession({
+    userId,
+    sessionId,
+    refreshTokenHash,
+    refreshFamilyId,
+    expiresAt,
+    now,
+  }) {
+    this.db
+      .prepare(
+        `INSERT INTO auth_sessions
+           (id, subject_type, user_id, guest_id, refresh_token_hash, refresh_family_id, replaced_by_session_id, created_at, expires_at, revoked_at, last_seen_at)
+         VALUES (?, 'user', ?, NULL, ?, ?, NULL, ?, ?, NULL, ?)`,
+      )
+      .run(sessionId, userId, refreshTokenHash, refreshFamilyId, now, expiresAt, now);
+    return { sessionId, refreshFamilyId };
+  }
+
+  async getSessionById(sessionId) {
+    const row = this.db
+      .prepare(
+        `SELECT s.id, s.subject_type, s.user_id, s.guest_id, s.refresh_family_id,
+                s.created_at, s.expires_at, s.revoked_at, u.username
+         FROM auth_sessions s
+         LEFT JOIN users u ON u.id = s.user_id
+         WHERE s.id = ?`,
+      )
+      .get(sessionId);
+    if (!row) return null;
+    return {
+      id: row.id,
+      subjectType: row.subject_type,
+      userId: row.user_id ?? null,
+      guestId: row.guest_id ?? null,
+      username: row.username ?? null,
+      refreshFamilyId: row.refresh_family_id,
+      createdAt: Number(row.created_at),
+      expiresAt: Number(row.expires_at),
+      revokedAt: row.revoked_at != null ? Number(row.revoked_at) : null,
+    };
+  }
+
+  async rotateRefreshSession({
+    refreshTokenHash,
+    nextSessionId,
+    nextRefreshTokenHash,
+    nextExpiresAt,
+    now,
+  }) {
+    return this.withTransaction(() => {
+      const current = this.db
+        .prepare(
+          `SELECT s.*, u.username
+           FROM auth_sessions s
+           LEFT JOIN users u ON u.id = s.user_id
+           WHERE s.refresh_token_hash = ?`,
+        )
+        .get(refreshTokenHash);
+
+      if (!current) {
+        return { outcome: 'NOT_FOUND' };
+      }
+
+      if (current.revoked_at !== null) {
+        // Refresh token replay detected -> revoke entire token family immediately
+        this.db
+          .prepare(
+            `UPDATE auth_sessions SET revoked_at = ?
+             WHERE refresh_family_id = ? AND revoked_at IS NULL`,
+          )
+          .run(now, current.refresh_family_id);
+        return { outcome: 'REUSE_REVOKED' };
+      }
+
+      if (Number(current.expires_at) <= now) {
+        this.db
+          .prepare(`UPDATE auth_sessions SET revoked_at = ? WHERE id = ?`)
+          .run(now, current.id);
+        return { outcome: 'EXPIRED' };
+      }
+
+      this.db
+        .prepare(
+          `UPDATE auth_sessions
+           SET revoked_at = ?, replaced_by_session_id = ?, last_seen_at = ?
+           WHERE id = ?`,
+        )
+        .run(now, nextSessionId, now, current.id);
+
+      this.db
+        .prepare(
+          `INSERT INTO auth_sessions
+             (id, subject_type, user_id, guest_id, refresh_token_hash, refresh_family_id, replaced_by_session_id, created_at, expires_at, revoked_at, last_seen_at)
+           VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, NULL, ?)`,
+        )
+        .run(
+          nextSessionId,
+          current.subject_type,
+          current.user_id,
+          current.guest_id,
+          nextRefreshTokenHash,
+          current.refresh_family_id,
+          now,
+          nextExpiresAt,
+          now,
+        );
+
+      return {
+        outcome: 'ROTATED',
+        session: {
+          id: nextSessionId,
+          subjectType: current.subject_type,
+          userId: current.user_id ?? null,
+          guestId: current.guest_id ?? null,
+          username: current.username ?? null,
+          refreshFamilyId: current.refresh_family_id,
+        },
+      };
+    });
+  }
+
+  async revokeSessionFamily(familyId, now) {
+    this.db
+      .prepare(
+        `UPDATE auth_sessions SET revoked_at = ?
+         WHERE refresh_family_id = ? AND revoked_at IS NULL`,
+      )
+      .run(now, familyId);
+  }
+
+  async createConversation({ id, userId, title, activeModelId, importBatchId = null, now }) {
+    this.db
+      .prepare(
+        `INSERT INTO conversations (id, user_id, title, active_model_id, import_batch_id, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(id, userId, title, activeModelId ?? null, importBatchId, now, now);
+    return this.getConversationForUser({ conversationId: id, userId });
+  }
+
+  async getConversationForUser({ conversationId, userId }) {
+    const row = this.db
+      .prepare(
+        `SELECT c.id, c.user_id, c.title, c.active_model_id, c.created_at, c.updated_at,
+                (SELECT COUNT(*) FROM messages m WHERE m.conversation_id = c.id) AS message_count,
+                (SELECT m.content FROM messages m WHERE m.conversation_id = c.id ORDER BY m.seq DESC LIMIT 1) AS last_preview
+         FROM conversations c
+         WHERE c.id = ? AND c.user_id = ?`,
+      )
+      .get(conversationId, userId);
+    if (!row) return null;
+    return mapConversationRow(row);
+  }
+
+  async listConversations({ userId, limit = 20, cursorUpdatedAt = null, cursorId = null }) {
+    const safeLimit = Math.min(Math.max(1, limit), 50);
+    const rows =
+      cursorUpdatedAt != null && cursorId != null
+        ? this.db
+            .prepare(
+              `SELECT c.id, c.user_id, c.title, c.active_model_id, c.created_at, c.updated_at,
+                      (SELECT COUNT(*) FROM messages m WHERE m.conversation_id = c.id) AS message_count,
+                      (SELECT m.content FROM messages m WHERE m.conversation_id = c.id ORDER BY m.seq DESC LIMIT 1) AS last_preview
+               FROM conversations c
+               WHERE c.user_id = ? AND (c.updated_at < ? OR (c.updated_at = ? AND c.id < ?))
+               ORDER BY c.updated_at DESC, c.id DESC
+               LIMIT ?`,
+            )
+            .all(userId, cursorUpdatedAt, cursorUpdatedAt, cursorId, safeLimit + 1)
+        : this.db
+            .prepare(
+              `SELECT c.id, c.user_id, c.title, c.active_model_id, c.created_at, c.updated_at,
+                      (SELECT COUNT(*) FROM messages m WHERE m.conversation_id = c.id) AS message_count,
+                      (SELECT m.content FROM messages m WHERE m.conversation_id = c.id ORDER BY m.seq DESC LIMIT 1) AS last_preview
+               FROM conversations c
+               WHERE c.user_id = ?
+               ORDER BY c.updated_at DESC, c.id DESC
+               LIMIT ?`,
+            )
+            .all(userId, safeLimit + 1);
+
+    const hasMore = rows.length > safeLimit;
+    const items = rows.slice(0, safeLimit).map(mapConversationRow);
+    const tail = items[items.length - 1] ?? null;
+    return {
+      conversations: items,
+      hasMore,
+      nextCursor: hasMore && tail ? `${tail.updatedAtEpochMs}:${tail.id}` : null,
+    };
+  }
+
+  async renameConversationForUser({ conversationId, userId, title, now }) {
+    const info = this.db
+      .prepare(
+        `UPDATE conversations SET title = ?, updated_at = ?
+         WHERE id = ? AND user_id = ?`,
+      )
+      .run(title, now, conversationId, userId);
+    if (info.changes === 0) return null;
+    return this.getConversationForUser({ conversationId, userId });
+  }
+
+  async deleteConversationForUser({ conversationId, userId }) {
+    const info = this.db
+      .prepare(`DELETE FROM conversations WHERE id = ? AND user_id = ?`)
+      .run(conversationId, userId);
+    return info.changes > 0;
+  }
+
+  async listMessagesForConversation({ conversationId, userId, limit = 50, beforeSeq = null }) {
+    const conv = await this.getConversationForUser({ conversationId, userId });
+    if (!conv) return null;
+
+    const safeLimit = Math.min(Math.max(1, limit), 100);
+    const rows =
+      beforeSeq != null
+        ? this.db
+            .prepare(
+              `SELECT * FROM messages
+               WHERE conversation_id = ? AND user_id = ? AND seq < ?
+               ORDER BY seq DESC
+               LIMIT ?`,
+            )
+            .all(conversationId, userId, beforeSeq, safeLimit + 1)
+        : this.db
+            .prepare(
+              `SELECT * FROM messages
+               WHERE conversation_id = ? AND user_id = ?
+               ORDER BY seq DESC
+               LIMIT ?`,
+            )
+            .all(conversationId, userId, safeLimit + 1);
+
+    const hasMore = rows.length > safeLimit;
+    const chronological = rows.slice(0, safeLimit).reverse().map(mapMessageRow);
+    const earliestSeq = chronological.length > 0 ? chronological[0].seq : null;
+
+    return {
+      conversation: conv,
+      messages: chronological,
+      hasMore,
+      nextCursor: hasMore && earliestSeq != null ? String(earliestSeq) : null,
+    };
+  }
+
+  async upsertMessages({ conversationId, userId, messages, activeModelId = null, now }) {
+    return this.withTransaction(() => {
+      const conv = this.db
+        .prepare(`SELECT id FROM conversations WHERE id = ? AND user_id = ?`)
+        .get(conversationId, userId);
+      if (!conv) return null;
+
+      const maxRow = this.db
+        .prepare(`SELECT COALESCE(MAX(seq), 0) AS max_seq FROM messages WHERE conversation_id = ?`)
+        .get(conversationId);
+      let nextSeq = Number(maxRow?.max_seq ?? 0) + 1;
+
+      const insertStmt = this.db.prepare(
+        `INSERT INTO messages (
+           id, conversation_id, user_id, client_message_id, seq, role, content, status, status_label,
+           model_id, provider_id, error_detail, retryable, input_tokens, output_tokens, total_tokens, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(conversation_id, client_message_id) DO UPDATE SET
+           content = excluded.content,
+           status = excluded.status,
+           status_label = excluded.status_label,
+           model_id = excluded.model_id,
+           provider_id = excluded.provider_id,
+           error_detail = excluded.error_detail,
+           retryable = excluded.retryable,
+           input_tokens = excluded.input_tokens,
+           output_tokens = excluded.output_tokens,
+           total_tokens = excluded.total_tokens`,
+      );
+
+      for (const msg of messages) {
+        const existing = this.db
+          .prepare(`SELECT seq FROM messages WHERE conversation_id = ? AND client_message_id = ?`)
+          .get(conversationId, msg.clientMessageId);
+        const assignedSeq = existing ? Number(existing.seq) : nextSeq++;
+
+        insertStmt.run(
+          crypto.randomUUID(),
+          conversationId,
+          userId,
+          msg.clientMessageId,
+          assignedSeq,
+          msg.role,
+          msg.content,
+          msg.status,
+          msg.statusLabel,
+          msg.modelId,
+          msg.providerId,
+          msg.errorDetail,
+          msg.retryable ? 1 : 0,
+          msg.inputTokens,
+          msg.outputTokens,
+          msg.totalTokens,
+          msg.createdAt,
+        );
+      }
+
+      this.db
+        .prepare(
+          `UPDATE conversations
+           SET updated_at = ?, active_model_id = COALESCE(?, active_model_id)
+           WHERE id = ? AND user_id = ?`,
+        )
+        .run(now, activeModelId, conversationId, userId);
+
+      const saved = this.db
+        .prepare(
+          `SELECT * FROM messages WHERE conversation_id = ? AND user_id = ? ORDER BY seq ASC`,
+        )
+        .all(conversationId, userId)
+        .map(mapMessageRow);
+
+      return saved;
+    });
+  }
+
+  async importConversation({ userId, importBatchId, title, activeModelId, messages, now }) {
+    return this.withTransaction(() => {
+      if (importBatchId) {
+        const existing = this.db
+          .prepare(
+            `SELECT id FROM conversations WHERE user_id = ? AND import_batch_id = ?`,
+          )
+          .get(userId, importBatchId);
+        if (existing) {
+          const conv = this.db
+            .prepare(
+              `SELECT c.id, c.user_id, c.title, c.active_model_id, c.created_at, c.updated_at,
+                      (SELECT COUNT(*) FROM messages m WHERE m.conversation_id = c.id) AS message_count,
+                      (SELECT m.content FROM messages m WHERE m.conversation_id = c.id ORDER BY m.seq DESC LIMIT 1) AS last_preview
+               FROM conversations c WHERE c.id = ? AND c.user_id = ?`,
+            )
+            .get(existing.id, userId);
+          return {
+            deduplicated: true,
+            conversation: mapConversationRow(conv),
+          };
+        }
+      }
+
+      const conversationId = crypto.randomUUID();
+      this.db
+        .prepare(
+          `INSERT INTO conversations (id, user_id, title, active_model_id, import_batch_id, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(conversationId, userId, title, activeModelId ?? null, importBatchId ?? null, now, now);
+
+      const insertStmt = this.db.prepare(
+        `INSERT INTO messages (
+           id, conversation_id, user_id, client_message_id, seq, role, content, status, status_label,
+           model_id, provider_id, error_detail, retryable, input_tokens, output_tokens, total_tokens, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(conversation_id, client_message_id) DO NOTHING`,
+      );
+
+      let seq = 1;
+      for (const msg of messages) {
+        insertStmt.run(
+          crypto.randomUUID(),
+          conversationId,
+          userId,
+          msg.clientMessageId,
+          seq++,
+          msg.role,
+          msg.content,
+          msg.status,
+          msg.statusLabel,
+          msg.modelId,
+          msg.providerId,
+          msg.errorDetail,
+          msg.retryable ? 1 : 0,
+          msg.inputTokens,
+          msg.outputTokens,
+          msg.totalTokens,
+          msg.createdAt,
+        );
+      }
+
+      const convRow = this.db
+        .prepare(
+          `SELECT c.id, c.user_id, c.title, c.active_model_id, c.created_at, c.updated_at,
+                  (SELECT COUNT(*) FROM messages m WHERE m.conversation_id = c.id) AS message_count,
+                  (SELECT m.content FROM messages m WHERE m.conversation_id = c.id ORDER BY m.seq DESC LIMIT 1) AS last_preview
+           FROM conversations c WHERE c.id = ? AND c.user_id = ?`,
+        )
+        .get(conversationId, userId);
+
+      return {
+        deduplicated: false,
+        conversation: mapConversationRow(convRow),
+      };
+    });
+  }
+
+  async getDailyUsage({ subjectKey, dayUtc }) {
+    const row = this.db
+      .prepare(
+        `SELECT requests_count, tokens_count
+         FROM daily_usage_ledger
+         WHERE subject_key = ? AND day_utc = ?`,
+      )
+      .get(subjectKey, dayUtc);
+    return {
+      requestsCount: Number(row?.requests_count ?? 0),
+      tokensCount: Number(row?.tokens_count ?? 0),
+    };
+  }
+
+  async reserveDailyRequest({ subjectKey, dayUtc, requestLimit, tokenLimit, now }) {
+    return this.withTransaction(() => {
+      this.db
+        .prepare(
+          `INSERT OR IGNORE INTO daily_usage_ledger (subject_key, day_utc, requests_count, tokens_count, updated_at)
+           VALUES (?, ?, 0, 0, ?)`,
+        )
+        .run(subjectKey, dayUtc, now);
+
+      const row = this.db
+        .prepare(
+          `SELECT requests_count, tokens_count
+           FROM daily_usage_ledger
+           WHERE subject_key = ? AND day_utc = ?`,
+        )
+        .get(subjectKey, dayUtc);
+
+      const requestsCount = Number(row.requests_count);
+      const tokensCount = Number(row.tokens_count);
+
+      if (requestsCount >= requestLimit) {
+        return {
+          allowed: false,
+          reason: 'DAILY_REQUEST_QUOTA_EXCEEDED',
+          requestsCount,
+          tokensCount,
+        };
+      }
+      if (tokensCount >= tokenLimit) {
+        return {
+          allowed: false,
+          reason: 'DAILY_TOKEN_QUOTA_EXCEEDED',
+          requestsCount,
+          tokensCount,
+        };
+      }
+
+      this.db
+        .prepare(
+          `UPDATE daily_usage_ledger
+           SET requests_count = requests_count + 1, updated_at = ?
+           WHERE subject_key = ? AND day_utc = ?`,
+        )
+        .run(now, subjectKey, dayUtc);
+
+      return {
+        allowed: true,
+        requestsCount: requestsCount + 1,
+        tokensCount,
+      };
+    });
+  }
+
+  async addDailyTokens({ subjectKey, dayUtc, tokensDelta, now }) {
+    if (!Number.isFinite(tokensDelta) || tokensDelta <= 0) return;
+    this.withTransaction(() => {
+      this.db
+        .prepare(
+          `INSERT OR IGNORE INTO daily_usage_ledger (subject_key, day_utc, requests_count, tokens_count, updated_at)
+           VALUES (?, ?, 0, 0, ?)`,
+        )
+        .run(subjectKey, dayUtc, now);
+
+      this.db
+        .prepare(
+          `UPDATE daily_usage_ledger
+           SET tokens_count = tokens_count + ?, updated_at = ?
+           WHERE subject_key = ? AND day_utc = ?`,
+        )
+        .run(Math.trunc(tokensDelta), now, subjectKey, dayUtc);
+    });
+  }
+
+  async refundDailyRequest({ subjectKey, dayUtc, now }) {
+    this.db
+      .prepare(
+        `UPDATE daily_usage_ledger
+         SET requests_count = MAX(0, requests_count - 1), updated_at = ?
+         WHERE subject_key = ? AND day_utc = ?`,
+      )
+      .run(now, subjectKey, dayUtc);
+  }
+
+  async close() {
+    this.db.close();
+  }
+}
+
+function mapConversationRow(row) {
+  const previewRaw = typeof row.last_preview === 'string' ? row.last_preview.replace(/\s+/g, ' ').trim() : '';
+  return {
+    id: row.id,
+    userId: row.user_id,
+    title: row.title,
+    activeModelId: row.active_model_id ?? null,
+    messageCount: Number(row.message_count ?? 0),
+    lastMessagePreview: previewRaw ? previewRaw.slice(0, 100) : null,
+    createdAtEpochMs: Number(row.created_at),
+    updatedAtEpochMs: Number(row.updated_at),
+  };
+}
+
+function mapMessageRow(row) {
+  return {
+    id: row.client_message_id,
+    serverId: row.id,
+    conversationId: row.conversation_id,
+    seq: Number(row.seq),
+    role: row.role,
+    content: row.content,
+    status: row.status,
+    statusLabel: row.status_label,
+    modelId: row.model_id ?? null,
+    providerId: row.provider_id ?? null,
+    errorDetail: row.error_detail ?? null,
+    retryable: Boolean(row.retryable),
+    inputTokens: row.input_tokens != null ? Number(row.input_tokens) : null,
+    outputTokens: row.output_tokens != null ? Number(row.output_tokens) : null,
+    totalTokens: row.total_tokens != null ? Number(row.total_tokens) : null,
+    timestampEpochMs: Number(row.created_at),
+  };
+}

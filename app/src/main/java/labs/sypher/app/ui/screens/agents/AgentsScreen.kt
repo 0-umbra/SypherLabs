@@ -87,7 +87,7 @@ fun AgentsScreen(
             NoticeBanner(
                 icon = Icons.Outlined.SmartToy,
                 title = "Agent Blueprint Mode",
-                message = "Author reusable system directives, execution modes, and reasoning presets now. Autonomous agent execution and tool pipelines arrive in Phase 4.",
+                message = "Author reusable system directives, execution modes, and reasoning presets now. Autonomous agent execution and tool pipelines arrive in a future release.",
                 actionLabel = "Connections",
                 onAction = onNavigateToConnections,
             )
@@ -151,11 +151,11 @@ fun AgentsScreen(
             containerColor = tokens.cardSurface,
             titleContentColor = tokens.primaryText,
             textContentColor = tokens.secondaryText,
-            title = { Text("Execution Arrives in Phase 4") },
+            title = { Text("Execution Planned for Future Release") },
             text = {
                 Text(
                     "\"${agent.name}\" is saved as a local blueprint (${agent.executionMode.displayName}). " +
-                        "Autonomous multi-step agent execution and tool invocation arrive in Phase 4. You can test prompts live in Chat using any verified AI connection.",
+                        "Autonomous multi-step agent execution and tool invocation arrive in a future release. You can test prompts live in Chat using Sypher Cloud or any verified BYOK connection.",
                 )
             },
             confirmButton = {

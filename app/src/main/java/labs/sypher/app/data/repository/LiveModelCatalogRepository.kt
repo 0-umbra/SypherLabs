@@ -2,10 +2,13 @@ package labs.sypher.app.data.repository
 
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import labs.sypher.app.data.gateway.Phase2ProviderGatewayRegistry
+import labs.sypher.app.domain.model.CloudCatalogState
 import labs.sypher.app.domain.model.DiscoveryCategory
 import labs.sypher.app.domain.model.GatewayProbeResult
 import labs.sypher.app.domain.model.ModelCatalogState
@@ -16,6 +19,8 @@ import labs.sypher.app.domain.repository.ModelCatalogRepository
 
 class LiveModelCatalogRepository(
     private val connectionRepository: ConnectionRepository,
+    private val cloudCatalogFlow: StateFlow<CloudCatalogState>? = null,
+    private val refreshCloudAction: (suspend () -> Unit)? = null,
 ) : ModelCatalogRepository {
 
     private val isRefreshing = MutableStateFlow(false)
@@ -25,16 +30,33 @@ class LiveModelCatalogRepository(
         category: DiscoveryCategory,
     ): Flow<ModelCatalogState> = combine(
         connectionRepository.connections,
+        cloudCatalogFlow ?: flowOf(CloudCatalogState.Unconfigured),
         isRefreshing,
-    ) { connections, refreshing ->
-        if (refreshing) {
+    ) { connections, cloudState, refreshing ->
+        if (refreshing || cloudState is CloudCatalogState.Loading && connections.none { it.isVerified }) {
             return@combine ModelCatalogState.Loading
         }
 
+        val cloudModels = (cloudState as? CloudCatalogState.Ready)?.models.orEmpty()
         val verifiedConnections = connections.filter { it.isVerified }
+        val byokModels = verifiedConnections.flatMap { connection ->
+            connection.discoveredModels.map { model ->
+                model.copy(
+                    sourceConnectionName = model.sourceConnectionName.ifBlank { connection.displayName },
+                )
+            }
+        }
+        val combinedModels = cloudModels + byokModels
         val q = query.trim()
 
-        if (verifiedConnections.isEmpty()) {
+        if (combinedModels.isEmpty()) {
+            if (cloudState is CloudCatalogState.Error && connections.none { it.isVerified }) {
+                return@combine ModelCatalogState.Error(cloudState.message)
+            }
+            if (cloudState is CloudCatalogState.Empty && connections.isEmpty()) {
+                return@combine ModelCatalogState.Empty(cloudState.reason)
+            }
+
             val allPlanned = Phase2ProviderGatewayRegistry.defaultPlannedSources()
             val filteredSources = allPlanned.filter { source ->
                 val matchesCategory = category == DiscoveryCategory.ALL || source.category == category
@@ -44,19 +66,21 @@ class LiveModelCatalogRepository(
                 matchesCategory && matchesQuery
             }
 
-            val reason = if (connections.isEmpty()) {
-                "No AI provider endpoints are configured yet. Add an Anthropic Claude, Google Gemini, or OpenAI-compatible connection and run Test Connection to index live models."
-            } else {
-                val count = connections.size
-                "You have $count connection${if (count == 1) "" else "s"} saved, but none are verified yet. Run Test Connection in Connections to fetch real models."
+            val reason = when {
+                cloudState is CloudCatalogState.Unconfigured && connections.isEmpty() ->
+                    "No Sypher Cloud endpoint is configured in this build and no BYOK provider connections exist yet. Configure a Sypher Cloud URL in Account/Settings or add a BYOK API key in Connections."
+                connections.isNotEmpty() ->
+                    "You have ${connections.size} BYOK connection(s) saved, but none are verified yet. Run Test Connection in Connections to fetch live models."
+                else ->
+                    "No verified models available right now."
             }
 
-            if (filteredSources.isEmpty()) {
+            return@combine if (filteredSources.isEmpty()) {
                 ModelCatalogState.Empty(
                     reason = if (q.isNotEmpty()) {
                         "No verified models or planned sources match \"$q\"."
                     } else {
-                        "No model sources match the selected filter. Verify a connection to browse live models."
+                        "No model sources match the selected filter. Configure Sypher Cloud or verify a BYOK connection."
                     },
                 )
             } else {
@@ -65,49 +89,43 @@ class LiveModelCatalogRepository(
                     plannedSources = filteredSources,
                 )
             }
+        }
+
+        val filteredModels = combinedModels.filter { model ->
+            val matchesCategory = category == DiscoveryCategory.ALL || model.category == category
+            val matchesQuery = q.isEmpty() ||
+                model.id.contains(q, ignoreCase = true) ||
+                model.displayName.contains(q, ignoreCase = true) ||
+                model.sourceConnectionName.contains(q, ignoreCase = true) ||
+                (model.ownedBy?.contains(q, ignoreCase = true) == true) ||
+                (model.cloudProviderName?.contains(q, ignoreCase = true) == true)
+            matchesCategory && matchesQuery
+        }
+
+        if (filteredModels.isEmpty()) {
+            ModelCatalogState.Empty(
+                reason = "No enabled Sypher Cloud or BYOK models match your current search or filter.",
+            )
         } else {
-            val allModels = verifiedConnections.flatMap { connection ->
-                connection.discoveredModels.map { model ->
-                    model.copy(
-                        sourceConnectionName = model.sourceConnectionName.ifBlank { connection.displayName },
-                    )
-                }
-            }
-
-            if (allModels.isEmpty()) {
-                return@combine ModelCatalogState.Empty(
-                    reason = "Verified connection(s) returned 0 models from endpoint discovery. Check API permissions or refresh.",
-                )
-            }
-
-            val filteredModels = allModels.filter { model ->
-                val matchesCategory = category == DiscoveryCategory.ALL || model.category == category
-                val matchesQuery = q.isEmpty() ||
-                    model.id.contains(q, ignoreCase = true) ||
-                    model.displayName.contains(q, ignoreCase = true) ||
-                    model.sourceConnectionName.contains(q, ignoreCase = true) ||
-                    (model.ownedBy?.contains(q, ignoreCase = true) == true)
-                matchesCategory && matchesQuery
-            }
-
-            if (filteredModels.isEmpty()) {
-                ModelCatalogState.Empty(
-                    reason = "No discovered models match your current search or category filter.",
-                )
-            } else {
-                ModelCatalogState.Ready(filteredModels)
-            }
+            ModelCatalogState.Ready(filteredModels)
         }
     }
 
-    override fun observeModelsForConnection(connectionId: String): Flow<List<ModelDescriptor>> =
-        connectionRepository.connections.map { list ->
+    override fun observeModelsForConnection(connectionId: String): Flow<List<ModelDescriptor>> {
+        if (connectionId == ModelDescriptor.SYPHER_CLOUD_CONNECTION_ID && cloudCatalogFlow != null) {
+            return cloudCatalogFlow.map { state ->
+                (state as? CloudCatalogState.Ready)?.models.orEmpty()
+            }
+        }
+        return connectionRepository.connections.map { list ->
             list.firstOrNull { it.id == connectionId }?.discoveredModels.orEmpty()
         }
+    }
 
     override suspend fun refreshCatalog() {
         isRefreshing.value = true
         try {
+            refreshCloudAction?.invoke()
             val current = connectionRepository.connections.first()
                 .filter { it.kind != ProviderKind.LOCAL_INFERENCE }
             current.forEach { profile ->

@@ -24,14 +24,21 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.Send
+import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.ChatBubbleOutline
 import androidx.compose.material.icons.outlined.Check
+import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.Cloud
 import androidx.compose.material.icons.outlined.CloudOff
 import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.ErrorOutline
+import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.Hub
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Stop
 import androidx.compose.material.icons.outlined.SwapHoriz
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -44,6 +51,10 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -56,11 +67,15 @@ import labs.sypher.app.domain.model.ActiveChatSelection
 import labs.sypher.app.domain.model.ChatMessage
 import labs.sypher.app.domain.model.ChatMessageStatus
 import labs.sypher.app.domain.model.ChatRole
+import labs.sypher.app.domain.model.CloudAuthState
+import labs.sypher.app.domain.model.CloudConversationSummary
+import labs.sypher.app.domain.model.ModelDescriptor
 import labs.sypher.app.domain.model.PromptStarter
 import labs.sypher.app.domain.model.ProviderConnectionProfile
 import labs.sypher.app.ui.components.EmptyStatePanel
 import labs.sypher.app.ui.components.NoticeBanner
 import labs.sypher.app.ui.components.OutlinedMonoButton
+import labs.sypher.app.ui.components.PrimaryMonoButton
 import labs.sypher.app.ui.components.StatusPill
 import labs.sypher.app.ui.theme.LocalSypherSpacing
 import labs.sypher.app.ui.theme.LocalSypherTokens
@@ -80,6 +95,17 @@ fun ChatScreen(
     onSelectConnectionAndModel: (String, String) -> Unit,
     onNavigateToConnections: () -> Unit,
     modifier: Modifier = Modifier,
+    onSelectCloudModel: (String) -> Unit = {},
+    onOpenChatsDrawer: () -> Unit = {},
+    onDismissChatsDrawer: () -> Unit = {},
+    onNewConversation: () -> Unit = onClearSession,
+    onOpenConversation: (String) -> Unit = {},
+    onLoadMoreConversations: () -> Unit = {},
+    onLoadOlderMessages: () -> Unit = {},
+    onRenameConversation: (String, String) -> Unit = { _, _ -> },
+    onDeleteConversation: (String) -> Unit = {},
+    onOpenAccountAccess: () -> Unit = {},
+    onDismissGuestBanner: () -> Unit = {},
 ) {
     val tokens = LocalSypherTokens.current
     val spacing = LocalSypherSpacing.current
@@ -92,15 +118,20 @@ fun ChatScreen(
         }
     }
 
-    val readySelection = uiState.activeSelection as? ActiveChatSelection.Ready
+    val byokSelection = uiState.activeSelection as? ActiveChatSelection.Ready
+    val cloudSelection = uiState.activeSelection as? ActiveChatSelection.CloudReady
     val unavailableSelection = uiState.activeSelection as? ActiveChatSelection.Unavailable
+    val isReady = byokSelection != null || cloudSelection != null
+    val hasMultipleModels =
+        (uiState.cloudModels.size + uiState.verifiedConnections.sumOf { it.discoveredModels.size }) > 1
+    val canPickModel = uiState.cloudModels.isNotEmpty() || uiState.verifiedConnections.isNotEmpty()
 
     Column(
         modifier = modifier
             .fillMaxSize()
             .imePadding(),
     ) {
-        // Active connection / model status bar
+        // Active connection / model status bar + Chats / New controls
         Surface(
             modifier = Modifier.fillMaxWidth(),
             color = tokens.insetSurface,
@@ -119,7 +150,7 @@ fun ChatScreen(
                         .clickable(
                             role = Role.Button,
                             onClick = {
-                                if (uiState.verifiedConnections.isNotEmpty()) {
+                                if (canPickModel) {
                                     onOpenModelPicker()
                                 } else {
                                     onNavigateToConnections()
@@ -129,68 +160,162 @@ fun ChatScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    if (readySelection != null) {
-                        StatusPill(
-                            text = "${readySelection.connection.displayName} · ${readySelection.model.id}",
-                            inverted = true,
-                            leadingDot = true,
-                        )
-                        if (uiState.verifiedConnections.sumOf { it.discoveredModels.size } > 1) {
-                            Icon(
-                                imageVector = Icons.Outlined.SwapHoriz,
-                                contentDescription = "Switch connection or model",
-                                tint = tokens.secondaryText,
-                                modifier = Modifier.size(16.dp),
+                    when {
+                        cloudSelection != null -> {
+                            StatusPill(
+                                text = "Sypher Cloud · ${cloudSelection.model.id}",
+                                inverted = true,
+                                leadingDot = true,
                             )
                         }
-                    } else {
-                        StatusPill(
-                            text = unavailableSelection?.headline ?: "No Verified Provider",
-                            leadingDot = true,
+                        byokSelection != null -> {
+                            StatusPill(
+                                text = "${byokSelection.connection.displayName} · ${byokSelection.model.id}",
+                                inverted = true,
+                                leadingDot = true,
+                            )
+                        }
+                        else -> {
+                            StatusPill(
+                                text = unavailableSelection?.headline ?: "No Verified Provider",
+                                leadingDot = true,
+                            )
+                        }
+                    }
+                    if (hasMultipleModels) {
+                        Icon(
+                            imageVector = Icons.Outlined.SwapHoriz,
+                            contentDescription = "Switch connection or model",
+                            tint = tokens.secondaryText,
+                            modifier = Modifier.size(16.dp),
                         )
                     }
                 }
 
-                if (uiState.messages.isNotEmpty()) {
-                    TextButton(
-                        onClick = onClearSession,
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Outlined.DeleteOutline,
-                            contentDescription = null,
-                            tint = tokens.secondaryText,
-                            modifier = Modifier.size(16.dp),
-                        )
-                        Spacer(modifier = Modifier.size(4.dp))
-                        Text(
-                            text = "Clear",
-                            style = MaterialTheme.typography.labelLarge,
-                            color = tokens.secondaryText,
-                        )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    if (cloudSelection != null || uiState.cloudAuthState is CloudAuthState.SignedIn) {
+                        TextButton(
+                            onClick = onOpenChatsDrawer,
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.History,
+                                contentDescription = "Open Chats Menu",
+                                tint = tokens.primaryText,
+                                modifier = Modifier.size(15.dp),
+                            )
+                            Spacer(modifier = Modifier.size(4.dp))
+                            Text(
+                                text = "Chats",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = tokens.primaryText,
+                            )
+                        }
                     }
-                } else {
-                    TextButton(
-                        onClick = onNavigateToConnections,
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Outlined.Hub,
-                            contentDescription = null,
-                            tint = tokens.primaryText,
-                            modifier = Modifier.size(16.dp),
-                        )
-                        Spacer(modifier = Modifier.size(4.dp))
-                        Text(
-                            text = "Connections",
-                            style = MaterialTheme.typography.labelLarge,
-                            color = tokens.primaryText,
-                        )
+
+                    if (uiState.messages.isNotEmpty()) {
+                        TextButton(
+                            onClick = onClearSession,
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.DeleteOutline,
+                                contentDescription = null,
+                                tint = tokens.secondaryText,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Spacer(modifier = Modifier.size(4.dp))
+                            Text(
+                                text = if (cloudSelection != null) "New" else "Clear",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = tokens.secondaryText,
+                            )
+                        }
+                    } else if (byokSelection == null && cloudSelection == null) {
+                        TextButton(
+                            onClick = onNavigateToConnections,
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.Hub,
+                                contentDescription = null,
+                                tint = tokens.primaryText,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Spacer(modifier = Modifier.size(4.dp))
+                            Text(
+                                text = "Connections",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = tokens.primaryText,
+                            )
+                        }
                     }
                 }
             }
         }
         HorizontalDivider(thickness = 1.dp, color = tokens.hairline)
+
+        // Mode & guest status strip when using Sypher Cloud or Signed-In account
+        val auth = uiState.cloudAuthState
+        if (cloudSelection != null || auth is CloudAuthState.SignedIn) {
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                color = tokens.canvas,
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = spacing.screenHorizontal, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = when (auth) {
+                            is CloudAuthState.SignedIn -> {
+                                val titlePart = uiState.activeConversationTitle?.let { " · $it" } ?: " · New Saved Chat"
+                                "Signed In (@${auth.username})$titlePart"
+                            }
+                            is CloudAuthState.Guest ->
+                                "Guest Mode · Temporary chat (not saved in Chats)"
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = tokens.secondaryText,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (auth is CloudAuthState.Guest && !uiState.isGuestBannerDismissed) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            TextButton(
+                                onClick = onOpenAccountAccess,
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                            ) {
+                                Text(
+                                    text = "Sign in to save chats",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = tokens.primaryText,
+                                )
+                            }
+                            IconButton(
+                                onClick = onDismissGuestBanner,
+                                modifier = Modifier.size(24.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.Close,
+                                    contentDescription = "Dismiss guest notice",
+                                    tint = tokens.subtleText,
+                                    modifier = Modifier.size(14.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            HorizontalDivider(thickness = 1.dp, color = tokens.hairline)
+        }
 
         // Conversation canvas
         LazyColumn(
@@ -204,7 +329,37 @@ fun ChatScreen(
             ),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            if (uiState.messages.isEmpty()) {
+            if (uiState.hasMoreOlderMessages) {
+                item(key = "load-older-msgs") {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.Center,
+                    ) {
+                        OutlinedMonoButton(
+                            text = if (uiState.isMessagesLoading) "Loading..." else "Load earlier messages",
+                            enabled = !uiState.isMessagesLoading,
+                            onClick = onLoadOlderMessages,
+                        )
+                    }
+                }
+            }
+
+            if (uiState.isMessagesLoading && uiState.messages.isEmpty()) {
+                item {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 24.dp),
+                        horizontalArrangement = Arrangement.Center,
+                    ) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(24.dp),
+                            strokeWidth = 2.dp,
+                            color = tokens.primaryText,
+                        )
+                    }
+                }
+            } else if (uiState.messages.isEmpty()) {
                 if (unavailableSelection != null) {
                     item {
                         EmptyStatePanel(
@@ -213,16 +368,23 @@ fun ChatScreen(
                             description = unavailableSelection.explanation,
                             primaryActionLabel = "Open Connections",
                             onPrimaryAction = onNavigateToConnections,
+                            secondaryActionLabel = if (auth is CloudAuthState.Guest) "Sypher Cloud Setup" else null,
+                            onSecondaryAction = if (auth is CloudAuthState.Guest) onOpenAccountAccess else null,
                         )
                     }
-                } else if (readySelection != null) {
+                } else if (cloudSelection != null) {
                     item {
                         NoticeBanner(
-                            icon = Icons.Outlined.Hub,
-                            title = "Ready · ${readySelection.connection.displayName}",
-                            message = "Streaming responses via ${readySelection.model.id}. History persists locally across sessions.",
-                            actionLabel = if (uiState.verifiedConnections.isNotEmpty()) "Switch Model" else null,
-                            onAction = if (uiState.verifiedConnections.isNotEmpty()) onOpenModelPicker else null,
+                            icon = Icons.Outlined.Cloud,
+                            title = "Sypher Cloud · ${cloudSelection.model.displayName}",
+                            message = when (auth) {
+                                is CloudAuthState.SignedIn ->
+                                    "Conversations are persisted to your @${auth.username} account and synced across devices."
+                                is CloudAuthState.Guest ->
+                                    "Guest session active. Messages stay temporary in this session and may be lost when the session ends."
+                            },
+                            actionLabel = if (hasMultipleModels) "Switch Model" else null,
+                            onAction = if (hasMultipleModels) onOpenModelPicker else null,
                         )
                     }
 
@@ -236,29 +398,30 @@ fun ChatScreen(
                     }
 
                     items(uiState.starters, key = { it.id }) { starter ->
-                        Surface(
-                            onClick = { onApplyStarter(starter) },
-                            modifier = Modifier.fillMaxWidth(),
-                            shape = RoundedCornerShape(14.dp),
-                            color = tokens.cardSurface,
-                            border = BorderStroke(1.dp, tokens.hairline),
-                        ) {
-                            Column(
-                                modifier = Modifier.padding(14.dp),
-                                verticalArrangement = Arrangement.spacedBy(4.dp),
-                            ) {
-                                Text(
-                                    text = starter.label,
-                                    style = MaterialTheme.typography.titleSmall,
-                                    color = tokens.primaryText,
-                                )
-                                Text(
-                                    text = starter.prompt,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = tokens.secondaryText,
-                                )
-                            }
-                        }
+                        StarterCard(starter = starter, onClick = { onApplyStarter(starter) })
+                    }
+                } else if (byokSelection != null) {
+                    item {
+                        NoticeBanner(
+                            icon = Icons.Outlined.Hub,
+                            title = "Ready · ${byokSelection.connection.displayName}",
+                            message = "Streaming responses via ${byokSelection.model.id}. History persists locally across sessions.",
+                            actionLabel = if (canPickModel) "Switch Model" else null,
+                            onAction = if (canPickModel) onOpenModelPicker else null,
+                        )
+                    }
+
+                    item {
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = "Prompt Starters",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = tokens.secondaryText,
+                        )
+                    }
+
+                    items(uiState.starters, key = { it.id }) { starter ->
+                        StarterCard(starter = starter, onClick = { onApplyStarter(starter) })
                     }
                 }
             } else {
@@ -281,12 +444,12 @@ fun ChatScreen(
                         message = message,
                         showRetry = isLast &&
                             !uiState.isStreaming &&
-                            readySelection != null &&
+                            isReady &&
                             message.retryable &&
                             (message.status == ChatMessageStatus.FAILED || message.status == ChatMessageStatus.CANCELLED),
                         onRetry = onRetryLastTurn,
                         onOpenConnections = onNavigateToConnections,
-                        showConnectionsShortcut = message.role == ChatRole.ERROR && readySelection == null,
+                        showConnectionsShortcut = message.role == ChatRole.ERROR && !isReady,
                     )
                 }
             }
@@ -328,6 +491,7 @@ fun ChatScreen(
                     verticalAlignment = Alignment.Bottom,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
+                    val activeModelName = cloudSelection?.model?.id ?: byokSelection?.model?.id
                     OutlinedTextField(
                         value = uiState.composerText,
                         onValueChange = onComposerTextChange,
@@ -337,10 +501,10 @@ fun ChatScreen(
                         shape = RoundedCornerShape(14.dp),
                         placeholder = {
                             Text(
-                                text = if (readySelection != null) {
-                                    "Message ${readySelection.model.id}..."
+                                text = if (activeModelName != null) {
+                                    "Message $activeModelName..."
                                 } else {
-                                    "Verify a connection in Connections to chat..."
+                                    "Configure Sypher Cloud or verify a BYOK connection..."
                                 },
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = tokens.subtleText,
@@ -411,16 +575,73 @@ fun ChatScreen(
 
     if (uiState.showModelPicker) {
         ConnectionModelPickerDialog(
+            cloudModels = uiState.cloudModels,
             connections = uiState.verifiedConnections,
-            activeConnectionId = readySelection?.connection?.id,
-            activeModelId = readySelection?.model?.id,
-            onSelect = onSelectConnectionAndModel,
+            activeConnectionId = when {
+                cloudSelection != null -> ModelDescriptor.SYPHER_CLOUD_CONNECTION_ID
+                else -> byokSelection?.connection?.id
+            },
+            activeModelId = cloudSelection?.model?.id ?: byokSelection?.model?.id,
+            onSelectCloudModel = onSelectCloudModel,
+            onSelectByok = onSelectConnectionAndModel,
             onDismiss = onDismissModelPicker,
             onManageConnections = {
                 onDismissModelPicker()
                 onNavigateToConnections()
             },
         )
+    }
+
+    if (uiState.showChatsDrawer) {
+        ChatsMenuDialog(
+            authState = uiState.cloudAuthState,
+            conversations = uiState.savedConversations,
+            activeConversationId = uiState.activeConversationId,
+            hasMoreConversations = uiState.hasMoreConversations,
+            isLoading = uiState.isConversationsLoading,
+            error = uiState.conversationError,
+            onNewConversation = onNewConversation,
+            onOpenConversation = onOpenConversation,
+            onLoadMore = onLoadMoreConversations,
+            onRenameConversation = onRenameConversation,
+            onDeleteConversation = onDeleteConversation,
+            onOpenAccountAccess = {
+                onDismissChatsDrawer()
+                onOpenAccountAccess()
+            },
+            onDismiss = onDismissChatsDrawer,
+        )
+    }
+}
+
+@Composable
+private fun StarterCard(
+    starter: PromptStarter,
+    onClick: () -> Unit,
+) {
+    val tokens = LocalSypherTokens.current
+    Surface(
+        onClick = onClick,
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(14.dp),
+        color = tokens.cardSurface,
+        border = BorderStroke(1.dp, tokens.hairline),
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Text(
+                text = starter.label,
+                style = MaterialTheme.typography.titleSmall,
+                color = tokens.primaryText,
+            )
+            Text(
+                text = starter.prompt,
+                style = MaterialTheme.typography.bodySmall,
+                color = tokens.secondaryText,
+            )
+        }
     }
 }
 
@@ -553,10 +774,12 @@ private fun ChatMessageBubble(
 
 @Composable
 private fun ConnectionModelPickerDialog(
+    cloudModels: List<ModelDescriptor>,
     connections: List<ProviderConnectionProfile>,
     activeConnectionId: String?,
     activeModelId: String?,
-    onSelect: (String, String) -> Unit,
+    onSelectCloudModel: (String) -> Unit,
+    onSelectByok: (String, String) -> Unit,
     onDismiss: () -> Unit,
     onManageConnections: () -> Unit,
 ) {
@@ -587,54 +810,45 @@ private fun ConnectionModelPickerDialog(
                     color = tokens.primaryText,
                 )
 
-                if (connections.isEmpty()) {
+                if (cloudModels.isEmpty() && connections.isEmpty()) {
                     Text(
-                        text = "No verified connections with discovered models are available yet.",
+                        text = "No Sypher Cloud or verified BYOK models are available yet.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = tokens.secondaryText,
                     )
                 } else {
+                    if (cloudModels.isNotEmpty()) {
+                        Text(
+                            text = "Sypher Cloud · Managed Gateway",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = tokens.primaryText,
+                        )
+                        cloudModels.forEach { model ->
+                            val selected = activeConnectionId == ModelDescriptor.SYPHER_CLOUD_CONNECTION_ID &&
+                                model.id == activeModelId
+                            ModelPickerRow(
+                                label = model.id,
+                                secondary = model.cloudProviderName,
+                                selected = selected,
+                                onClick = { onSelectCloudModel(model.id) },
+                            )
+                        }
+                    }
+
                     connections.forEach { profile ->
                         Text(
-                            text = "${profile.displayName} · ${profile.kind.shortLabel}",
+                            text = "${profile.displayName} · ${profile.kind.shortLabel} (BYOK)",
                             style = MaterialTheme.typography.titleSmall,
                             color = tokens.primaryText,
                         )
                         profile.discoveredModels.forEach { model ->
                             val selected = profile.id == activeConnectionId && model.id == activeModelId
-                            Surface(
-                                onClick = { onSelect(profile.id, model.id) },
-                                modifier = Modifier.fillMaxWidth(),
-                                shape = RoundedCornerShape(10.dp),
-                                color = if (selected) tokens.invertedBg else tokens.insetSurface,
-                                border = BorderStroke(
-                                    width = 1.dp,
-                                    color = if (selected) tokens.invertedBg else tokens.hairline,
-                                ),
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    Text(
-                                        text = model.id,
-                                        style = MonoCodeStyle,
-                                        color = if (selected) tokens.invertedFg else tokens.primaryText,
-                                        modifier = Modifier.weight(1f),
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                    if (selected) {
-                                        Icon(
-                                            imageVector = Icons.Outlined.Check,
-                                            contentDescription = "Selected",
-                                            tint = tokens.invertedFg,
-                                            modifier = Modifier.size(16.dp),
-                                        )
-                                    }
-                                }
-                            }
+                            ModelPickerRow(
+                                label = model.id,
+                                secondary = null,
+                                selected = selected,
+                                onClick = { onSelectByok(profile.id, model.id) },
+                            )
                         }
                     }
                 }
@@ -656,5 +870,332 @@ private fun ConnectionModelPickerDialog(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun ModelPickerRow(
+    label: String,
+    secondary: String?,
+    selected: Boolean,
+    onClick: () -> Unit,
+) {
+    val tokens = LocalSypherTokens.current
+    Surface(
+        onClick = onClick,
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(10.dp),
+        color = if (selected) tokens.invertedBg else tokens.insetSurface,
+        border = BorderStroke(
+            width = 1.dp,
+            color = if (selected) tokens.invertedBg else tokens.hairline,
+        ),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = label,
+                    style = MonoCodeStyle,
+                    color = if (selected) tokens.invertedFg else tokens.primaryText,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                secondary?.let {
+                    Text(
+                        text = it,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (selected) tokens.invertedFg.copy(alpha = 0.7f) else tokens.secondaryText,
+                    )
+                }
+            }
+            if (selected) {
+                Icon(
+                    imageVector = Icons.Outlined.Check,
+                    contentDescription = "Selected",
+                    tint = tokens.invertedFg,
+                    modifier = Modifier.size(16.dp),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ChatsMenuDialog(
+    authState: CloudAuthState,
+    conversations: List<CloudConversationSummary>,
+    activeConversationId: String?,
+    hasMoreConversations: Boolean,
+    isLoading: Boolean,
+    error: String?,
+    onNewConversation: () -> Unit,
+    onOpenConversation: (String) -> Unit,
+    onLoadMore: () -> Unit,
+    onRenameConversation: (String, String) -> Unit,
+    onDeleteConversation: (String) -> Unit,
+    onOpenAccountAccess: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val tokens = LocalSypherTokens.current
+    var renamingTarget by remember { mutableStateOf<CloudConversationSummary?>(null) }
+    var renameText by remember { mutableStateOf("") }
+    var deleteTarget by remember { mutableStateOf<CloudConversationSummary?>(null) }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp),
+            shape = RoundedCornerShape(18.dp),
+            color = tokens.cardSurface,
+            border = BorderStroke(1.dp, tokens.hairline),
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(18.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "Chats",
+                        style = MaterialTheme.typography.titleLarge,
+                        color = tokens.primaryText,
+                    )
+                    StatusPill(
+                        text = when (authState) {
+                            is CloudAuthState.SignedIn -> "@${authState.username}"
+                            is CloudAuthState.Guest -> "Guest · Temporary"
+                        },
+                        inverted = authState is CloudAuthState.SignedIn,
+                        leadingDot = false,
+                    )
+                }
+
+                when (authState) {
+                    is CloudAuthState.Guest -> {
+                        Text(
+                            text = "Guest conversations stay temporary for your current session and are never listed in Saved Chats. Sign in to save, rename, delete, and sync conversations across devices.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = tokens.secondaryText,
+                        )
+                        PrimaryMonoButton(
+                            text = "Sign in to save chats",
+                            onClick = onOpenAccountAccess,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        OutlinedMonoButton(
+                            text = "Start New Guest Chat",
+                            icon = Icons.Outlined.Add,
+                            onClick = onNewConversation,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                    is CloudAuthState.SignedIn -> {
+                        PrimaryMonoButton(
+                            text = "New Saved Chat",
+                            icon = Icons.Outlined.Add,
+                            onClick = onNewConversation,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+
+                        error?.let {
+                            Text(
+                                text = it,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = tokens.primaryText,
+                            )
+                        }
+
+                        if (isLoading && conversations.isEmpty()) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 12.dp),
+                                horizontalArrangement = Arrangement.Center,
+                            ) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(20.dp),
+                                    strokeWidth = 2.dp,
+                                    color = tokens.primaryText,
+                                )
+                            }
+                        } else if (conversations.isEmpty()) {
+                            Text(
+                                text = "No saved conversations yet. Send a message in Chat to start your first saved thread.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = tokens.secondaryText,
+                            )
+                        } else {
+                            conversations.forEach { conv ->
+                                val isActive = conv.id == activeConversationId
+                                Surface(
+                                    onClick = { onOpenConversation(conv.id) },
+                                    modifier = Modifier.fillMaxWidth(),
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = if (isActive) tokens.invertedBg else tokens.insetSurface,
+                                    border = BorderStroke(
+                                        1.dp,
+                                        if (isActive) tokens.invertedBg else tokens.hairline,
+                                    ),
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Outlined.ChatBubbleOutline,
+                                            contentDescription = null,
+                                            tint = if (isActive) tokens.invertedFg else tokens.primaryText,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = conv.title,
+                                                style = MaterialTheme.typography.titleSmall,
+                                                color = if (isActive) tokens.invertedFg else tokens.primaryText,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                            Text(
+                                                text = "${conv.messageCount} msg" + (conv.activeModelId?.let { " · $it" } ?: ""),
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = if (isActive) tokens.invertedFg.copy(alpha = 0.72f) else tokens.secondaryText,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                        IconButton(
+                                            onClick = {
+                                                renamingTarget = conv
+                                                renameText = conv.title
+                                            },
+                                            modifier = Modifier.size(32.dp),
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Outlined.Edit,
+                                                contentDescription = "Rename conversation",
+                                                tint = if (isActive) tokens.invertedFg else tokens.secondaryText,
+                                                modifier = Modifier.size(16.dp),
+                                            )
+                                        }
+                                        IconButton(
+                                            onClick = { deleteTarget = conv },
+                                            modifier = Modifier.size(32.dp),
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Outlined.DeleteOutline,
+                                                contentDescription = "Delete conversation",
+                                                tint = if (isActive) tokens.invertedFg else tokens.secondaryText,
+                                                modifier = Modifier.size(16.dp),
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
+                            if (hasMoreConversations) {
+                                OutlinedMonoButton(
+                                    text = if (isLoading) "Loading..." else "Load more chats",
+                                    enabled = !isLoading,
+                                    onClick = onLoadMore,
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                            }
+                        }
+                    }
+                }
+
+                OutlinedMonoButton(
+                    text = "Close",
+                    onClick = onDismiss,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        }
+    }
+
+    renamingTarget?.let { target ->
+        AlertDialog(
+            onDismissRequest = { renamingTarget = null },
+            containerColor = tokens.cardSurface,
+            titleContentColor = tokens.primaryText,
+            textContentColor = tokens.secondaryText,
+            title = { Text("Rename Chat") },
+            text = {
+                OutlinedTextField(
+                    value = renameText,
+                    onValueChange = { renameText = it },
+                    singleLine = true,
+                    label = { Text("Title") },
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = tokens.primaryText,
+                        unfocusedBorderColor = tokens.hairline,
+                        focusedTextColor = tokens.primaryText,
+                        unfocusedTextColor = tokens.primaryText,
+                    ),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = renameText.isNotBlank(),
+                    onClick = {
+                        onRenameConversation(target.id, renameText)
+                        renamingTarget = null
+                    },
+                ) {
+                    Text("Save", color = tokens.primaryText)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { renamingTarget = null }) {
+                    Text("Cancel", color = tokens.secondaryText)
+                }
+            },
+        )
+    }
+
+    deleteTarget?.let { target ->
+        AlertDialog(
+            onDismissRequest = { deleteTarget = null },
+            containerColor = tokens.cardSurface,
+            titleContentColor = tokens.primaryText,
+            textContentColor = tokens.secondaryText,
+            title = { Text("Delete Saved Chat?") },
+            text = {
+                Text("Delete \"${target.title}\" permanently from your account and local cache?")
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        onDeleteConversation(target.id)
+                        deleteTarget = null
+                    },
+                ) {
+                    Text("Delete", color = tokens.primaryText)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { deleteTarget = null }) {
+                    Text("Cancel", color = tokens.secondaryText)
+                }
+            },
+        )
     }
 }

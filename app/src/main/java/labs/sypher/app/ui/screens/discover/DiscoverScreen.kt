@@ -62,6 +62,7 @@ fun DiscoverScreen(
     onNavigateToConnections: () -> Unit,
     onNavigateToChat: () -> Unit,
     modifier: Modifier = Modifier,
+    onOpenAccountAccess: () -> Unit = {},
 ) {
     val tokens = LocalSypherTokens.current
     val spacing = LocalSypherSpacing.current
@@ -235,12 +236,12 @@ fun DiscoverScreen(
                     item {
                         EmptyStatePanel(
                             icon = Icons.Outlined.Explore,
-                            title = "Verify a Connection to Discover Models",
-                            description = "${catalog.reason}\n\nSypher Labs only displays models returned by real authenticated provider discovery calls.",
+                            title = "Connect Sypher Cloud or Verify a BYOK Provider",
+                            description = "${catalog.reason}\n\nSypher Labs only displays models returned by real authenticated gateway and provider discovery calls.",
                             primaryActionLabel = "Connections",
                             onPrimaryAction = onNavigateToConnections,
-                            secondaryActionLabel = "Refresh",
-                            onSecondaryAction = onRefresh,
+                            secondaryActionLabel = "Sypher Cloud",
+                            onSecondaryAction = onOpenAccountAccess,
                         )
                     }
 
@@ -392,8 +393,10 @@ private fun DiscoveredModelCard(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            if (model.sourceConnectionName.isNotBlank()) {
-                StatusPill(text = model.sourceConnectionName, leadingDot = false)
+            if (model.isManagedCloud) {
+                StatusPill(text = "Sypher Cloud", inverted = false, leadingDot = true)
+            } else if (model.sourceConnectionName.isNotBlank()) {
+                StatusPill(text = "BYOK · ${model.sourceConnectionName}", leadingDot = false)
             }
             model.ownedBy?.let { owner ->
                 StatusPill(text = owner, leadingDot = false)

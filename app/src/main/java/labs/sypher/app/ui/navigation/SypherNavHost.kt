@@ -26,6 +26,10 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -39,8 +43,12 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
+import kotlinx.coroutines.launch
 import labs.sypher.app.di.AppContainer
 import labs.sypher.app.di.viewModelFactory
+import labs.sypher.app.domain.model.CloudAuthState
+import labs.sypher.app.ui.components.AccountAccessDialog
+import labs.sypher.app.ui.components.GuestTransferDialog
 import labs.sypher.app.ui.components.SypherTopBar
 import labs.sypher.app.ui.screens.agents.AgentsScreen
 import labs.sypher.app.ui.screens.agents.AgentsViewModel
@@ -65,6 +73,22 @@ fun SypherAppShell(
     val backStackEntry by navController.currentBackStackEntryAsState()
     val currentDestination = SypherDestination.fromRoute(backStackEntry?.destination?.route)
     val tokens = LocalSypherTokens.current
+    val scope = rememberCoroutineScope()
+
+    val cloudRepo = container.sypherCloudRepository
+    val authState by cloudRepo.authState.collectAsStateWithLifecycle()
+    val endpointInfo by cloudRepo.endpointInfo.collectAsStateWithLifecycle()
+    val pendingTransfer by cloudRepo.pendingGuestTransfer.collectAsStateWithLifecycle()
+    val transferError by cloudRepo.transferError.collectAsStateWithLifecycle()
+    val isTransferring by cloudRepo.isTransferringGuest.collectAsStateWithLifecycle()
+
+    var showAccountDialog by remember { mutableStateOf(false) }
+    var accountCreateMode by remember { mutableStateOf(false) }
+
+    fun openAccountModal(createAccount: Boolean = false) {
+        accountCreateMode = createAccount
+        showAccountDialog = true
+    }
 
     fun navigateTo(destination: SypherDestination) {
         if (destination == currentDestination) return
@@ -108,6 +132,10 @@ fun SypherAppShell(
                     WindowInsets.safeDrawing
                 },
                 topBar = {
+                    val accountLabel = when (val auth = authState) {
+                        is CloudAuthState.SignedIn -> "@${auth.username}"
+                        is CloudAuthState.Guest -> "Guest"
+                    }
                     SypherTopBar(
                         title = currentDestination.title,
                         subtitle = currentDestination.subtitle,
@@ -115,6 +143,9 @@ fun SypherAppShell(
                         showSettingsAction = !useRail && currentDestination != SypherDestination.Settings,
                         onBackClick = { navController.popBackStack() },
                         onSettingsClick = { navigateTo(SypherDestination.Settings) },
+                        accountChipLabel = accountLabel,
+                        isSignedInAccount = authState is CloudAuthState.SignedIn,
+                        onAccountClick = { openAccountModal(createAccount = false) },
                     )
                 },
                 bottomBar = {
@@ -130,6 +161,7 @@ fun SypherAppShell(
                     navController = navController,
                     container = container,
                     onNavigate = ::navigateTo,
+                    onOpenAccountModal = ::openAccountModal,
                     modifier = Modifier
                         .fillMaxSize()
                         .padding(innerPadding)
@@ -137,6 +169,40 @@ fun SypherAppShell(
                 )
             }
         }
+    }
+
+    if (showAccountDialog) {
+        AccountAccessDialog(
+            authState = authState,
+            endpointInfo = endpointInfo,
+            initialModeCreateAccount = accountCreateMode,
+            onContinueAsGuest = {
+                cloudRepo.continueAsGuest()
+            },
+            onSignIn = { u, p -> cloudRepo.signIn(u, p) },
+            onRegister = { u, p -> cloudRepo.register(u, p) },
+            onSignOut = { cloudRepo.signOut() },
+            onSaveCloudEndpoint = { url -> cloudRepo.setCloudEndpointOverride(url) },
+            onDismiss = { showAccountDialog = false },
+        )
+    }
+
+    pendingTransfer?.let { offer ->
+        GuestTransferDialog(
+            offer = offer,
+            transferError = transferError,
+            isTransferring = isTransferring,
+            onApprove = {
+                scope.launch {
+                    cloudRepo.approveGuestTransfer()
+                }
+            },
+            onDecline = {
+                scope.launch {
+                    cloudRepo.declineGuestTransfer()
+                }
+            },
+        )
     }
 }
 
@@ -246,6 +312,7 @@ private fun SypherNavHost(
     navController: NavHostController,
     container: AppContainer,
     onNavigate: (SypherDestination) -> Unit,
+    onOpenAccountModal: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     NavHost(
@@ -260,6 +327,7 @@ private fun SypherNavHost(
                         preferencesRepository = container.preferencesRepository,
                         connectionRepository = container.connectionRepository,
                         agentRepository = container.agentRepository,
+                        sypherCloudRepository = container.sypherCloudRepository,
                     )
                 },
             )
@@ -270,6 +338,9 @@ private fun SypherNavHost(
                 onToggleStep = viewModel::toggleStep,
                 onMarkStepCompleted = viewModel::markStepCompleted,
                 onResetOnboarding = viewModel::resetOnboarding,
+                onContinueAsGuest = viewModel::continueAsGuest,
+                onOpenSignIn = { onOpenAccountModal(false) },
+                onOpenCreateAccount = { onOpenAccountModal(true) },
             )
         }
 
@@ -291,6 +362,7 @@ private fun SypherNavHost(
                 onSelectModel = viewModel::selectModel,
                 onNavigateToConnections = { onNavigate(SypherDestination.Connections) },
                 onNavigateToChat = { onNavigate(SypherDestination.Chat) },
+                onOpenAccountAccess = { onOpenAccountModal(false) },
             )
         }
 
@@ -301,6 +373,7 @@ private fun SypherNavHost(
                         chatRepository = container.chatRepository,
                         connectionRepository = container.connectionRepository,
                         preferencesRepository = container.preferencesRepository,
+                        sypherCloudRepository = container.sypherCloudRepository,
                     )
                 },
             )
@@ -317,6 +390,17 @@ private fun SypherNavHost(
                 onDismissModelPicker = viewModel::dismissModelPicker,
                 onSelectConnectionAndModel = viewModel::selectConnectionAndModel,
                 onNavigateToConnections = { onNavigate(SypherDestination.Connections) },
+                onSelectCloudModel = viewModel::selectCloudModel,
+                onOpenChatsDrawer = viewModel::openChatsDrawer,
+                onDismissChatsDrawer = viewModel::dismissChatsDrawer,
+                onNewConversation = viewModel::startNewConversation,
+                onOpenConversation = viewModel::openConversation,
+                onLoadMoreConversations = viewModel::loadMoreConversations,
+                onLoadOlderMessages = viewModel::loadOlderMessages,
+                onRenameConversation = viewModel::renameConversation,
+                onDeleteConversation = viewModel::deleteConversation,
+                onOpenAccountAccess = { onOpenAccountModal(false) },
+                onDismissGuestBanner = viewModel::dismissGuestBanner,
             )
         }
 
@@ -384,6 +468,7 @@ private fun SypherNavHost(
                         agentRepository = container.agentRepository,
                         credentialVault = container.credentialVault,
                         resetWorkspaceAction = container::resetAllWorkspaceData,
+                        sypherCloudRepository = container.sypherCloudRepository,
                     )
                 },
             )
@@ -401,6 +486,7 @@ private fun SypherNavHost(
                 onDismissResetConfirmDialog = viewModel::dismissResetConfirmDialog,
                 onConfirmResetWorkspace = viewModel::confirmResetWorkspace,
                 onDismissStatusNotice = viewModel::clearStatusNotice,
+                onOpenAccountAccess = { onOpenAccountModal(false) },
             )
         }
     }

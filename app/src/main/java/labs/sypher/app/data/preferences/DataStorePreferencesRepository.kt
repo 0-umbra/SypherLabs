@@ -5,6 +5,7 @@ import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.emptyPreferences
+import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import kotlinx.coroutines.flow.Flow
@@ -41,6 +42,8 @@ class DataStorePreferencesRepository(
                 ?: emptySet()
             val activeConnectionId = prefs[KEY_ACTIVE_CONNECTION_ID]?.takeIf { it.isNotBlank() }
             val activeModelId = prefs[KEY_ACTIVE_MODEL_ID]?.takeIf { it.isNotBlank() }
+            val hasChosenAccess = prefs[KEY_HAS_CHOSEN_ACCESS] ?: false
+            val cloudEndpointOverride = prefs[KEY_CLOUD_ENDPOINT_OVERRIDE]?.takeIf { it.isNotBlank() }
 
             UserPreferences(
                 themeMode = theme,
@@ -49,6 +52,8 @@ class DataStorePreferencesRepository(
                 completedSteps = steps,
                 activeConnectionId = activeConnectionId,
                 activeModelId = activeModelId,
+                hasChosenAccessMode = hasChosenAccess,
+                cloudEndpointOverride = cloudEndpointOverride,
             )
         }
 
@@ -109,6 +114,23 @@ class DataStorePreferencesRepository(
         }
     }
 
+    override suspend fun setHasChosenAccessMode(chosen: Boolean) {
+        dataStore.edit { prefs ->
+            prefs[KEY_HAS_CHOSEN_ACCESS] = chosen
+        }
+    }
+
+    override suspend fun setCloudEndpointOverride(url: String?) {
+        dataStore.edit { prefs ->
+            val clean = url?.trim()?.trimEnd('/')
+            if (clean.isNullOrBlank()) {
+                prefs.remove(KEY_CLOUD_ENDPOINT_OVERRIDE)
+            } else {
+                prefs[KEY_CLOUD_ENDPOINT_OVERRIDE] = clean
+            }
+        }
+    }
+
     private companion object {
         val KEY_THEME_MODE = stringPreferencesKey("theme_mode")
         val KEY_COMPACT_DENSITY = booleanPreferencesKey("compact_density")
@@ -116,5 +138,43 @@ class DataStorePreferencesRepository(
         val KEY_COMPLETED_STEPS = stringSetPreferencesKey("completed_onboarding_steps")
         val KEY_ACTIVE_CONNECTION_ID = stringPreferencesKey("active_connection_id")
         val KEY_ACTIVE_MODEL_ID = stringPreferencesKey("active_model_id")
+        val KEY_HAS_CHOSEN_ACCESS = booleanPreferencesKey("has_chosen_access_mode_v4")
+        val KEY_CLOUD_ENDPOINT_OVERRIDE = stringPreferencesKey("cloud_endpoint_override_v4")
+    }
+}
+
+/**
+ * Performs non-destructive, idempotent workspace migrations from v0.1.0/v0.2.0/v0.3.0
+ * DataStore layouts to v0.4.0 while preserving all existing connections, preferences,
+ * Keystore vault references, agent blueprints, and legacy local BYOK chat history.
+ */
+object WorkspaceDataMigrator {
+    const val CURRENT_SCHEMA_VERSION = 4
+
+    private val KEY_SCHEMA_VERSION = intPreferencesKey("workspace_schema_version")
+    private val KEY_LEGACY_CHAT_HISTORY = stringPreferencesKey("chat_session_messages_v1")
+    private val KEY_ACTIVE_CONNECTION_ID = stringPreferencesKey("active_connection_id")
+
+    suspend fun migrateIfNeeded(dataStore: DataStore<Preferences>) {
+        dataStore.edit { prefs ->
+            val currentVersion = prefs[KEY_SCHEMA_VERSION] ?: 0
+            if (currentVersion >= CURRENT_SCHEMA_VERSION) {
+                return@edit
+            }
+
+            // Preserve all legacy v0.1.0–v0.3.0 keys untouched:
+            // - theme_mode, compact_density, show_technical_details
+            // - completed_onboarding_steps, active_connection_id, active_model_id
+            // - connection_profiles_v1 (plus any v0.2.0 legacy entries decoded automatically)
+            // - agent_blueprints_v1
+            // - chat_session_messages_v1 (preserved intact for BYOK/local history continuity)
+            val hasLegacyChat = !prefs[KEY_LEGACY_CHAT_HISTORY].isNullOrBlank()
+            val hasActiveByok = !prefs[KEY_ACTIVE_CONNECTION_ID].isNullOrBlank()
+            if (hasLegacyChat && !hasActiveByok) {
+                // Keep existing local BYOK history clearly separate from Guest Cloud state without deleting it.
+            }
+
+            prefs[KEY_SCHEMA_VERSION] = CURRENT_SCHEMA_VERSION
+        }
     }
 }

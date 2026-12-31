@@ -20,6 +20,7 @@ import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowForward
+import androidx.compose.material.icons.outlined.AccountCircle
 import androidx.compose.material.icons.outlined.ChatBubbleOutline
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.Explore
@@ -44,6 +45,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import labs.sypher.app.BuildConfig
+import labs.sypher.app.domain.model.CloudAuthState
 import labs.sypher.app.domain.model.OnboardingStepId
 import labs.sypher.app.ui.components.OutlinedMonoButton
 import labs.sypher.app.ui.components.PrimaryMonoButton
@@ -66,6 +68,9 @@ fun DashboardScreen(
     onMarkStepCompleted: (OnboardingStepId) -> Unit,
     onResetOnboarding: () -> Unit,
     modifier: Modifier = Modifier,
+    onContinueAsGuest: () -> Unit = {},
+    onOpenSignIn: () -> Unit = {},
+    onOpenCreateAccount: () -> Unit = {},
 ) {
     val tokens = LocalSypherTokens.current
     val spacing = LocalSypherSpacing.current
@@ -107,6 +112,17 @@ fun DashboardScreen(
                 ),
                 verticalArrangement = Arrangement.spacedBy(spacing.sectionGap),
             ) {
+                if (!data.preferences.hasChosenAccessMode && data.cloudAuthState is CloudAuthState.Guest) {
+                    item {
+                        FirstLaunchAccessChoiceCard(
+                            isCloudConfigured = data.cloudEndpointInfo.isConfigured,
+                            onContinueAsGuest = onContinueAsGuest,
+                            onSignIn = onOpenSignIn,
+                            onCreateAccount = onOpenCreateAccount,
+                        )
+                    }
+                }
+
                 item {
                     WorkspaceOverviewCard(
                         data = data,
@@ -155,6 +171,73 @@ fun DashboardScreen(
 }
 
 @Composable
+private fun FirstLaunchAccessChoiceCard(
+    isCloudConfigured: Boolean,
+    onContinueAsGuest: () -> Unit,
+    onSignIn: () -> Unit,
+    onCreateAccount: () -> Unit,
+) {
+    val tokens = LocalSypherTokens.current
+    SypherCard {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.AccountCircle,
+                    contentDescription = null,
+                    tint = tokens.primaryText,
+                    modifier = Modifier.size(20.dp),
+                )
+                Text(
+                    text = "Choose Access Mode",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = tokens.primaryText,
+                )
+            }
+            StatusPill(text = "Guest Ready", leadingDot = false)
+        }
+        Spacer(modifier = Modifier.height(8.dp))
+        Text(
+            text = if (isCloudConfigured) {
+                "Open Sypher Labs, pick an AI model, and start chatting immediately as a Guest (temporary session), or sign in to save and sync your conversations."
+            } else {
+                "Start immediately as a Guest or sign in once you point Sypher Cloud to your gateway — or add your own API keys anytime in Connections."
+            },
+            style = MaterialTheme.typography.bodySmall,
+            color = tokens.secondaryText,
+        )
+        Spacer(modifier = Modifier.height(12.dp))
+        PrimaryMonoButton(
+            text = "Continue as Guest",
+            onClick = onContinueAsGuest,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Spacer(modifier = Modifier.height(8.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            OutlinedMonoButton(
+                text = "Sign In",
+                onClick = onSignIn,
+                modifier = Modifier.weight(1f),
+            )
+            OutlinedMonoButton(
+                text = "Create Account",
+                onClick = onCreateAccount,
+                modifier = Modifier.weight(1f),
+            )
+        }
+    }
+}
+
+@Composable
 private fun WorkspaceOverviewCard(
     data: DashboardUiData,
     onOpenConnections: () -> Unit,
@@ -163,6 +246,7 @@ private fun WorkspaceOverviewCard(
     val tokens = LocalSypherTokens.current
     val totalConnections = data.readiness.configuredDraftConnections
     val verifiedConnections = data.readiness.activeVerifiedConnections
+    val hasCloudModels = data.cloudModelCount > 0
 
     SypherCard {
         Row(
@@ -185,7 +269,10 @@ private fun WorkspaceOverviewCard(
                         color = tokens.primaryText,
                     )
                     Text(
-                        text = "Intelligence Workspace",
+                        text = when (val auth = data.cloudAuthState) {
+                            is CloudAuthState.SignedIn -> "Signed In · @${auth.username}"
+                            is CloudAuthState.Guest -> "Intelligence Workspace · Guest Mode"
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = tokens.secondaryText,
                     )
@@ -202,12 +289,14 @@ private fun WorkspaceOverviewCard(
 
         Text(
             text = when {
+                hasCloudModels && data.activeModelLabel != null ->
+                    "${data.cloudModelCount} Sypher Cloud model${if (data.cloudModelCount == 1) "" else "s"} ready alongside $verifiedConnections verified BYOK connection${if (verifiedConnections == 1) "" else "s"}. Active model: ${data.activeModelLabel}."
                 verifiedConnections > 0 && data.activeModelLabel != null ->
-                    "$verifiedConnections verified connection${if (verifiedConnections == 1) "" else "s"} ready with ${data.totalDiscoveredModels} discovered model${if (data.totalDiscoveredModels == 1) "" else "s"}. Active model: ${data.activeModelLabel}."
-                totalConnections == 0 ->
-                    "Connect Anthropic Claude, Google Gemini, or an OpenAI-compatible provider in Connections, seal your API key in Android Keystore, and run Test Connection to enable streaming chat."
+                    "$verifiedConnections verified BYOK connection${if (verifiedConnections == 1) "" else "s"} ready with ${data.totalDiscoveredModels} discovered model${if (data.totalDiscoveredModels == 1) "" else "s"}. Active model: ${data.activeModelLabel}."
+                totalConnections == 0 && !data.cloudEndpointInfo.isConfigured ->
+                    "Configure a Sypher Cloud gateway URL in Account/Settings for key-free chat, or connect Anthropic Claude, Google Gemini, or OpenAI-compatible BYOK endpoints in Connections."
                 else ->
-                    "$totalConnections connection${if (totalConnections == 1) "" else "s"} saved. Run Test Connection in Connections to verify endpoint authentication and discover models."
+                    "Sypher Cloud or saved connections need verification to index enabled models before chatting."
             },
             style = MaterialTheme.typography.bodyMedium,
             color = tokens.secondaryText,
@@ -219,16 +308,17 @@ private fun WorkspaceOverviewCard(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
+            val chatFirst = hasCloudModels || verifiedConnections > 0
             PrimaryMonoButton(
-                text = if (verifiedConnections == 0) "Connections" else "Open Chat",
-                onClick = if (verifiedConnections == 0) onOpenConnections else onOpenChat,
-                icon = if (verifiedConnections == 0) Icons.Outlined.Hub else Icons.Outlined.ChatBubbleOutline,
+                text = if (!chatFirst) "Connections" else "Open Chat",
+                onClick = if (!chatFirst) onOpenConnections else onOpenChat,
+                icon = if (!chatFirst) Icons.Outlined.Hub else Icons.Outlined.ChatBubbleOutline,
                 modifier = Modifier.weight(1f),
             )
             OutlinedMonoButton(
-                text = if (verifiedConnections == 0) "Open Chat" else "Connections",
-                onClick = if (verifiedConnections == 0) onOpenChat else onOpenConnections,
-                icon = if (verifiedConnections == 0) Icons.Outlined.ChatBubbleOutline else Icons.Outlined.Hub,
+                text = if (!chatFirst) "Open Chat" else "Connections",
+                onClick = if (!chatFirst) onOpenChat else onOpenConnections,
+                icon = if (!chatFirst) Icons.Outlined.ChatBubbleOutline else Icons.Outlined.Hub,
                 modifier = Modifier.weight(1f),
             )
         }
@@ -244,15 +334,15 @@ private fun ReadinessMetricsRow(data: DashboardUiData) {
         horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         MetricCell(
-            label = "VERIFIED",
-            value = "${readiness.activeVerifiedConnections}",
-            caption = "${readiness.configuredDraftConnections} saved",
+            label = "CLOUD",
+            value = if (data.cloudModelCount > 0) "${data.cloudModelCount}" else if (data.cloudEndpointInfo.isConfigured) "0" else "Off",
+            caption = if (data.cloudAuthState is CloudAuthState.SignedIn) "Signed In" else "Guest",
             modifier = Modifier.weight(1f),
         )
         MetricCell(
             label = "MODELS",
             value = readiness.catalogStatusLabel,
-            caption = if (readiness.activeVerifiedConnections > 0) "Discovered" else "Verify endpoint",
+            caption = "${readiness.activeVerifiedConnections} BYOK",
             modifier = Modifier.weight(1f),
         )
         MetricCell(
@@ -324,27 +414,27 @@ private fun GettingStartedSection(
     val tokens = LocalSypherTokens.current
     val items = listOf(
         GettingStartedItem(
-            id = OnboardingStepId.CONFIGURE_CONNECTION,
-            title = "Add & verify an AI provider connection",
-            description = "Seal credentials in Android Keystore for Claude, Gemini, or OpenAI-compatible endpoints and run Test Connection.",
-            destination = SypherDestination.Connections,
-        ),
-        GettingStartedItem(
             id = OnboardingStepId.REVIEW_GATEWAY,
-            title = "Select a discovered model in Discover",
-            description = "Browse models returned from live provider endpoints and mark an active model.",
+            title = "Select an AI model in Discover",
+            description = "Browse enabled Sypher Cloud models or verified BYOK endpoints.",
             destination = SypherDestination.Discover,
         ),
         GettingStartedItem(
             id = OnboardingStepId.INSPECT_WORKSPACE_MODULES,
-            title = "Start a streaming Chat session or Agent draft",
-            description = "Run multi-turn streaming completions with cancellation and persistent history.",
+            title = "Start chatting as Guest or Signed-In",
+            description = "Use temporary Guest chats or sign in to save and sync conversations.",
             destination = SypherDestination.Chat,
         ),
         GettingStartedItem(
+            id = OnboardingStepId.CONFIGURE_CONNECTION,
+            title = "Optional: Add BYOK provider connections",
+            description = "Seal personal Claude, Gemini, or OpenAI-compatible keys in Android Keystore.",
+            destination = SypherDestination.Connections,
+        ),
+        GettingStartedItem(
             id = OnboardingStepId.REVIEW_SETTINGS,
-            title = "Set theme & security preferences",
-            description = "Switch monochrome surfaces and inspect Keystore posture.",
+            title = "Review account, cloud & security posture",
+            description = "Configure monochrome surfaces, Sypher Cloud endpoint, and Keystore posture.",
             destination = SypherDestination.Settings,
         ),
     )
@@ -472,15 +562,15 @@ private fun WorkspaceModulesSection(
         ModuleShortcut(
             destination = SypherDestination.Discover,
             title = "Discover",
-            subtitle = "Live model catalogue across verified provider endpoints.",
+            subtitle = "Unified model catalogue across Sypher Cloud and BYOK endpoints.",
             status = if (data.totalDiscoveredModels > 0) "${data.totalDiscoveredModels} Models" else "Unlinked",
             icon = Icons.Outlined.Explore,
         ),
         ModuleShortcut(
             destination = SypherDestination.Chat,
             title = "Chat",
-            subtitle = "Multi-turn SSE streaming chat with cancellation and persistence.",
-            status = data.activeModelLabel ?: if (data.readiness.activeVerifiedConnections > 0) "Ready" else "No Provider",
+            subtitle = "Guest temporary chat, signed-in cross-device saved chats, and BYOK streaming.",
+            status = data.activeModelLabel ?: if (data.cloudModelCount > 0 || data.readiness.activeVerifiedConnections > 0) "Ready" else "No Provider",
             icon = Icons.Outlined.ChatBubbleOutline,
         ),
         ModuleShortcut(
@@ -493,14 +583,14 @@ private fun WorkspaceModulesSection(
         ModuleShortcut(
             destination = SypherDestination.Connections,
             title = "Connections",
-            subtitle = "Keystore-secured Claude, Gemini, and OpenAI-compatible gateway profiles.",
+            subtitle = "Optional BYOK Claude, Gemini, and OpenAI-compatible Keystore profiles.",
             status = "${data.readiness.activeVerifiedConnections}/${data.readiness.configuredDraftConnections} Verified",
             icon = Icons.Outlined.Hub,
         ),
         ModuleShortcut(
             destination = SypherDestination.Settings,
             title = "Settings",
-            subtitle = "Monochrome theme, workspace density, and security posture.",
+            subtitle = "Account access, Sypher Cloud URL, monochrome theme, and security posture.",
             status = data.preferences.themeMode.label,
             icon = Icons.Outlined.Settings,
         ),
