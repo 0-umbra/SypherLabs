@@ -425,7 +425,7 @@ class AnthropicClaudeGatewayTest {
         server.enqueue(
             MockResponse()
                 .setResponseCode(200)
-                .setBody("""{"data":[{"id":"claude-1"},{"id":"claude-2"},{"id":"claude-3"}]}"""),
+                .setBody("""{"data":[{"id":"claude-1"},{"id":"claude-2"},{"id":"claude-3"},{"id":"claude-4"},{"id":"claude-5"}]}"""),
         )
         val tooBig = tightGateway.probeConnection(testProfile()) as GatewayProbeResult.Failed
         assertTrue(tooBig.failure is GatewayFailure.ResponseTooLarge)
