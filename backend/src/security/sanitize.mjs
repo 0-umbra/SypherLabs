@@ -11,6 +11,7 @@ const REDACTION_PATTERNS = [
 export function collectKnownSecrets(config) {
   const list = [];
   if (config?.accessTokenSecret) list.push(config.accessTokenSecret);
+  if (config?.abuseHmacSecret) list.push(config.abuseHmacSecret);
   if (config?.upstream?.anthropic?.apiKey) list.push(config.upstream.anthropic.apiKey);
   if (config?.upstream?.gemini?.apiKey) list.push(config.upstream.gemini.apiKey);
   if (config?.upstream?.openai?.apiKey) list.push(config.upstream.openai.apiKey);

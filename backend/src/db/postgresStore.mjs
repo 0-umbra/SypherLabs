@@ -4,7 +4,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const MIGRATION_PATH = path.resolve(__dirname, '../../migrations/001_initial_postgres.sql');
+const MIGRATION_001_PATH = path.resolve(__dirname, '../../migrations/001_initial_postgres.sql');
+const MIGRATION_002_PATH = path.resolve(__dirname, '../../migrations/002_guest_abuse_controls_postgres.sql');
 
 export class PostgresStore {
   constructor(databaseUrl) {
@@ -53,11 +54,20 @@ export class PostgresStore {
 
   async migrate() {
     const pool = await this.ensurePool();
-    const sql = fs.readFileSync(MIGRATION_PATH, 'utf8');
-    await pool.query(sql);
+    const sql001 = fs.readFileSync(MIGRATION_001_PATH, 'utf8');
+    await pool.query(sql001);
     await pool.query(
       `INSERT INTO schema_migrations (version, name, applied_at)
        VALUES (1, '001_initial_postgres', $1)
+       ON CONFLICT (version) DO NOTHING`,
+      [Date.now()],
+    );
+
+    const sql002 = fs.readFileSync(MIGRATION_002_PATH, 'utf8');
+    await pool.query(sql002);
+    await pool.query(
+      `INSERT INTO schema_migrations (version, name, applied_at)
+       VALUES (2, '002_guest_abuse_controls_postgres', $1)
        ON CONFLICT (version) DO NOTHING`,
       [Date.now()],
     );
@@ -112,6 +122,7 @@ export class PostgresStore {
   async createGuestAndSession({
     guestId,
     installIdHash,
+    networkSignalHash = null,
     sessionId,
     refreshTokenHash,
     refreshFamilyId,
@@ -121,9 +132,9 @@ export class PostgresStore {
   }) {
     return this.withTransaction(async (client) => {
       await client.query(
-        `INSERT INTO guest_sessions (id, install_id_hash, created_at, expires_at, revoked_at)
-         VALUES ($1, $2, $3, $4, NULL)`,
-        [guestId, installIdHash, now, guestExpiresAt],
+        `INSERT INTO guest_sessions (id, install_id_hash, network_signal_hash, created_at, expires_at, revoked_at)
+         VALUES ($1, $2, $3, $4, $5, NULL)`,
+        [guestId, installIdHash, networkSignalHash, now, guestExpiresAt],
       );
       await client.query(
         `INSERT INTO auth_sessions
@@ -132,6 +143,102 @@ export class PostgresStore {
         [sessionId, guestId, refreshTokenHash, refreshFamilyId, now, sessionExpiresAt, now],
       );
       return { guestId, sessionId, refreshFamilyId };
+    });
+  }
+
+  async issueGuestSessionWithLimits({
+    guestId,
+    installIdHash,
+    networkSignalHash,
+    sessionId,
+    refreshTokenHash,
+    refreshFamilyId,
+    guestExpiresAt,
+    sessionExpiresAt,
+    hourKey,
+    dayKey,
+    hourlyLimit,
+    dailyLimit,
+    now,
+  }) {
+    return this.withTransaction(async (client) => {
+      // Insert in deterministic window_type order ('day' < 'hour') to prevent lock inversion
+      await client.query(
+        `INSERT INTO guest_issuance_ledger (signal_hash, window_type, window_key, issuance_count, updated_at)
+         VALUES ($1, 'day', $2, 0, $3)
+         ON CONFLICT (signal_hash, window_type, window_key) DO NOTHING`,
+        [networkSignalHash, dayKey, now],
+      );
+      await client.query(
+        `INSERT INTO guest_issuance_ledger (signal_hash, window_type, window_key, issuance_count, updated_at)
+         VALUES ($1, 'hour', $2, 0, $3)
+         ON CONFLICT (signal_hash, window_type, window_key) DO NOTHING`,
+        [networkSignalHash, hourKey, now],
+      );
+
+      const res = await client.query(
+        `SELECT window_type, issuance_count
+         FROM guest_issuance_ledger
+         WHERE signal_hash = $1
+           AND ((window_type = 'day' AND window_key = $2) OR (window_type = 'hour' AND window_key = $3))
+         ORDER BY window_type ASC, window_key ASC
+         FOR UPDATE`,
+        [networkSignalHash, dayKey, hourKey],
+      );
+
+      let dayCount = 0;
+      let hourCount = 0;
+      for (const row of res.rows) {
+        if (row.window_type === 'day') dayCount = Number(row.issuance_count);
+        if (row.window_type === 'hour') hourCount = Number(row.issuance_count);
+      }
+
+      if (dayCount >= dailyLimit) {
+        return {
+          allowed: false,
+          reason: 'GUEST_ISSUANCE_LIMIT_EXCEEDED',
+          window: 'day',
+          count: dayCount,
+          limit: dailyLimit,
+        };
+      }
+      if (hourCount >= hourlyLimit) {
+        return {
+          allowed: false,
+          reason: 'GUEST_ISSUANCE_LIMIT_EXCEEDED',
+          window: 'hour',
+          count: hourCount,
+          limit: hourlyLimit,
+        };
+      }
+
+      await client.query(
+        `UPDATE guest_issuance_ledger
+         SET issuance_count = issuance_count + 1, updated_at = $1
+         WHERE signal_hash = $2
+           AND ((window_type = 'day' AND window_key = $3) OR (window_type = 'hour' AND window_key = $4))`,
+        [now, networkSignalHash, dayKey, hourKey],
+      );
+
+      await client.query(
+        `DELETE FROM guest_issuance_ledger WHERE signal_hash = $1 AND updated_at < $2`,
+        [networkSignalHash, now - 3 * 86_400_000],
+      );
+
+      await client.query(
+        `INSERT INTO guest_sessions (id, install_id_hash, network_signal_hash, created_at, expires_at, revoked_at)
+         VALUES ($1, $2, $3, $4, $5, NULL)`,
+        [guestId, installIdHash, networkSignalHash, now, guestExpiresAt],
+      );
+
+      await client.query(
+        `INSERT INTO auth_sessions
+           (id, subject_type, user_id, guest_id, refresh_token_hash, refresh_family_id, replaced_by_session_id, created_at, expires_at, revoked_at, last_seen_at)
+         VALUES ($1, 'guest', NULL, $2, $3, $4, NULL, $5, $6, NULL, $7)`,
+        [sessionId, guestId, refreshTokenHash, refreshFamilyId, now, sessionExpiresAt, now],
+      );
+
+      return { allowed: true, guestId, sessionId, refreshFamilyId };
     });
   }
 
@@ -150,9 +257,12 @@ export class PostgresStore {
     const pool = await this.ensurePool();
     const res = await pool.query(
       `SELECT s.id, s.subject_type, s.user_id, s.guest_id, s.refresh_family_id,
-              s.created_at, s.expires_at, s.revoked_at, u.username
+              s.created_at, s.expires_at, s.revoked_at, u.username,
+              g.revoked_at AS guest_revoked_at, g.expires_at AS guest_expires_at,
+              g.network_signal_hash AS guest_network_signal_hash
        FROM auth_sessions s
        LEFT JOIN users u ON u.id = s.user_id
+       LEFT JOIN guest_sessions g ON g.id = s.guest_id
        WHERE s.id = $1`,
       [sessionId],
     );
@@ -168,6 +278,9 @@ export class PostgresStore {
       createdAt: Number(row.created_at),
       expiresAt: Number(row.expires_at),
       revokedAt: row.revoked_at != null ? Number(row.revoked_at) : null,
+      guestRevokedAt: row.guest_revoked_at != null ? Number(row.guest_revoked_at) : null,
+      guestExpiresAt: row.guest_expires_at != null ? Number(row.guest_expires_at) : null,
+      guestNetworkSignalHash: row.guest_network_signal_hash ?? null,
     };
   }
 
@@ -175,14 +288,19 @@ export class PostgresStore {
     refreshTokenHash,
     nextSessionId,
     nextRefreshTokenHash,
+    userExpiresAt,
+    guestExpiresAt,
     nextExpiresAt,
     now,
   }) {
     return this.withTransaction(async (client) => {
       const res = await client.query(
-        `SELECT s.*, u.username
+        `SELECT s.*, u.username,
+                g.revoked_at AS guest_revoked_at,
+                g.expires_at AS guest_expires_at
          FROM auth_sessions s
          LEFT JOIN users u ON u.id = s.user_id
+         LEFT JOIN guest_sessions g ON g.id = s.guest_id
          WHERE s.refresh_token_hash = $1
          FOR UPDATE OF s`,
         [refreshTokenHash],
@@ -190,19 +308,38 @@ export class PostgresStore {
       const current = res.rows[0];
       if (!current) return { outcome: 'NOT_FOUND' };
 
-      if (current.revoked_at !== null) {
+      if (
+        current.revoked_at !== null ||
+        (current.subject_type === 'guest' && current.guest_revoked_at !== null)
+      ) {
         await client.query(
           `UPDATE auth_sessions SET revoked_at = $1
            WHERE refresh_family_id = $2 AND revoked_at IS NULL`,
           [now, current.refresh_family_id],
         );
+        if (current.guest_id) {
+          await client.query(
+            `UPDATE guest_sessions SET revoked_at = $1 WHERE id = $2 AND revoked_at IS NULL`,
+            [now, current.guest_id],
+          );
+        }
         return { outcome: 'REUSE_REVOKED' };
       }
 
-      if (Number(current.expires_at) <= now) {
+      if (
+        Number(current.expires_at) <= now ||
+        (current.subject_type === 'guest' &&
+          current.guest_expires_at !== null &&
+          Number(current.guest_expires_at) <= now)
+      ) {
         await client.query(`UPDATE auth_sessions SET revoked_at = $1 WHERE id = $2`, [now, current.id]);
         return { outcome: 'EXPIRED' };
       }
+
+      const resolvedExpiresAt =
+        current.subject_type === 'user'
+          ? (userExpiresAt ?? nextExpiresAt)
+          : (guestExpiresAt ?? nextExpiresAt);
 
       await client.query(
         `UPDATE auth_sessions
@@ -223,10 +360,17 @@ export class PostgresStore {
           nextRefreshTokenHash,
           current.refresh_family_id,
           now,
-          nextExpiresAt,
+          resolvedExpiresAt,
           now,
         ],
       );
+
+      if (current.subject_type === 'guest' && current.guest_id) {
+        await client.query(
+          `UPDATE guest_sessions SET expires_at = $1 WHERE id = $2`,
+          [resolvedExpiresAt, current.guest_id],
+        );
+      }
 
       return {
         outcome: 'ROTATED',
@@ -237,18 +381,30 @@ export class PostgresStore {
           guestId: current.guest_id ?? null,
           username: current.username ?? null,
           refreshFamilyId: current.refresh_family_id,
+          expiresAt: resolvedExpiresAt,
         },
       };
     });
   }
 
   async revokeSessionFamily(familyId, now) {
-    const pool = await this.ensurePool();
-    await pool.query(
-      `UPDATE auth_sessions SET revoked_at = $1
-       WHERE refresh_family_id = $2 AND revoked_at IS NULL`,
-      [now, familyId],
-    );
+    await this.withTransaction(async (client) => {
+      await client.query(
+        `UPDATE auth_sessions SET revoked_at = $1
+         WHERE refresh_family_id = $2 AND revoked_at IS NULL`,
+        [now, familyId],
+      );
+      await client.query(
+        `UPDATE guest_sessions SET revoked_at = $1
+         WHERE revoked_at IS NULL
+           AND id IN (
+             SELECT DISTINCT guest_id
+             FROM auth_sessions
+             WHERE refresh_family_id = $2 AND guest_id IS NOT NULL
+           )`,
+        [now, familyId],
+      );
+    });
   }
 
   async createConversation({ id, userId, title, activeModelId, importBatchId = null, now }) {
@@ -525,62 +681,133 @@ export class PostgresStore {
     };
   }
 
-  async reserveDailyRequest({ subjectKey, dayUtc, requestLimit, tokenLimit, now }) {
+  async reserveDailyRequest({
+    subjectKey,
+    secondarySubject = null,
+    dayUtc,
+    requestLimit,
+    tokenLimit,
+    now,
+  }) {
     return this.withTransaction(async (client) => {
-      await client.query(
-        `INSERT INTO daily_usage_ledger (subject_key, day_utc, requests_count, tokens_count, updated_at)
-         VALUES ($1, $2, 0, 0, $3)
-         ON CONFLICT (subject_key, day_utc) DO NOTHING`,
-        [subjectKey, dayUtc, now],
-      );
+      const targets = [
+        { key: subjectKey, requestLimit, tokenLimit, scope: 'session' },
+      ];
+      if (secondarySubject && secondarySubject.subjectKey && secondarySubject.subjectKey !== subjectKey) {
+        targets.push({
+          key: secondarySubject.subjectKey,
+          requestLimit: secondarySubject.requestLimit,
+          tokenLimit: secondarySubject.tokenLimit,
+          scope: 'network',
+        });
+      }
+
+      const keysSorted = targets.map((t) => t.key).sort();
+      for (const key of keysSorted) {
+        await client.query(
+          `INSERT INTO daily_usage_ledger (subject_key, day_utc, requests_count, tokens_count, updated_at)
+           VALUES ($1, $2, 0, 0, $3)
+           ON CONFLICT (subject_key, day_utc) DO NOTHING`,
+          [key, dayUtc, now],
+        );
+      }
 
       const res = await client.query(
-        `SELECT requests_count, tokens_count
+        `SELECT subject_key, requests_count, tokens_count
          FROM daily_usage_ledger
-         WHERE subject_key = $1 AND day_utc = $2
+         WHERE subject_key = ANY($1::text[]) AND day_utc = $2
+         ORDER BY subject_key ASC
          FOR UPDATE`,
-        [subjectKey, dayUtc],
+        [keysSorted, dayUtc],
       );
-      const requestsCount = Number(res.rows[0].requests_count);
-      const tokensCount = Number(res.rows[0].tokens_count);
-
-      if (requestsCount >= requestLimit) {
-        return { allowed: false, reason: 'DAILY_REQUEST_QUOTA_EXCEEDED', requestsCount, tokensCount };
-      }
-      if (tokensCount >= tokenLimit) {
-        return { allowed: false, reason: 'DAILY_TOKEN_QUOTA_EXCEEDED', requestsCount, tokensCount };
+      const byKey = new Map(res.rows.map((r) => [r.subject_key, r]));
+      for (const target of targets) {
+        const row = byKey.get(target.key);
+        target.requestsCount = Number(row?.requests_count ?? 0);
+        target.tokensCount = Number(row?.tokens_count ?? 0);
       }
 
-      await client.query(
-        `UPDATE daily_usage_ledger SET requests_count = requests_count + 1, updated_at = $1
-         WHERE subject_key = $2 AND day_utc = $3`,
-        [now, subjectKey, dayUtc],
-      );
-      return { allowed: true, requestsCount: requestsCount + 1, tokensCount };
+      for (const target of targets) {
+        if (target.requestsCount >= target.requestLimit) {
+          return {
+            allowed: false,
+            reason:
+              target.scope === 'network'
+                ? 'GUEST_NETWORK_QUOTA_EXCEEDED'
+                : 'DAILY_REQUEST_QUOTA_EXCEEDED',
+            scope: target.scope,
+            requestsCount: targets[0].requestsCount,
+            tokensCount: targets[0].tokensCount,
+          };
+        }
+        if (target.tokensCount >= target.tokenLimit) {
+          return {
+            allowed: false,
+            reason:
+              target.scope === 'network'
+                ? 'GUEST_NETWORK_TOKEN_QUOTA_EXCEEDED'
+                : 'DAILY_TOKEN_QUOTA_EXCEEDED',
+            scope: target.scope,
+            requestsCount: targets[0].requestsCount,
+            tokensCount: targets[0].tokensCount,
+          };
+        }
+      }
+
+      for (const key of keysSorted) {
+        await client.query(
+          `UPDATE daily_usage_ledger SET requests_count = requests_count + 1, updated_at = $1
+           WHERE subject_key = $2 AND day_utc = $3`,
+          [now, key, dayUtc],
+        );
+      }
+
+      return {
+        allowed: true,
+        requestsCount: targets[0].requestsCount + 1,
+        tokensCount: targets[0].tokensCount,
+      };
     });
   }
 
-  async addDailyTokens({ subjectKey, dayUtc, tokensDelta, now }) {
+  async addDailyTokens({ subjectKey, secondarySubjectKey = null, dayUtc, tokensDelta, now }) {
     if (!Number.isFinite(tokensDelta) || tokensDelta <= 0) return;
-    const pool = await this.ensurePool();
-    await pool.query(
-      `INSERT INTO daily_usage_ledger (subject_key, day_utc, requests_count, tokens_count, updated_at)
-       VALUES ($1, $2, 0, $3, $4)
-       ON CONFLICT (subject_key, day_utc) DO UPDATE SET
-         tokens_count = daily_usage_ledger.tokens_count + EXCLUDED.tokens_count,
-         updated_at = EXCLUDED.updated_at`,
-      [subjectKey, dayUtc, Math.trunc(tokensDelta), now],
-    );
+    const delta = Math.trunc(tokensDelta);
+    const keys = [subjectKey];
+    if (secondarySubjectKey && secondarySubjectKey !== subjectKey) {
+      keys.push(secondarySubjectKey);
+    }
+    const keysSorted = [...keys].sort();
+    await this.withTransaction(async (client) => {
+      for (const key of keysSorted) {
+        await client.query(
+          `INSERT INTO daily_usage_ledger (subject_key, day_utc, requests_count, tokens_count, updated_at)
+           VALUES ($1, $2, 0, $3, $4)
+           ON CONFLICT (subject_key, day_utc) DO UPDATE SET
+             tokens_count = daily_usage_ledger.tokens_count + EXCLUDED.tokens_count,
+             updated_at = EXCLUDED.updated_at`,
+          [key, dayUtc, delta, now],
+        );
+      }
+    });
   }
 
-  async refundDailyRequest({ subjectKey, dayUtc, now }) {
-    const pool = await this.ensurePool();
-    await pool.query(
-      `UPDATE daily_usage_ledger
-       SET requests_count = GREATEST(0, requests_count - 1), updated_at = $1
-       WHERE subject_key = $2 AND day_utc = $3`,
-      [now, subjectKey, dayUtc],
-    );
+  async refundDailyRequest({ subjectKey, secondarySubjectKey = null, dayUtc, now }) {
+    const keys = [subjectKey];
+    if (secondarySubjectKey && secondarySubjectKey !== subjectKey) {
+      keys.push(secondarySubjectKey);
+    }
+    const keysSorted = [...keys].sort();
+    await this.withTransaction(async (client) => {
+      for (const key of keysSorted) {
+        await client.query(
+          `UPDATE daily_usage_ledger
+           SET requests_count = GREATEST(0, requests_count - 1), updated_at = $1
+           WHERE subject_key = $2 AND day_utc = $3`,
+          [now, key, dayUtc],
+        );
+      }
+    });
   }
 
   async close() {

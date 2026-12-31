@@ -1,4 +1,6 @@
+import net from 'node:net';
 import { verifyAccessToken } from './crypto/tokens.mjs';
+import { normalizeClientIp } from './security/rateLimiter.mjs';
 import { sanitizeMessage } from './security/sanitize.mjs';
 import { ValidationError } from './security/validation.mjs';
 
@@ -101,11 +103,23 @@ export function getClientIp(req, config) {
   if (config.trustProxy) {
     const forwarded = req.headers['x-forwarded-for'];
     if (typeof forwarded === 'string' && forwarded.trim()) {
-      const first = forwarded.split(',')[0].trim();
-      if (first) return first;
+      const entries = forwarded
+        .split(',')
+        .map((part) => part.trim())
+        .filter(Boolean);
+      if (entries.length > 0) {
+        // Reverse proxies append the connecting client at the right end of X-Forwarded-For;
+        // selecting from the right by trustProxyHops prevents arbitrary left-side header spoofing.
+        const hops = Math.max(1, config.trustProxyHops ?? 1);
+        const targetIdx = Math.max(0, entries.length - hops);
+        const candidate = entries[targetIdx];
+        if (candidate && net.isIP(candidate) !== 0) {
+          return normalizeClientIp(candidate);
+        }
+      }
     }
   }
-  return req.socket?.remoteAddress ?? 'unknown';
+  return normalizeClientIp(req.socket?.remoteAddress ?? 'unknown');
 }
 
 export async function requireAuth(req, store, config, { allowGuest = true } = {}) {
@@ -123,11 +137,26 @@ export async function requireAuth(req, store, config, { allowGuest = true } = {}
   const claims = verification.claims;
   const session = await store.getSessionById(claims.sid);
   const now = Date.now();
-  if (!session || session.revokedAt !== null || session.expiresAt <= now) {
+  const isRevoked =
+    !session ||
+    session.revokedAt !== null ||
+    (session.subjectType === 'guest' && session.guestRevokedAt !== null);
+  if (isRevoked) {
     throw new HttpError(401, 'SESSION_REVOKED', 'Session has expired or been signed out.');
   }
 
-  if (session.subjectType !== claims.typ) {
+  const isExpired =
+    session.expiresAt <= now ||
+    (session.subjectType === 'guest' &&
+      session.guestExpiresAt !== null &&
+      session.guestExpiresAt <= now);
+  if (isExpired) {
+    throw new HttpError(401, 'SESSION_EXPIRED', 'Session has expired or been signed out.');
+  }
+
+  const expectedSub =
+    session.subjectType === 'user' ? session.userId : `guest:${session.guestId}`;
+  if (session.subjectType !== claims.typ || claims.sub !== expectedSub) {
     throw new HttpError(401, 'INVALID_SESSION', 'Session subject mismatch.');
   }
 
@@ -142,6 +171,7 @@ export async function requireAuth(req, store, config, { allowGuest = true } = {}
     userId: session.userId,
     guestId: session.guestId,
     username: session.username,
+    guestNetworkSignalHash: session.guestNetworkSignalHash ?? null,
     subjectKey: session.subjectType === 'user' ? `user:${session.userId}` : `guest:${session.guestId}`,
   };
 }

@@ -39,6 +39,11 @@ export function loadConfig(env = process.env, overrides = {}) {
     throw new Error('SYPHER_ACCESS_TOKEN_SECRET must be at least 32 characters long.');
   }
 
+  const abuseHmacSecret = (overrides.abuseHmacSecret ?? env.SYPHER_ABUSE_HMAC_SECRET ?? '').trim() || null;
+  if (abuseHmacSecret && abuseHmacSecret.length < 32) {
+    throw new Error('SYPHER_ABUSE_HMAC_SECRET must be at least 32 characters long when set.');
+  }
+
   const allowedModelsRaw = overrides.allowedModels ?? env.SYPHER_CLOUD_ALLOWED_MODELS ?? '';
   const allowedModels = allowedModelsRaw
     .split(',')
@@ -57,14 +62,22 @@ export function loadConfig(env = process.env, overrides = {}) {
       : path.resolve(sqlitePathRaw)
     : path.resolve('./data/sypher-cloud.sqlite');
 
+  const guestRpm = overrides.guestRpm ?? intEnv(env, 'SYPHER_GUEST_RPM', 10, 1, 1000);
+  const guestDailyRequests =
+    overrides.guestDailyRequests ?? intEnv(env, 'SYPHER_GUEST_DAILY_REQUESTS', 25, 1, 100000);
+  const guestDailyTokens =
+    overrides.guestDailyTokens ?? intEnv(env, 'SYPHER_GUEST_DAILY_TOKENS', 50_000, 100, 100_000_000);
+
   return {
     nodeEnv,
     host: (overrides.host ?? env.HOST ?? '0.0.0.0').trim(),
     port: overrides.port ?? intEnv(env, 'PORT', 8787, 0, 65535),
     trustProxy: (overrides.trustProxy ?? env.SYPHER_TRUST_PROXY ?? 'false').toLowerCase() === 'true',
+    trustProxyHops: overrides.trustProxyHops ?? intEnv(env, 'SYPHER_TRUST_PROXY_HOPS', 1, 1, 10),
     databaseUrl,
     sqlitePath,
     accessTokenSecret,
+    abuseHmacSecret,
     ephemeralSecret,
     accessTtlSeconds: overrides.accessTtlSeconds ?? intEnv(env, 'SYPHER_ACCESS_TTL_SECONDS', 900, 1, 86400),
     userRefreshTtlSeconds:
@@ -98,9 +111,34 @@ export function loadConfig(env = process.env, overrides = {}) {
         : null,
     },
     quotas: {
-      guestRpm: overrides.guestRpm ?? intEnv(env, 'SYPHER_GUEST_RPM', 10, 1, 1000),
-      guestDailyRequests: overrides.guestDailyRequests ?? intEnv(env, 'SYPHER_GUEST_DAILY_REQUESTS', 25, 1, 100000),
-      guestDailyTokens: overrides.guestDailyTokens ?? intEnv(env, 'SYPHER_GUEST_DAILY_TOKENS', 50_000, 100, 100_000_000),
+      guestRpm,
+      guestDailyRequests,
+      guestDailyTokens,
+      guestIssuanceHourlyLimit:
+        overrides.guestIssuanceHourlyLimit ?? intEnv(env, 'SYPHER_GUEST_ISSUANCE_HOURLY_LIMIT', 5, 1, 10000),
+      guestIssuanceDailyLimit:
+        overrides.guestIssuanceDailyLimit ?? intEnv(env, 'SYPHER_GUEST_ISSUANCE_DAILY_LIMIT', 10, 1, 50000),
+      guestNetworkRpm:
+        overrides.guestNetworkRpm ??
+        intEnv(env, 'SYPHER_GUEST_NETWORK_RPM', Math.max(guestRpm, Math.ceil(guestRpm * 1.5)), 1, 5000),
+      guestNetworkDailyRequests:
+        overrides.guestNetworkDailyRequests ??
+        intEnv(
+          env,
+          'SYPHER_GUEST_NETWORK_DAILY_REQUESTS',
+          Math.max(guestDailyRequests, Math.ceil(guestDailyRequests * 1.6)),
+          1,
+          500000,
+        ),
+      guestNetworkDailyTokens:
+        overrides.guestNetworkDailyTokens ??
+        intEnv(
+          env,
+          'SYPHER_GUEST_NETWORK_DAILY_TOKENS',
+          Math.max(guestDailyTokens, Math.ceil(guestDailyTokens * 1.6)),
+          100,
+          200_000_000,
+        ),
       userRpm: overrides.userRpm ?? intEnv(env, 'SYPHER_USER_RPM', 30, 1, 5000),
       userDailyRequests: overrides.userDailyRequests ?? intEnv(env, 'SYPHER_USER_DAILY_REQUESTS', 200, 1, 500000),
       userDailyTokens: overrides.userDailyTokens ?? intEnv(env, 'SYPHER_USER_DAILY_TOKENS', 500_000, 100, 100_000_000),

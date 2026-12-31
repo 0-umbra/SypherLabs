@@ -5,7 +5,8 @@ import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const MIGRATION_PATH = path.resolve(__dirname, '../../migrations/001_initial_sqlite.sql');
+const MIGRATION_001_PATH = path.resolve(__dirname, '../../migrations/001_initial_sqlite.sql');
+const MIGRATION_002_PATH = path.resolve(__dirname, '../../migrations/002_guest_abuse_controls_sqlite.sql');
 
 export class SqliteStore {
   constructor(sqlitePath = ':memory:') {
@@ -19,12 +20,26 @@ export class SqliteStore {
   }
 
   async migrate() {
-    const sql = fs.readFileSync(MIGRATION_PATH, 'utf8');
-    this.db.exec(sql);
+    const sql001 = fs.readFileSync(MIGRATION_001_PATH, 'utf8');
+    this.db.exec(sql001);
     this.db
       .prepare(
         `INSERT OR IGNORE INTO schema_migrations (version, name, applied_at)
          VALUES (1, '001_initial_sqlite', ?)`,
+      )
+      .run(Date.now());
+
+    const guestCols = this.db.prepare('PRAGMA table_info(guest_sessions)').all();
+    if (!guestCols.some((col) => col.name === 'network_signal_hash')) {
+      this.db.exec('ALTER TABLE guest_sessions ADD COLUMN network_signal_hash TEXT;');
+    }
+
+    const sql002 = fs.readFileSync(MIGRATION_002_PATH, 'utf8');
+    this.db.exec(sql002);
+    this.db
+      .prepare(
+        `INSERT OR IGNORE INTO schema_migrations (version, name, applied_at)
+         VALUES (2, '002_guest_abuse_controls_sqlite', ?)`,
       )
       .run(Date.now());
   }
@@ -94,6 +109,7 @@ export class SqliteStore {
   async createGuestAndSession({
     guestId,
     installIdHash,
+    networkSignalHash = null,
     sessionId,
     refreshTokenHash,
     refreshFamilyId,
@@ -104,10 +120,10 @@ export class SqliteStore {
     return this.withTransaction(() => {
       this.db
         .prepare(
-          `INSERT INTO guest_sessions (id, install_id_hash, created_at, expires_at, revoked_at)
-           VALUES (?, ?, ?, ?, NULL)`,
+          `INSERT INTO guest_sessions (id, install_id_hash, network_signal_hash, created_at, expires_at, revoked_at)
+           VALUES (?, ?, ?, ?, ?, NULL)`,
         )
-        .run(guestId, installIdHash, now, guestExpiresAt);
+        .run(guestId, installIdHash, networkSignalHash, now, guestExpiresAt);
 
       this.db
         .prepare(
@@ -118,6 +134,95 @@ export class SqliteStore {
         .run(sessionId, guestId, refreshTokenHash, refreshFamilyId, now, sessionExpiresAt, now);
 
       return { guestId, sessionId, refreshFamilyId };
+    });
+  }
+
+  async issueGuestSessionWithLimits({
+    guestId,
+    installIdHash,
+    networkSignalHash,
+    sessionId,
+    refreshTokenHash,
+    refreshFamilyId,
+    guestExpiresAt,
+    sessionExpiresAt,
+    hourKey,
+    dayKey,
+    hourlyLimit,
+    dailyLimit,
+    now,
+  }) {
+    return this.withTransaction(() => {
+      const upsertStmt = this.db.prepare(
+        `INSERT OR IGNORE INTO guest_issuance_ledger (signal_hash, window_type, window_key, issuance_count, updated_at)
+         VALUES (?, ?, ?, 0, ?)`,
+      );
+      upsertStmt.run(networkSignalHash, 'day', dayKey, now);
+      upsertStmt.run(networkSignalHash, 'hour', hourKey, now);
+
+      const dayRow = this.db
+        .prepare(
+          `SELECT issuance_count FROM guest_issuance_ledger
+           WHERE signal_hash = ? AND window_type = 'day' AND window_key = ?`,
+        )
+        .get(networkSignalHash, dayKey);
+      const hourRow = this.db
+        .prepare(
+          `SELECT issuance_count FROM guest_issuance_ledger
+           WHERE signal_hash = ? AND window_type = 'hour' AND window_key = ?`,
+        )
+        .get(networkSignalHash, hourKey);
+
+      const dayCount = Number(dayRow?.issuance_count ?? 0);
+      const hourCount = Number(hourRow?.issuance_count ?? 0);
+
+      if (dayCount >= dailyLimit) {
+        return {
+          allowed: false,
+          reason: 'GUEST_ISSUANCE_LIMIT_EXCEEDED',
+          window: 'day',
+          count: dayCount,
+          limit: dailyLimit,
+        };
+      }
+      if (hourCount >= hourlyLimit) {
+        return {
+          allowed: false,
+          reason: 'GUEST_ISSUANCE_LIMIT_EXCEEDED',
+          window: 'hour',
+          count: hourCount,
+          limit: hourlyLimit,
+        };
+      }
+
+      const incStmt = this.db.prepare(
+        `UPDATE guest_issuance_ledger
+         SET issuance_count = issuance_count + 1, updated_at = ?
+         WHERE signal_hash = ? AND window_type = ? AND window_key = ?`,
+      );
+      incStmt.run(now, networkSignalHash, 'day', dayKey);
+      incStmt.run(now, networkSignalHash, 'hour', hourKey);
+
+      this.db
+        .prepare(`DELETE FROM guest_issuance_ledger WHERE updated_at < ?`)
+        .run(now - 3 * 86_400_000);
+
+      this.db
+        .prepare(
+          `INSERT INTO guest_sessions (id, install_id_hash, network_signal_hash, created_at, expires_at, revoked_at)
+           VALUES (?, ?, ?, ?, ?, NULL)`,
+        )
+        .run(guestId, installIdHash, networkSignalHash, now, guestExpiresAt);
+
+      this.db
+        .prepare(
+          `INSERT INTO auth_sessions
+             (id, subject_type, user_id, guest_id, refresh_token_hash, refresh_family_id, replaced_by_session_id, created_at, expires_at, revoked_at, last_seen_at)
+           VALUES (?, 'guest', NULL, ?, ?, ?, NULL, ?, ?, NULL, ?)`,
+        )
+        .run(sessionId, guestId, refreshTokenHash, refreshFamilyId, now, sessionExpiresAt, now);
+
+      return { allowed: true, guestId, sessionId, refreshFamilyId };
     });
   }
 
@@ -143,9 +248,12 @@ export class SqliteStore {
     const row = this.db
       .prepare(
         `SELECT s.id, s.subject_type, s.user_id, s.guest_id, s.refresh_family_id,
-                s.created_at, s.expires_at, s.revoked_at, u.username
+                s.created_at, s.expires_at, s.revoked_at, u.username,
+                g.revoked_at AS guest_revoked_at, g.expires_at AS guest_expires_at,
+                g.network_signal_hash AS guest_network_signal_hash
          FROM auth_sessions s
          LEFT JOIN users u ON u.id = s.user_id
+         LEFT JOIN guest_sessions g ON g.id = s.guest_id
          WHERE s.id = ?`,
       )
       .get(sessionId);
@@ -160,6 +268,9 @@ export class SqliteStore {
       createdAt: Number(row.created_at),
       expiresAt: Number(row.expires_at),
       revokedAt: row.revoked_at != null ? Number(row.revoked_at) : null,
+      guestRevokedAt: row.guest_revoked_at != null ? Number(row.guest_revoked_at) : null,
+      guestExpiresAt: row.guest_expires_at != null ? Number(row.guest_expires_at) : null,
+      guestNetworkSignalHash: row.guest_network_signal_hash ?? null,
     };
   }
 
@@ -167,15 +278,20 @@ export class SqliteStore {
     refreshTokenHash,
     nextSessionId,
     nextRefreshTokenHash,
+    userExpiresAt,
+    guestExpiresAt,
     nextExpiresAt,
     now,
   }) {
     return this.withTransaction(() => {
       const current = this.db
         .prepare(
-          `SELECT s.*, u.username
+          `SELECT s.*, u.username,
+                  g.revoked_at AS guest_revoked_at,
+                  g.expires_at AS guest_expires_at
            FROM auth_sessions s
            LEFT JOIN users u ON u.id = s.user_id
+           LEFT JOIN guest_sessions g ON g.id = s.guest_id
            WHERE s.refresh_token_hash = ?`,
         )
         .get(refreshTokenHash);
@@ -184,23 +300,41 @@ export class SqliteStore {
         return { outcome: 'NOT_FOUND' };
       }
 
-      if (current.revoked_at !== null) {
-        // Refresh token replay detected -> revoke entire token family immediately
+      if (
+        current.revoked_at !== null ||
+        (current.subject_type === 'guest' && current.guest_revoked_at !== null)
+      ) {
+        // Refresh token replay or revoked guest detected -> revoke entire token family immediately
         this.db
           .prepare(
             `UPDATE auth_sessions SET revoked_at = ?
              WHERE refresh_family_id = ? AND revoked_at IS NULL`,
           )
           .run(now, current.refresh_family_id);
+        if (current.guest_id) {
+          this.db
+            .prepare(`UPDATE guest_sessions SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL`)
+            .run(now, current.guest_id);
+        }
         return { outcome: 'REUSE_REVOKED' };
       }
 
-      if (Number(current.expires_at) <= now) {
+      if (
+        Number(current.expires_at) <= now ||
+        (current.subject_type === 'guest' &&
+          current.guest_expires_at !== null &&
+          Number(current.guest_expires_at) <= now)
+      ) {
         this.db
           .prepare(`UPDATE auth_sessions SET revoked_at = ? WHERE id = ?`)
           .run(now, current.id);
         return { outcome: 'EXPIRED' };
       }
+
+      const resolvedExpiresAt =
+        current.subject_type === 'user'
+          ? (userExpiresAt ?? nextExpiresAt)
+          : (guestExpiresAt ?? nextExpiresAt);
 
       this.db
         .prepare(
@@ -224,9 +358,15 @@ export class SqliteStore {
           nextRefreshTokenHash,
           current.refresh_family_id,
           now,
-          nextExpiresAt,
+          resolvedExpiresAt,
           now,
         );
+
+      if (current.subject_type === 'guest' && current.guest_id) {
+        this.db
+          .prepare(`UPDATE guest_sessions SET expires_at = ? WHERE id = ?`)
+          .run(resolvedExpiresAt, current.guest_id);
+      }
 
       return {
         outcome: 'ROTATED',
@@ -237,18 +377,32 @@ export class SqliteStore {
           guestId: current.guest_id ?? null,
           username: current.username ?? null,
           refreshFamilyId: current.refresh_family_id,
+          expiresAt: resolvedExpiresAt,
         },
       };
     });
   }
 
   async revokeSessionFamily(familyId, now) {
-    this.db
-      .prepare(
-        `UPDATE auth_sessions SET revoked_at = ?
-         WHERE refresh_family_id = ? AND revoked_at IS NULL`,
-      )
-      .run(now, familyId);
+    this.withTransaction(() => {
+      this.db
+        .prepare(
+          `UPDATE auth_sessions SET revoked_at = ?
+           WHERE refresh_family_id = ? AND revoked_at IS NULL`,
+        )
+        .run(now, familyId);
+      this.db
+        .prepare(
+          `UPDATE guest_sessions SET revoked_at = ?
+           WHERE revoked_at IS NULL
+             AND id IN (
+               SELECT DISTINCT guest_id
+               FROM auth_sessions
+               WHERE refresh_family_id = ? AND guest_id IS NOT NULL
+             )`,
+        )
+        .run(now, familyId);
+    });
   }
 
   async createConversation({ id, userId, title, activeModelId, importBatchId = null, now }) {
@@ -535,87 +689,127 @@ export class SqliteStore {
     };
   }
 
-  async reserveDailyRequest({ subjectKey, dayUtc, requestLimit, tokenLimit, now }) {
+  async reserveDailyRequest({
+    subjectKey,
+    secondarySubject = null,
+    dayUtc,
+    requestLimit,
+    tokenLimit,
+    now,
+  }) {
     return this.withTransaction(() => {
-      this.db
-        .prepare(
-          `INSERT OR IGNORE INTO daily_usage_ledger (subject_key, day_utc, requests_count, tokens_count, updated_at)
-           VALUES (?, ?, 0, 0, ?)`,
-        )
-        .run(subjectKey, dayUtc, now);
-
-      const row = this.db
-        .prepare(
-          `SELECT requests_count, tokens_count
-           FROM daily_usage_ledger
-           WHERE subject_key = ? AND day_utc = ?`,
-        )
-        .get(subjectKey, dayUtc);
-
-      const requestsCount = Number(row.requests_count);
-      const tokensCount = Number(row.tokens_count);
-
-      if (requestsCount >= requestLimit) {
-        return {
-          allowed: false,
-          reason: 'DAILY_REQUEST_QUOTA_EXCEEDED',
-          requestsCount,
-          tokensCount,
-        };
-      }
-      if (tokensCount >= tokenLimit) {
-        return {
-          allowed: false,
-          reason: 'DAILY_TOKEN_QUOTA_EXCEEDED',
-          requestsCount,
-          tokensCount,
-        };
+      const targets = [
+        { key: subjectKey, requestLimit, tokenLimit, scope: 'session' },
+      ];
+      if (secondarySubject && secondarySubject.subjectKey && secondarySubject.subjectKey !== subjectKey) {
+        targets.push({
+          key: secondarySubject.subjectKey,
+          requestLimit: secondarySubject.requestLimit,
+          tokenLimit: secondarySubject.tokenLimit,
+          scope: 'network',
+        });
       }
 
-      this.db
-        .prepare(
-          `UPDATE daily_usage_ledger
-           SET requests_count = requests_count + 1, updated_at = ?
-           WHERE subject_key = ? AND day_utc = ?`,
-        )
-        .run(now, subjectKey, dayUtc);
+      const insertStmt = this.db.prepare(
+        `INSERT OR IGNORE INTO daily_usage_ledger (subject_key, day_utc, requests_count, tokens_count, updated_at)
+         VALUES (?, ?, 0, 0, ?)`,
+      );
+      const selectStmt = this.db.prepare(
+        `SELECT requests_count, tokens_count
+         FROM daily_usage_ledger
+         WHERE subject_key = ? AND day_utc = ?`,
+      );
+
+      for (const target of targets) {
+        insertStmt.run(target.key, dayUtc, now);
+        const row = selectStmt.get(target.key, dayUtc);
+        target.requestsCount = Number(row.requests_count);
+        target.tokensCount = Number(row.tokens_count);
+      }
+
+      for (const target of targets) {
+        if (target.requestsCount >= target.requestLimit) {
+          return {
+            allowed: false,
+            reason:
+              target.scope === 'network'
+                ? 'GUEST_NETWORK_QUOTA_EXCEEDED'
+                : 'DAILY_REQUEST_QUOTA_EXCEEDED',
+            scope: target.scope,
+            requestsCount: targets[0].requestsCount,
+            tokensCount: targets[0].tokensCount,
+          };
+        }
+        if (target.tokensCount >= target.tokenLimit) {
+          return {
+            allowed: false,
+            reason:
+              target.scope === 'network'
+                ? 'GUEST_NETWORK_TOKEN_QUOTA_EXCEEDED'
+                : 'DAILY_TOKEN_QUOTA_EXCEEDED',
+            scope: target.scope,
+            requestsCount: targets[0].requestsCount,
+            tokensCount: targets[0].tokensCount,
+          };
+        }
+      }
+
+      const updateStmt = this.db.prepare(
+        `UPDATE daily_usage_ledger
+         SET requests_count = requests_count + 1, updated_at = ?
+         WHERE subject_key = ? AND day_utc = ?`,
+      );
+      for (const target of targets) {
+        updateStmt.run(now, target.key, dayUtc);
+      }
 
       return {
         allowed: true,
-        requestsCount: requestsCount + 1,
-        tokensCount,
+        requestsCount: targets[0].requestsCount + 1,
+        tokensCount: targets[0].tokensCount,
       };
     });
   }
 
-  async addDailyTokens({ subjectKey, dayUtc, tokensDelta, now }) {
+  async addDailyTokens({ subjectKey, secondarySubjectKey = null, dayUtc, tokensDelta, now }) {
     if (!Number.isFinite(tokensDelta) || tokensDelta <= 0) return;
+    const keys = [subjectKey];
+    if (secondarySubjectKey && secondarySubjectKey !== subjectKey) {
+      keys.push(secondarySubjectKey);
+    }
+    const delta = Math.trunc(tokensDelta);
     this.withTransaction(() => {
-      this.db
-        .prepare(
-          `INSERT OR IGNORE INTO daily_usage_ledger (subject_key, day_utc, requests_count, tokens_count, updated_at)
-           VALUES (?, ?, 0, 0, ?)`,
-        )
-        .run(subjectKey, dayUtc, now);
-
-      this.db
-        .prepare(
-          `UPDATE daily_usage_ledger
-           SET tokens_count = tokens_count + ?, updated_at = ?
-           WHERE subject_key = ? AND day_utc = ?`,
-        )
-        .run(Math.trunc(tokensDelta), now, subjectKey, dayUtc);
+      const insertStmt = this.db.prepare(
+        `INSERT OR IGNORE INTO daily_usage_ledger (subject_key, day_utc, requests_count, tokens_count, updated_at)
+         VALUES (?, ?, 0, 0, ?)`,
+      );
+      const updateStmt = this.db.prepare(
+        `UPDATE daily_usage_ledger
+         SET tokens_count = tokens_count + ?, updated_at = ?
+         WHERE subject_key = ? AND day_utc = ?`,
+      );
+      for (const key of keys) {
+        insertStmt.run(key, dayUtc, now);
+        updateStmt.run(delta, now, key, dayUtc);
+      }
     });
   }
 
-  async refundDailyRequest({ subjectKey, dayUtc, now }) {
-    this.db
-      .prepare(
+  async refundDailyRequest({ subjectKey, secondarySubjectKey = null, dayUtc, now }) {
+    const keys = [subjectKey];
+    if (secondarySubjectKey && secondarySubjectKey !== subjectKey) {
+      keys.push(secondarySubjectKey);
+    }
+    this.withTransaction(() => {
+      const stmt = this.db.prepare(
         `UPDATE daily_usage_ledger
          SET requests_count = MAX(0, requests_count - 1), updated_at = ?
          WHERE subject_key = ? AND day_utc = ?`,
-      )
-      .run(now, subjectKey, dayUtc);
+      );
+      for (const key of keys) {
+        stmt.run(now, key, dayUtc);
+      }
+    });
   }
 
   async close() {

@@ -1,12 +1,17 @@
 import crypto from 'node:crypto';
 import {
   buildQuotaPayload,
+  getClientIp,
   HttpError,
   readJsonBody,
   requireAuth,
   setSecurityHeaders,
 } from '../httpHelpers.mjs';
-import { utcDayKey } from '../security/rateLimiter.mjs';
+import {
+  computePrivacyNetworkSignalHash,
+  secondsUntilNextUtcDay,
+  utcDayKey,
+} from '../security/rateLimiter.mjs';
 import { collectKnownSecrets, sanitizeMessage } from '../security/sanitize.mjs';
 import { validateChatStreamBody } from '../security/validation.mjs';
 import { streamUpstreamChat, UpstreamGatewayError } from '../upstream/providerRouter.mjs';
@@ -39,8 +44,14 @@ export async function handleChatStream(req, res, { store, config, rateLimiter, c
     }
   }
 
-  // Enforce server-side per-minute rate limit keyed strictly by authenticated subject
+  // Enforce server-side per-minute rate limit keyed by authenticated subject,
+  // plus aggregate server-side network burst limits for guest sessions
   const isUser = auth.subjectType === 'user';
+  const networkSignalHash = isUser
+    ? null
+    : computePrivacyNetworkSignalHash(getClientIp(req, config), config);
+  const networkSubjectKey = networkSignalHash ? `guest_net:${networkSignalHash}` : null;
+
   const rpmLimit = isUser ? config.quotas.userRpm : config.quotas.guestRpm;
   const rpmCheck = rateLimiter.consume(`chat_rpm:${auth.subjectKey}`, rpmLimit, 60_000);
   if (!rpmCheck.allowed) {
@@ -50,6 +61,21 @@ export async function handleChatStream(req, res, { store, config, rateLimiter, c
       'Too many requests in a short period. Please wait before sending another prompt.',
       { retryAfterSeconds: rpmCheck.retryAfterSeconds },
     );
+  }
+  if (networkSubjectKey) {
+    const netRpmCheck = rateLimiter.consume(
+      `chat_rpm:${networkSubjectKey}`,
+      config.quotas.guestNetworkRpm,
+      60_000,
+    );
+    if (!netRpmCheck.allowed) {
+      throw new HttpError(
+        429,
+        'RATE_LIMITED',
+        'Too many guest requests from this network. Sign in or wait briefly before retrying.',
+        { retryAfterSeconds: netRpmCheck.retryAfterSeconds },
+      );
+    }
   }
 
   // Verify model belongs to genuinely configured & enabled server providers
@@ -70,24 +96,32 @@ export async function handleChatStream(req, res, { store, config, rateLimiter, c
     );
   }
 
-  // Atomically reserve daily quota BEFORE streaming
-  const dayUtc = utcDayKey();
+  // Atomically reserve daily quota BEFORE streaming (dual-keyed for guests across session + network signal)
+  const now = Date.now();
+  const dayUtc = utcDayKey(now);
   const reservation = await store.reserveDailyRequest({
     subjectKey: auth.subjectKey,
+    secondarySubject: networkSubjectKey
+      ? {
+          subjectKey: networkSubjectKey,
+          requestLimit: config.quotas.guestNetworkDailyRequests,
+          tokenLimit: config.quotas.guestNetworkDailyTokens,
+        }
+      : null,
     dayUtc,
     requestLimit: isUser ? config.quotas.userDailyRequests : config.quotas.guestDailyRequests,
     tokenLimit: isUser ? config.quotas.userDailyTokens : config.quotas.guestDailyTokens,
-    now: Date.now(),
+    now,
   });
 
   if (!reservation.allowed) {
-    throw new HttpError(
-      429,
-      reservation.reason,
-      isUser
-        ? 'Daily account usage limit reached. Quota resets at 00:00 UTC.'
-        : 'Daily guest usage limit reached. Sign in or retry after 00:00 UTC.',
-    );
+    const retryAfterSeconds = secondsUntilNextUtcDay(now);
+    const message = isUser
+      ? 'Daily account usage limit reached. Quota resets at 00:00 UTC.'
+      : reservation.scope === 'network'
+        ? 'Aggregate daily guest usage limit reached for this network. Sign in or retry after 00:00 UTC.'
+        : 'Daily guest usage limit reached. Sign in or retry after 00:00 UTC.';
+    throw new HttpError(429, reservation.reason, message, { retryAfterSeconds });
   }
 
   const requestId = crypto.randomUUID();
@@ -150,6 +184,7 @@ export async function handleChatStream(req, res, { store, config, rateLimiter, c
         if (tokensToRecord > 0) {
           await store.addDailyTokens({
             subjectKey: auth.subjectKey,
+            secondarySubjectKey: networkSubjectKey,
             dayUtc,
             tokensDelta: tokensToRecord,
             now: Date.now(),
@@ -206,7 +241,12 @@ export async function handleChatStream(req, res, { store, config, rateLimiter, c
       });
     } else {
       if (!emittedDelta && err instanceof UpstreamGatewayError && err.code === 'UPSTREAM_AUTH_ERROR') {
-        await store.refundDailyRequest({ subjectKey: auth.subjectKey, dayUtc, now: Date.now() });
+        await store.refundDailyRequest({
+          subjectKey: auth.subjectKey,
+          secondarySubjectKey: networkSubjectKey,
+          dayUtc,
+          now: Date.now(),
+        });
       }
 
       const code = err instanceof UpstreamGatewayError ? err.code : 'STREAM_ERROR';

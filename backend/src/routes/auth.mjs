@@ -13,6 +13,13 @@ import {
   requireAuth,
   sendJson,
 } from '../httpHelpers.mjs';
+import {
+  computePrivacyNetworkSignalHash,
+  secondsUntilNextUtcDay,
+  secondsUntilNextUtcHour,
+  utcDayKey,
+  utcHourKey,
+} from '../security/rateLimiter.mjs';
 import { validateInstallId, validatePassword, validateUsername } from '../security/validation.mjs';
 
 function enforceAuthIpRateLimit(req, rateLimiter, config) {
@@ -31,22 +38,13 @@ function enforceAuthIpRateLimit(req, rateLimiter, config) {
 export async function handleGuestAuth(req, res, { store, config, rateLimiter }) {
   enforceAuthIpRateLimit(req, rateLimiter, config);
   const body = await readJsonBody(req, config.limits.authBodyBytes);
+  // clientInstallId is treated purely as unverified optional metadata — never device proof or a quota boundary.
   const installId = validateInstallId(body?.clientInstallId);
 
-  if (installId) {
-    const installCheck = rateLimiter.consume(
-      `guest_install:${hashOpaqueToken(installId)}`,
-      config.quotas.authIpRpm,
-      60_000,
-    );
-    if (!installCheck.allowed) {
-      throw new HttpError(429, 'RATE_LIMITED', 'Guest session rate limit exceeded.', {
-        retryAfterSeconds: installCheck.retryAfterSeconds,
-      });
-    }
-  }
-
   const now = Date.now();
+  const clientIp = getClientIp(req, config);
+  const networkSignalHash = computePrivacyNetworkSignalHash(clientIp, config);
+
   const guestId = crypto.randomUUID();
   const sessionId = crypto.randomUUID();
   const refreshFamilyId = crypto.randomUUID();
@@ -57,16 +55,34 @@ export async function handleGuestAuth(req, res, { store, config, rateLimiter }) 
     : hashOpaqueToken(crypto.randomBytes(16).toString('hex'));
 
   const sessionExpiresAt = now + config.guestRefreshTtlSeconds * 1000;
-  await store.createGuestAndSession({
+  const issued = await store.issueGuestSessionWithLimits({
     guestId,
     installIdHash,
+    networkSignalHash,
     sessionId,
     refreshTokenHash,
     refreshFamilyId,
     guestExpiresAt: sessionExpiresAt,
     sessionExpiresAt,
+    hourKey: utcHourKey(now),
+    dayKey: utcDayKey(now),
+    hourlyLimit: config.quotas.guestIssuanceHourlyLimit,
+    dailyLimit: config.quotas.guestIssuanceDailyLimit,
     now,
   });
+
+  if (!issued.allowed) {
+    const retryAfterSeconds =
+      issued.window === 'hour' ? secondsUntilNextUtcHour(now) : secondsUntilNextUtcDay(now);
+    throw new HttpError(
+      429,
+      issued.reason,
+      issued.window === 'hour'
+        ? 'Guest session creation limit reached for this network. Sign in for full access or try again shortly.'
+        : 'Daily guest session creation limit reached for this network. Sign in or retry after 00:00 UTC.',
+      { retryAfterSeconds },
+    );
+  }
 
   const access = signAccessToken({
     subject: `guest:${guestId}`,
@@ -217,15 +233,15 @@ export async function handleRefresh(req, res, { store, config, rateLimiter }) {
   const now = Date.now();
   const nextSessionId = crypto.randomUUID();
   const nextRefreshToken = generateOpaqueRefreshToken();
-  const isUserLikely = undefined;
-  const maxTtlSeconds = Math.max(config.userRefreshTtlSeconds, config.guestRefreshTtlSeconds);
-  const provisionalExpiresAt = now + maxTtlSeconds * 1000;
+  const userExpiresAt = now + config.userRefreshTtlSeconds * 1000;
+  const guestExpiresAt = now + config.guestRefreshTtlSeconds * 1000;
 
   const rotated = await store.rotateRefreshSession({
     refreshTokenHash: hashOpaqueToken(refreshToken),
     nextSessionId,
     nextRefreshTokenHash: hashOpaqueToken(nextRefreshToken),
-    nextExpiresAt: provisionalExpiresAt,
+    userExpiresAt,
+    guestExpiresAt,
     now,
   });
 
@@ -240,9 +256,7 @@ export async function handleRefresh(req, res, { store, config, rateLimiter }) {
   }
 
   const sess = rotated.session;
-  const ttlSeconds =
-    sess.subjectType === 'user' ? config.userRefreshTtlSeconds : config.guestRefreshTtlSeconds;
-  const refreshExpiresAt = now + ttlSeconds * 1000;
+  const refreshExpiresAt = sess.expiresAt;
 
   const access = signAccessToken({
     subject: sess.subjectType === 'user' ? sess.userId : `guest:${sess.guestId}`,
