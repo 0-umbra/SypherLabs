@@ -8,22 +8,26 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flatMapLatest
-import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import labs.sypher.app.domain.model.DiscoveryCategory
 import labs.sypher.app.domain.model.ModelCatalogState
+import labs.sypher.app.domain.model.ModelDescriptor
 import labs.sypher.app.domain.repository.ModelCatalogRepository
+import labs.sypher.app.domain.repository.PreferencesRepository
 
 data class DiscoverUiState(
     val query: String = "",
     val selectedCategory: DiscoveryCategory = DiscoveryCategory.ALL,
     val catalogState: ModelCatalogState = ModelCatalogState.Loading,
+    val activeConnectionId: String? = null,
+    val activeModelId: String? = null,
 )
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class DiscoverViewModel(
     private val modelCatalogRepository: ModelCatalogRepository,
+    private val preferencesRepository: PreferencesRepository,
 ) : ViewModel() {
 
     private val queryFlow = MutableStateFlow("")
@@ -35,11 +39,16 @@ class DiscoverViewModel(
     ) { query, category ->
         query to category
     }.flatMapLatest { (query, category) ->
-        modelCatalogRepository.observeCatalog(query, category).map { catalog ->
+        combine(
+            modelCatalogRepository.observeCatalog(query, category),
+            preferencesRepository.preferences,
+        ) { catalog, prefs ->
             DiscoverUiState(
                 query = query,
                 selectedCategory = category,
                 catalogState = catalog,
+                activeConnectionId = prefs.activeConnectionId,
+                activeModelId = prefs.activeModelId,
             )
         }
     }.stateIn(
@@ -54,6 +63,15 @@ class DiscoverViewModel(
 
     fun onCategorySelected(category: DiscoveryCategory) {
         categoryFlow.value = category
+    }
+
+    fun selectModel(model: ModelDescriptor) {
+        viewModelScope.launch {
+            preferencesRepository.setActiveSelection(
+                connectionId = model.sourceConnectionId,
+                modelId = model.id,
+            )
+        }
     }
 
     fun refresh() {

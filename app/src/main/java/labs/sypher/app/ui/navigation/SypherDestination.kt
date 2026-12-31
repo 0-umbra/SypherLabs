@@ -17,6 +17,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 
 enum class SypherDestination(
     val route: String,
+    val navLabel: String,
     val title: String,
     val subtitle: String,
     val selectedIcon: ImageVector,
@@ -25,6 +26,7 @@ enum class SypherDestination(
 ) {
     Dashboard(
         route = "dashboard",
+        navLabel = "Dashboard",
         title = "Sypher Labs",
         subtitle = "Intelligence Workspace",
         selectedIcon = Icons.Filled.Dashboard,
@@ -33,6 +35,7 @@ enum class SypherDestination(
     ),
     Discover(
         route = "discover",
+        navLabel = "Discover",
         title = "Discover",
         subtitle = "Model Catalogue",
         selectedIcon = Icons.Filled.Explore,
@@ -41,6 +44,7 @@ enum class SypherDestination(
     ),
     Chat(
         route = "chat",
+        navLabel = "Chat",
         title = "Chat",
         subtitle = "Workspace Session",
         selectedIcon = Icons.Filled.ChatBubble,
@@ -49,6 +53,7 @@ enum class SypherDestination(
     ),
     Agents(
         route = "agents",
+        navLabel = "Agents",
         title = "Agents",
         subtitle = "Blueprints & Workflows",
         selectedIcon = Icons.Filled.SmartToy,
@@ -57,6 +62,7 @@ enum class SypherDestination(
     ),
     Connections(
         route = "connections",
+        navLabel = "Connections",
         title = "Connections",
         subtitle = "Provider Gateways",
         selectedIcon = Icons.Filled.Hub,
@@ -65,6 +71,7 @@ enum class SypherDestination(
     ),
     Settings(
         route = "settings",
+        navLabel = "Settings",
         title = "Settings",
         subtitle = "Preferences & Info",
         selectedIcon = Icons.Filled.Settings,

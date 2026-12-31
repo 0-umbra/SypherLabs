@@ -165,12 +165,12 @@ private fun SypherBottomBar(
                     icon = {
                         Icon(
                             imageVector = if (selected) destination.selectedIcon else destination.unselectedIcon,
-                            contentDescription = destination.title,
+                            contentDescription = destination.navLabel,
                         )
                     },
                     label = {
                         Text(
-                            text = destination.title,
+                            text = destination.navLabel,
                             style = MaterialTheme.typography.labelMedium.copy(
                                 fontSize = 10.sp,
                                 letterSpacing = 0.sp,
@@ -218,12 +218,12 @@ private fun SypherNavigationRail(
                 icon = {
                     Icon(
                         imageVector = if (selected) destination.selectedIcon else destination.unselectedIcon,
-                        contentDescription = destination.title,
+                        contentDescription = destination.navLabel,
                     )
                 },
                 label = {
                     Text(
-                        text = destination.title,
+                        text = destination.navLabel,
                         style = MaterialTheme.typography.labelMedium,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
@@ -260,7 +260,6 @@ private fun SypherNavHost(
                         preferencesRepository = container.preferencesRepository,
                         connectionRepository = container.connectionRepository,
                         agentRepository = container.agentRepository,
-                        gatewayRegistry = container.gatewayRegistry,
                     )
                 },
             )
@@ -277,7 +276,10 @@ private fun SypherNavHost(
         composable(SypherDestination.Discover.route) {
             val viewModel: DiscoverViewModel = viewModel(
                 factory = viewModelFactory {
-                    DiscoverViewModel(container.modelCatalogRepository)
+                    DiscoverViewModel(
+                        modelCatalogRepository = container.modelCatalogRepository,
+                        preferencesRepository = container.preferencesRepository,
+                    )
                 },
             )
             val uiState by viewModel.uiState.collectAsStateWithLifecycle()
@@ -286,14 +288,20 @@ private fun SypherNavHost(
                 onQueryChange = viewModel::onQueryChange,
                 onCategorySelected = viewModel::onCategorySelected,
                 onRefresh = viewModel::refresh,
+                onSelectModel = viewModel::selectModel,
                 onNavigateToConnections = { onNavigate(SypherDestination.Connections) },
+                onNavigateToChat = { onNavigate(SypherDestination.Chat) },
             )
         }
 
         composable(SypherDestination.Chat.route) {
             val viewModel: ChatViewModel = viewModel(
                 factory = viewModelFactory {
-                    ChatViewModel(container.chatRepository)
+                    ChatViewModel(
+                        chatRepository = container.chatRepository,
+                        connectionRepository = container.connectionRepository,
+                        preferencesRepository = container.preferencesRepository,
+                    )
                 },
             )
             val uiState by viewModel.uiState.collectAsStateWithLifecycle()
@@ -302,7 +310,12 @@ private fun SypherNavHost(
                 onComposerTextChange = viewModel::onComposerTextChange,
                 onApplyStarter = viewModel::applyStarter,
                 onSendPrompt = viewModel::sendPrompt,
+                onCancelResponse = viewModel::cancelResponse,
+                onRetryLastTurn = viewModel::retryLastTurn,
                 onClearSession = viewModel::clearSession,
+                onOpenModelPicker = viewModel::openModelPicker,
+                onDismissModelPicker = viewModel::dismissModelPicker,
+                onSelectConnectionAndModel = viewModel::selectConnectionAndModel,
                 onNavigateToConnections = { onNavigate(SypherDestination.Connections) },
             )
         }
@@ -353,9 +366,12 @@ private fun SypherNavHost(
                 onFillExampleUrl = viewModel::fillExampleUrl,
                 onSaveEditor = viewModel::saveEditor,
                 onProbeConnection = viewModel::probeConnection,
+                onSetActiveConnection = viewModel::setActiveConnection,
+                onClearStoredCredential = viewModel::clearStoredCredential,
                 onRequestDelete = viewModel::requestDelete,
                 onDismissDelete = viewModel::dismissDelete,
                 onConfirmDelete = viewModel::confirmDelete,
+                onDismissNotice = viewModel::dismissNotice,
             )
         }
 

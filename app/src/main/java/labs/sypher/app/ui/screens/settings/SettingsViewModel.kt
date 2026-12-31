@@ -20,6 +20,7 @@ import labs.sypher.app.domain.repository.PreferencesRepository
 data class SettingsUiState(
     val preferences: UserPreferences = UserPreferences(),
     val connectionDraftCount: Int = 0,
+    val verifiedConnectionCount: Int = 0,
     val agentBlueprintCount: Int = 0,
     val vaultPosture: CredentialVaultPosture,
     val appVersionName: String = BuildConfig.VERSION_NAME,
@@ -63,6 +64,7 @@ class SettingsViewModel(
         SettingsUiState(
             preferences = prefs,
             connectionDraftCount = connections.size,
+            verifiedConnectionCount = connections.count { it.isVerified },
             agentBlueprintCount = blueprints.size,
             vaultPosture = vaultPosture,
             showSecurityDialog = dialogs.security,
@@ -122,7 +124,7 @@ class SettingsViewModel(
         showResetConfirmDialog.value = false
         viewModelScope.launch {
             resetWorkspaceAction()
-            statusNotice.value = "Workspace drafts, blueprints, and checklist progress cleared."
+            statusNotice.value = "Workspace connections, Keystore credentials, chat history, blueprints, and checklist cleared."
         }
     }
 

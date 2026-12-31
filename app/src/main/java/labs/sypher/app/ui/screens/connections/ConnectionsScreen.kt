@@ -10,20 +10,28 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.Hub
+import androidx.compose.material.icons.outlined.Info
+import androidx.compose.material.icons.outlined.KeyOff
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.NetworkCheck
+import androidx.compose.material.icons.outlined.Visibility
+import androidx.compose.material.icons.outlined.VisibilityOff
+import androidx.compose.material.icons.outlined.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
@@ -38,12 +46,22 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import labs.sypher.app.domain.model.AuthScheme
+import labs.sypher.app.domain.model.ConnectionStatus
+import labs.sypher.app.domain.model.CredentialStorageState
 import labs.sypher.app.domain.model.GatewayProbeResult
 import labs.sypher.app.domain.model.ProviderConnectionProfile
 import labs.sypher.app.domain.model.ProviderDescriptor
@@ -71,9 +89,12 @@ fun ConnectionsScreen(
     onFillExampleUrl: () -> Unit,
     onSaveEditor: () -> Unit,
     onProbeConnection: (String) -> Unit,
+    onSetActiveConnection: (ProviderConnectionProfile) -> Unit,
+    onClearStoredCredential: (String) -> Unit,
     onRequestDelete: (ProviderConnectionProfile) -> Unit,
     onDismissDelete: () -> Unit,
     onConfirmDelete: () -> Unit,
+    onDismissNotice: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val tokens = LocalSypherTokens.current
@@ -87,10 +108,22 @@ fun ConnectionsScreen(
         ),
         verticalArrangement = Arrangement.spacedBy(spacing.sectionGap),
     ) {
+        uiState.statusNotice?.let { notice ->
+            item {
+                NoticeBanner(
+                    icon = Icons.Outlined.Info,
+                    title = "Connection Notice",
+                    message = notice,
+                    actionLabel = "Dismiss",
+                    onAction = onDismissNotice,
+                )
+            }
+        }
+
         item {
             NoticeBanner(
                 icon = Icons.Outlined.Lock,
-                title = "Gateway Foundation · Zero Plaintext Secrets",
+                title = "Keystore Vault · OpenAI-Compatible Gateway",
                 message = uiState.vaultPosture.summary,
                 actionLabel = "Add Endpoint",
                 onAction = { onNewConnection(ProviderKind.OPENAI_COMPATIBLE) },
@@ -101,9 +134,9 @@ fun ConnectionsScreen(
             item {
                 EmptyStatePanel(
                     icon = Icons.Outlined.Hub,
-                    title = "No Provider Profiles Saved",
-                    description = "Add an endpoint configuration draft to validate base URLs and gateway routing before Phase 2 live transport and Android Keystore credentials arrive.",
-                    primaryActionLabel = "Add Endpoint",
+                    title = "No Provider Connections Yet",
+                    description = "Configure an OpenAI-compatible endpoint, seal your API key inside Android Keystore, and run Test Connection to verify and discover models.",
+                    primaryActionLabel = "Add Connection",
                     onPrimaryAction = { onNewConnection(ProviderKind.OPENAI_COMPATIBLE) },
                 )
             }
@@ -112,7 +145,7 @@ fun ConnectionsScreen(
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     SectionHeader(
                         title = "Quick-Start Templates",
-                        trailing = "Non-secret drafts",
+                        trailing = "OpenAI-compatible",
                     )
                     Row(
                         modifier = Modifier
@@ -125,12 +158,12 @@ fun ConnectionsScreen(
                             onClick = { onNewConnection(ProviderKind.OPENAI_COMPATIBLE) },
                         )
                         OutlinedMonoButton(
-                            text = "Self-Hosted LAN",
+                            text = "Self-Hosted Loopback",
                             onClick = { onNewConnection(ProviderKind.SELF_HOSTED) },
                         )
                         OutlinedMonoButton(
-                            text = "On-Device",
-                            onClick = { onNewConnection(ProviderKind.LOCAL_INFERENCE) },
+                            text = "Custom Base URL",
+                            onClick = { onNewConnection(ProviderKind.CUSTOM_BASE_URL) },
                         )
                     }
                 }
@@ -143,7 +176,7 @@ fun ConnectionsScreen(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     SectionHeader(
-                        title = "Endpoint Drafts",
+                        title = "Configured Endpoints",
                         trailing = "${uiState.connections.size} saved",
                         modifier = Modifier.weight(1f),
                     )
@@ -157,12 +190,18 @@ fun ConnectionsScreen(
             }
 
             items(uiState.connections, key = { it.id }) { profile ->
+                val isActive = profile.isVerified &&
+                    (uiState.activeConnectionId == profile.id ||
+                        (uiState.activeConnectionId == null && uiState.connections.firstOrNull { it.isVerified }?.id == profile.id))
                 ConnectionProfileCard(
                     profile = profile,
+                    isActive = isActive,
                     isProbing = profile.id in uiState.probingIds,
                     probeResult = uiState.probeResults[profile.id],
                     showTechnicalDetails = uiState.showTechnicalDetails,
                     onProbe = { onProbeConnection(profile.id) },
+                    onSetActive = { onSetActiveConnection(profile) },
+                    onClearCredential = { onClearStoredCredential(profile.id) },
                     onEdit = { onEditConnection(profile) },
                     onDelete = { onRequestDelete(profile) },
                 )
@@ -173,12 +212,11 @@ fun ConnectionsScreen(
             item {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     SectionHeader(
-                        title = "Gateway Architecture",
-                        trailing = "Phase 2 Targets",
+                        title = "Gateway Adapters",
+                        trailing = "Honest Scope",
                     )
                     uiState.descriptors.forEach { descriptor ->
                         DescriptorCard(descriptor = descriptor)
-                        Spacer(modifier = Modifier.height(8.dp))
                     }
                 }
             }
@@ -202,9 +240,9 @@ fun ConnectionsScreen(
             containerColor = tokens.cardSurface,
             titleContentColor = tokens.primaryText,
             textContentColor = tokens.secondaryText,
-            title = { Text("Delete Connection Draft?") },
+            title = { Text("Delete Connection?") },
             text = {
-                Text("Remove \"${profile.displayName}\" from your workspace endpoint drafts?")
+                Text("Remove \"${profile.displayName}\" and revoke its Keystore credential if stored?")
             },
             confirmButton = {
                 TextButton(onClick = onConfirmDelete) {
@@ -223,10 +261,13 @@ fun ConnectionsScreen(
 @Composable
 private fun ConnectionProfileCard(
     profile: ProviderConnectionProfile,
+    isActive: Boolean,
     isProbing: Boolean,
     probeResult: GatewayProbeResult?,
     showTechnicalDetails: Boolean,
     onProbe: () -> Unit,
+    onSetActive: () -> Unit,
+    onClearCredential: () -> Unit,
     onEdit: () -> Unit,
     onDelete: () -> Unit,
 ) {
@@ -253,7 +294,16 @@ private fun ConnectionProfileCard(
                     color = tokens.secondaryText,
                 )
             }
-            StatusPill(text = profile.status.label, leadingDot = true)
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                if (isActive) {
+                    StatusPill(text = "Active", inverted = true, leadingDot = true)
+                }
+                StatusPill(
+                    text = profile.status.label,
+                    inverted = profile.status == ConnectionStatus.VERIFIED && !isActive,
+                    leadingDot = true,
+                )
+            }
         }
 
         Spacer(modifier = Modifier.height(10.dp))
@@ -268,11 +318,40 @@ private fun ConnectionProfileCard(
             )
             if (showTechnicalDetails) {
                 Spacer(modifier = Modifier.height(6.dp))
+                val authDetail = buildString {
+                    append(profile.authScheme.displayName)
+                    if (profile.authScheme == AuthScheme.CUSTOM_HEADER_KEYSTORE && !profile.customHeaderName.isNullOrBlank()) {
+                        append(" (")
+                        append(profile.customHeaderName)
+                        append(")")
+                    }
+                    append(" · ")
+                    append(profile.credentialState.label)
+                }
                 Text(
-                    text = "${profile.authScheme.displayName} · ${profile.credentialState.label}",
+                    text = authDetail,
                     style = MaterialTheme.typography.bodySmall,
                     color = tokens.secondaryText,
                 )
+            }
+            if (profile.usesCleartextHttp) {
+                Spacer(modifier = Modifier.height(6.dp))
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.WarningAmber,
+                        contentDescription = null,
+                        tint = tokens.primaryText,
+                        modifier = Modifier.size(14.dp),
+                    )
+                    Text(
+                        text = "Uses unencrypted HTTP. Prefer HTTPS outside trusted loopback.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = tokens.primaryText,
+                    )
+                }
             }
             if (profile.notes.isNotBlank()) {
                 Spacer(modifier = Modifier.height(6.dp))
@@ -284,46 +363,70 @@ private fun ConnectionProfileCard(
             }
         }
 
-        probeResult?.let { result ->
+        val probeSummaryBox: Pair<String, String>? = when (probeResult) {
+            is GatewayProbeResult.Verified -> "Probe Verified" to probeResult.detail
+            is GatewayProbeResult.Failed -> "Probe Failed" to probeResult.failure.userMessage
+            is GatewayProbeResult.ValidationFailed -> "Validation Failed" to probeResult.reasons.joinToString("\n• ", prefix = "• ")
+            is GatewayProbeResult.GatewayUnavailable -> probeResult.summary to probeResult.detail
+            null -> profile.lastProbeInfo?.let { info ->
+                (if (info.succeeded) "Last Check Passed" else "Last Check Failed") to info.summary
+            }
+        }
+
+        probeSummaryBox?.let { (headline, detail) ->
             Spacer(modifier = Modifier.height(10.dp))
             Surface(
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(10.dp),
                 color = tokens.insetSurface,
-                border = BorderStroke(1.5.dp, tokens.strongBorder),
+                border = BorderStroke(
+                    width = if (profile.status == ConnectionStatus.PROBE_FAILED) 1.5.dp else 1.dp,
+                    color = if (profile.status == ConnectionStatus.PROBE_FAILED) tokens.strongBorder else tokens.hairline,
+                ),
             ) {
                 Column(
                     modifier = Modifier.padding(10.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    when (result) {
-                        is GatewayProbeResult.ValidationFailed -> {
-                            Text(
-                                text = "Configuration Check Failed",
-                                style = MaterialTheme.typography.titleSmall,
-                                color = tokens.primaryText,
-                            )
-                            result.reasons.forEach { reason ->
-                                Text(
-                                    text = "• $reason",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = tokens.secondaryText,
-                                )
-                            }
-                        }
-                        is GatewayProbeResult.GatewayUnavailable -> {
-                            Text(
-                                text = result.summary,
-                                style = MaterialTheme.typography.titleSmall,
-                                color = tokens.primaryText,
-                            )
-                            Text(
-                                text = result.detail,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = tokens.secondaryText,
-                            )
-                        }
-                    }
+                    Text(
+                        text = headline,
+                        style = MaterialTheme.typography.titleSmall,
+                        color = tokens.primaryText,
+                    )
+                    Text(
+                        text = detail,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = tokens.secondaryText,
+                    )
+                }
+            }
+        }
+
+        if (profile.isVerified && profile.discoveredModels.isNotEmpty()) {
+            Spacer(modifier = Modifier.height(10.dp))
+            Text(
+                text = "Discovered Models (${profile.discoveredModels.size})",
+                style = MaterialTheme.typography.labelLarge,
+                color = tokens.primaryText,
+            )
+            Spacer(modifier = Modifier.height(6.dp))
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                profile.discoveredModels.take(8).forEach { model ->
+                    StatusPill(
+                        text = model.id,
+                        leadingDot = false,
+                    )
+                }
+                if (profile.discoveredModels.size > 8) {
+                    StatusPill(
+                        text = "+${profile.discoveredModels.size - 8} more",
+                        leadingDot = false,
+                    )
                 }
             }
         }
@@ -337,32 +440,57 @@ private fun ConnectionProfileCard(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            if (isProbing) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(16.dp),
-                        strokeWidth = 2.dp,
-                        color = tokens.primaryText,
-                        trackColor = tokens.hairline,
-                    )
-                    Text(
-                        text = "Checking...",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = tokens.secondaryText,
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (isProbing) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp,
+                            color = tokens.primaryText,
+                            trackColor = tokens.hairline,
+                        )
+                        Text(
+                            text = "Testing...",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = tokens.secondaryText,
+                        )
+                    }
+                } else {
+                    OutlinedMonoButton(
+                        text = "Test Connection",
+                        onClick = onProbe,
+                        icon = Icons.Outlined.NetworkCheck,
                     )
                 }
-            } else {
-                OutlinedMonoButton(
-                    text = "Test Config",
-                    onClick = onProbe,
-                    icon = Icons.Outlined.NetworkCheck,
-                )
+
+                if (profile.isVerified && !isActive) {
+                    OutlinedMonoButton(
+                        text = "Set Active",
+                        onClick = onSetActive,
+                        icon = Icons.Outlined.CheckCircle,
+                    )
+                }
             }
 
             Row {
+                if (profile.credentialState == CredentialStorageState.KEYSTORE_SEALED) {
+                    IconButton(onClick = onClearCredential) {
+                        Icon(
+                            imageVector = Icons.Outlined.KeyOff,
+                            contentDescription = "Revoke stored key for ${profile.displayName}",
+                            tint = tokens.secondaryText,
+                        )
+                    }
+                }
                 IconButton(onClick = onEdit) {
                     Icon(
                         imageVector = Icons.Outlined.Edit,
@@ -389,7 +517,6 @@ private fun DescriptorCard(descriptor: ProviderDescriptor) {
         if (descriptor.plannedCapabilities.supportsStreaming) add("Streaming")
         if (descriptor.plannedCapabilities.supportsCancellation) add("Cancellation")
         if (descriptor.plannedCapabilities.supportsModelDiscovery) add("Model Sync")
-        if (descriptor.plannedCapabilities.supportsToolCalling) add("Tools")
         if (descriptor.plannedCapabilities.supportsLocalExecution) add("Local Runtime")
     }.joinToString(" · ")
 
@@ -406,7 +533,8 @@ private fun DescriptorCard(descriptor: ProviderDescriptor) {
                 modifier = Modifier.weight(1f),
             )
             StatusPill(
-                text = if (descriptor.isOperationalInCurrentVersion) "Active" else "Foundation",
+                text = if (descriptor.isOperationalInCurrentVersion) "Active" else "Phase 4",
+                inverted = descriptor.isOperationalInCurrentVersion,
                 leadingDot = false,
             )
         }
@@ -418,7 +546,7 @@ private fun DescriptorCard(descriptor: ProviderDescriptor) {
         )
         Spacer(modifier = Modifier.height(6.dp))
         Text(
-            text = "Planned: $caps",
+            text = "Capabilities: $caps",
             style = MonoCodeStyle,
             color = tokens.subtleText,
         )
@@ -435,10 +563,17 @@ private fun ConnectionEditorDialog(
     onSave: () -> Unit,
 ) {
     val tokens = LocalSypherTokens.current
+    var showSecretInput by rememberSaveable(editor.editingId) { mutableStateOf(false) }
 
-    Dialog(onDismissRequest = onDismiss) {
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
         Surface(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp)
+                .imePadding(),
             shape = RoundedCornerShape(18.dp),
             color = tokens.cardSurface,
             border = BorderStroke(1.dp, tokens.hairline),
@@ -451,7 +586,7 @@ private fun ConnectionEditorDialog(
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 Text(
-                    text = if (editor.editingId == null) "New Connection Draft" else "Edit Connection Draft",
+                    text = if (editor.editingId == null) "New Provider Connection" else "Edit Provider Connection",
                     style = MaterialTheme.typography.titleLarge,
                     color = tokens.primaryText,
                 )
@@ -527,6 +662,7 @@ private fun ConnectionEditorDialog(
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                         shape = RoundedCornerShape(12.dp),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
                         colors = monoFieldColors(),
                     )
                     Row(
@@ -541,6 +677,27 @@ private fun ConnectionEditorDialog(
                                 text = "Insert example URL",
                                 style = MaterialTheme.typography.labelMedium,
                                 color = tokens.secondaryText,
+                            )
+                        }
+                    }
+                }
+
+                if (editor.baseUrl.trim().startsWith("http://", ignoreCase = true)) {
+                    SypherInsetPanel {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.WarningAmber,
+                                contentDescription = null,
+                                tint = tokens.primaryText,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Text(
+                                text = "Unencrypted HTTP: non-loopback endpoints reject credentials and require HTTPS or a local loopback tunnel.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = tokens.primaryText,
                             )
                         }
                     }
@@ -575,20 +732,102 @@ private fun ConnectionEditorDialog(
                             )
                         }
                     }
-                }
 
-                SypherInsetPanel {
-                    Text(
-                        text = "Credential Security (Keystore Vault)",
-                        style = MaterialTheme.typography.titleSmall,
-                        color = tokens.primaryText,
-                    )
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text(
-                        text = "Sypher Labs never stores API keys in plaintext. Encrypted credential input via Android Keystore activates in Phase 2.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = tokens.secondaryText,
-                    )
+                    if (editor.authScheme == AuthScheme.CUSTOM_HEADER_KEYSTORE) {
+                        OutlinedTextField(
+                            value = editor.customHeaderName,
+                            onValueChange = { value -> onUpdate { it.copy(customHeaderName = value) } },
+                            label = { Text("API Key Header Name") },
+                            placeholder = { Text("e.g., x-api-key") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(12.dp),
+                            colors = monoFieldColors(),
+                        )
+                    }
+
+                    if (editor.authScheme != AuthScheme.NONE_LOCAL) {
+                        OutlinedTextField(
+                            value = editor.apiKeyInput,
+                            onValueChange = { value ->
+                                onUpdate {
+                                    it.copy(
+                                        apiKeyInput = value,
+                                        clearStoredCredential = false,
+                                    )
+                                }
+                            },
+                            label = {
+                                Text(
+                                    if (editor.hasExistingSealedKey && !editor.clearStoredCredential) {
+                                        "API Key (Sealed · Leave blank to keep)"
+                                    } else {
+                                        "API Key (Sealed in Android Keystore)"
+                                    },
+                                )
+                            },
+                            placeholder = { Text("sk-...") },
+                            singleLine = true,
+                            enabled = !editor.clearStoredCredential,
+                            visualTransformation = if (showSecretInput) {
+                                VisualTransformation.None
+                            } else {
+                                PasswordVisualTransformation()
+                            },
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                            trailingIcon = {
+                                IconButton(onClick = { showSecretInput = !showSecretInput }) {
+                                    Icon(
+                                        imageVector = if (showSecretInput) {
+                                            Icons.Outlined.VisibilityOff
+                                        } else {
+                                            Icons.Outlined.Visibility
+                                        },
+                                        contentDescription = if (showSecretInput) "Hide API key" else "Show API key",
+                                        tint = tokens.secondaryText,
+                                    )
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(12.dp),
+                            colors = monoFieldColors(),
+                        )
+
+                        if (editor.hasExistingSealedKey) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = if (editor.clearStoredCredential) {
+                                        "Stored Keystore credential will be revoked on save."
+                                    } else {
+                                        "Existing key sealed in Android Keystore (never re-displayed)."
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = tokens.secondaryText,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                TextButton(
+                                    onClick = {
+                                        onUpdate {
+                                            it.copy(
+                                                clearStoredCredential = !it.clearStoredCredential,
+                                                apiKeyInput = "",
+                                            )
+                                        }
+                                    },
+                                ) {
+                                    Text(
+                                        text = if (editor.clearStoredCredential) "Keep Key" else "Revoke Key",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = tokens.primaryText,
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
 
                 OutlinedTextField(
@@ -613,7 +852,7 @@ private fun ConnectionEditorDialog(
                         modifier = Modifier.weight(1f),
                     )
                     PrimaryMonoButton(
-                        text = "Save Draft",
+                        text = "Save",
                         onClick = onSave,
                         modifier = Modifier.weight(1f),
                     )

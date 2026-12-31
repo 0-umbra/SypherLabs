@@ -7,9 +7,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
-import labs.sypher.app.domain.gateway.ProviderGatewayRegistry
 import labs.sypher.app.domain.model.OnboardingStepId
-import labs.sypher.app.domain.model.ProviderDescriptor
 import labs.sypher.app.domain.model.RoadmapMilestone
 import labs.sypher.app.domain.model.UserPreferences
 import labs.sypher.app.domain.model.WorkspaceReadiness
@@ -21,7 +19,8 @@ import labs.sypher.app.ui.state.AsyncState
 data class DashboardUiData(
     val readiness: WorkspaceReadiness,
     val preferences: UserPreferences,
-    val gatewayDescriptors: List<ProviderDescriptor>,
+    val totalDiscoveredModels: Int,
+    val activeModelLabel: String?,
     val roadmap: List<RoadmapMilestone>,
 )
 
@@ -29,34 +28,31 @@ class DashboardViewModel(
     private val preferencesRepository: PreferencesRepository,
     connectionRepository: ConnectionRepository,
     agentRepository: AgentRepository,
-    gatewayRegistry: ProviderGatewayRegistry,
 ) : ViewModel() {
-
-    private val descriptors = gatewayRegistry.listDescriptors()
 
     private val roadmapMilestones = listOf(
         RoadmapMilestone(
             phase = "v0.1.0",
             title = "Workspace & Gateway Foundation",
-            summary = "Monochrome UI architecture, six core screens, non-secret endpoint drafting, and gateway contracts.",
-            statusLabel = "Active",
+            summary = "Monochrome UI architecture, six core screens, endpoint drafting, and gateway boundaries.",
+            statusLabel = "Done",
         ),
         RoadmapMilestone(
             phase = "Phase 2",
-            title = "Live Provider + Keystore Vault",
-            summary = "First end-to-end provider with Android Keystore sealing, streaming SSE, request cancellation, and live connection probing.",
-            statusLabel = "Next",
+            title = "Live OpenAI-Compatible Provider + Keystore Vault",
+            summary = "Android Keystore AES-GCM credential sealing, GET /v1/models discovery, streaming SSE chat, and request cancellation.",
+            statusLabel = "Active",
         ),
         RoadmapMilestone(
             phase = "Phase 3",
-            title = "100+ Models & Battle Mode",
-            summary = "Cloud & self-hosted /v1/models discovery, side-by-side model comparison, and imported configurations.",
+            title = "Multi-Provider Ecosystem & Battle Mode",
+            summary = "Native non-OpenAI provider adapters, side-by-side comparison, and portable AI profiles.",
             statusLabel = "Planned",
         ),
         RoadmapMilestone(
             phase = "Phase 4",
             title = "Agents & Optional On-Device",
-            summary = "Multi-step agent workflows, tool orchestration, and optional offline local runtime execution.",
+            summary = "Multi-step agent execution, tool confirmation, and optional local runtime execution.",
             statusLabel = "Planned",
         ),
     )
@@ -66,18 +62,30 @@ class DashboardViewModel(
         connectionRepository.connections,
         agentRepository.blueprints,
     ) { prefs, connections, blueprints ->
+        val verified = connections.filter { it.isVerified }
+        val totalModels = verified.sumOf { it.discoveredModels.size }
+        val activeConn = verified.firstOrNull { it.id == prefs.activeConnectionId }
+            ?: verified.firstOrNull()
+        val activeModel = activeConn?.discoveredModels?.firstOrNull { it.id == prefs.activeModelId }
+            ?: activeConn?.discoveredModels?.firstOrNull()
+
         val readiness = WorkspaceReadiness(
             configuredDraftConnections = connections.size,
-            activeVerifiedConnections = 0,
-            catalogStatusLabel = "Pending",
-            gatewayStatusLabel = "Idle",
+            activeVerifiedConnections = verified.size,
+            catalogStatusLabel = when {
+                totalModels > 0 -> "$totalModels"
+                verified.isNotEmpty() -> "0"
+                else -> "Pending"
+            },
+            gatewayStatusLabel = if (verified.isNotEmpty()) "Active" else "Idle",
             savedAgentBlueprints = blueprints.size,
         )
         AsyncState.Ready(
             DashboardUiData(
                 readiness = readiness,
                 preferences = prefs,
-                gatewayDescriptors = descriptors,
+                totalDiscoveredModels = totalModels,
+                activeModelLabel = activeModel?.id,
                 roadmap = roadmapMilestones,
             ),
         )

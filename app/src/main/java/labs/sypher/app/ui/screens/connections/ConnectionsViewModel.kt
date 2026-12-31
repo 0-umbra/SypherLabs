@@ -6,6 +6,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -13,6 +14,7 @@ import labs.sypher.app.domain.gateway.CredentialVault
 import labs.sypher.app.domain.gateway.CredentialVaultPosture
 import labs.sypher.app.domain.gateway.ProviderGatewayRegistry
 import labs.sypher.app.domain.model.AuthScheme
+import labs.sypher.app.domain.model.CredentialStorageState
 import labs.sypher.app.domain.model.GatewayProbeResult
 import labs.sypher.app.domain.model.ProviderConnectionDraft
 import labs.sypher.app.domain.model.ProviderConnectionProfile
@@ -28,6 +30,10 @@ data class ConnectionEditorState(
     val kind: ProviderKind = ProviderKind.OPENAI_COMPATIBLE,
     val baseUrl: String = "",
     val authScheme: AuthScheme = AuthScheme.BEARER_KEYSTORE,
+    val customHeaderName: String = "",
+    val apiKeyInput: String = "",
+    val hasExistingSealedKey: Boolean = false,
+    val clearStoredCredential: Boolean = false,
     val notes: String = "",
     val errors: List<String> = emptyList(),
 )
@@ -36,18 +42,21 @@ data class ConnectionsUiState(
     val connections: List<ProviderConnectionProfile> = emptyList(),
     val descriptors: List<ProviderDescriptor> = emptyList(),
     val vaultPosture: CredentialVaultPosture,
+    val activeConnectionId: String? = null,
+    val activeModelId: String? = null,
     val showTechnicalDetails: Boolean = true,
     val probingIds: Set<String> = emptySet(),
     val probeResults: Map<String, GatewayProbeResult> = emptyMap(),
     val editor: ConnectionEditorState? = null,
     val pendingDelete: ProviderConnectionProfile? = null,
+    val statusNotice: String? = null,
 )
 
 class ConnectionsViewModel(
     private val connectionRepository: ConnectionRepository,
     gatewayRegistry: ProviderGatewayRegistry,
     credentialVault: CredentialVault,
-    preferencesRepository: PreferencesRepository,
+    private val preferencesRepository: PreferencesRepository,
 ) : ViewModel() {
 
     private val descriptors = gatewayRegistry.listDescriptors()
@@ -57,12 +66,14 @@ class ConnectionsViewModel(
     private val probeResults = MutableStateFlow<Map<String, GatewayProbeResult>>(emptyMap())
     private val editorState = MutableStateFlow<ConnectionEditorState?>(null)
     private val pendingDelete = MutableStateFlow<ProviderConnectionProfile?>(null)
+    private val statusNotice = MutableStateFlow<String?>(null)
 
     private val modalState = combine(
         editorState,
         pendingDelete,
-    ) { editor, deleteTarget ->
-        editor to deleteTarget
+        statusNotice,
+    ) { editor, deleteTarget, notice ->
+        Triple(editor, deleteTarget, notice)
     }
 
     val uiState: StateFlow<ConnectionsUiState> = combine(
@@ -76,11 +87,14 @@ class ConnectionsViewModel(
             connections = connections,
             descriptors = descriptors,
             vaultPosture = vaultPosture,
+            activeConnectionId = prefs.activeConnectionId,
+            activeModelId = prefs.activeModelId,
             showTechnicalDetails = prefs.showTechnicalDetails,
             probingIds = probing,
             probeResults = results,
             editor = modals.first,
             pendingDelete = modals.second,
+            statusNotice = modals.third,
         )
     }.stateIn(
         scope = viewModelScope,
@@ -104,12 +118,17 @@ class ConnectionsViewModel(
     }
 
     fun openEditConnection(profile: ProviderConnectionProfile) {
+        // Stored credentials are NEVER retrieved back into UI state after sealing.
         editorState.value = ConnectionEditorState(
             editingId = profile.id,
             displayName = profile.displayName,
             kind = profile.kind,
             baseUrl = profile.baseUrl,
             authScheme = profile.authScheme,
+            customHeaderName = profile.customHeaderName.orEmpty(),
+            apiKeyInput = "",
+            hasExistingSealedKey = profile.credentialState == CredentialStorageState.KEYSTORE_SEALED,
+            clearStoredCredential = false,
             notes = profile.notes,
         )
     }
@@ -156,25 +175,42 @@ class ConnectionsViewModel(
 
     fun saveEditor() {
         val current = editorState.value ?: return
+        val secretChars = if (current.apiKeyInput.isNotBlank() && !current.clearStoredCredential) {
+            current.apiKeyInput.toCharArray()
+        } else {
+            null
+        }
         viewModelScope.launch {
-            val result = connectionRepository.saveConnection(
-                ProviderConnectionDraft(
-                    id = current.editingId,
-                    displayName = current.displayName,
-                    kind = current.kind,
-                    baseUrl = current.baseUrl,
-                    authScheme = current.authScheme,
-                    notes = current.notes,
-                ),
-            )
-            when (result) {
-                is ConnectionMutationResult.Saved -> {
-                    editorState.value = null
-                    probeResults.update { it - result.profile.id }
+            try {
+                val result = connectionRepository.saveConnection(
+                    draft = ProviderConnectionDraft(
+                        id = current.editingId,
+                        displayName = current.displayName,
+                        kind = current.kind,
+                        baseUrl = current.baseUrl,
+                        authScheme = current.authScheme,
+                        customHeaderName = current.customHeaderName,
+                        notes = current.notes,
+                    ),
+                    apiKey = secretChars,
+                    clearStoredCredential = current.clearStoredCredential,
+                )
+                when (result) {
+                    is ConnectionMutationResult.Saved -> {
+                        editorState.value = null
+                        probeResults.update { it - result.profile.id }
+                        if (result.warnings.isNotEmpty()) {
+                            statusNotice.value = result.warnings.joinToString(" ")
+                        } else {
+                            statusNotice.value = "Connection \"${result.profile.displayName}\" saved. Run Test Connection to verify."
+                        }
+                    }
+                    is ConnectionMutationResult.ValidationError -> {
+                        editorState.value = current.copy(errors = result.errors)
+                    }
                 }
-                is ConnectionMutationResult.ValidationError -> {
-                    editorState.value = current.copy(errors = result.errors)
-                }
+            } finally {
+                secretChars?.fill('\u0000')
             }
         }
     }
@@ -186,9 +222,47 @@ class ConnectionsViewModel(
             try {
                 val result = connectionRepository.probeConnection(id)
                 probeResults.update { it + (id to result) }
+                if (result is GatewayProbeResult.Verified) {
+                    val prefs = preferencesRepository.preferences.first()
+                    if (prefs.activeConnectionId == null || prefs.activeConnectionId == id) {
+                        val currentModel = prefs.activeModelId
+                        val chosenModel = result.models.firstOrNull { it.id == currentModel }?.id
+                            ?: result.models.firstOrNull()?.id
+                        preferencesRepository.setActiveSelection(
+                            connectionId = id,
+                            modelId = chosenModel,
+                        )
+                    }
+                }
             } finally {
                 probingIds.update { it - id }
             }
+        }
+    }
+
+    fun setActiveConnection(profile: ProviderConnectionProfile) {
+        if (!profile.isVerified) return
+        viewModelScope.launch {
+            val prefs = preferencesRepository.preferences.first()
+            val chosenModel = profile.discoveredModels.firstOrNull { it.id == prefs.activeModelId }?.id
+                ?: profile.discoveredModels.firstOrNull()?.id
+            preferencesRepository.setActiveSelection(
+                connectionId = profile.id,
+                modelId = chosenModel,
+            )
+            statusNotice.value = if (chosenModel != null) {
+                "Active connection set to \"${profile.displayName}\" ($chosenModel)."
+            } else {
+                "Active connection set to \"${profile.displayName}\"."
+            }
+        }
+    }
+
+    fun clearStoredCredential(id: String) {
+        viewModelScope.launch {
+            connectionRepository.clearCredential(id)
+            probeResults.update { it - id }
+            statusNotice.value = "Stored Keystore credential revoked for this connection."
         }
     }
 
@@ -204,8 +278,16 @@ class ConnectionsViewModel(
         val target = pendingDelete.value ?: return
         pendingDelete.value = null
         viewModelScope.launch {
+            val prefs = preferencesRepository.preferences.first()
+            if (prefs.activeConnectionId == target.id) {
+                preferencesRepository.setActiveSelection(connectionId = null, modelId = null)
+            }
             connectionRepository.deleteConnection(target.id)
             probeResults.update { it - target.id }
         }
+    }
+
+    fun dismissNotice() {
+        statusNotice.value = null
     }
 }
