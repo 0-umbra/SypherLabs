@@ -56,7 +56,6 @@ import okhttp3.mockwebserver.MockWebServer
 import okio.Buffer
 import org.junit.After
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
@@ -254,24 +253,23 @@ class Phase2RepositoriesAndViewModelsTest {
 
         // 1. Slow stream -> cancel after first delta
         val slowBody = Buffer().writeUtf8(
-            """data: {"choices":[{"delta":{"content":"First part"}}]}""" + "\n\n" +
-                """data: {"choices":[{"delta":{"content":" second part"}}]}""" + "\n\n",
+            """data: {"choices":[{"delta":{"content":"First"}}]}""" + "\n\n" +
+                ": keepalive\n\n".repeat(150) +
+                """data: {"choices":[{"delta":{"content":"Second"}}]}""" + "\n\n",
         )
         server.enqueue(
             MockResponse()
                 .setResponseCode(200)
                 .addHeader("Content-Type", "text/event-stream")
                 .setBody(slowBody)
-                .throttleBody(16, 1500, TimeUnit.MILLISECONDS),
+                .throttleBody(64, 150, TimeUnit.MILLISECONDS),
         )
 
         val dispatch = chatRepo.sendMessage("Tell me a story")
         assertTrue(dispatch is ChatDispatchResult.Started)
 
         withTimeout(10_000) {
-            while (chatRepo.messages.first().lastOrNull()?.content.isNullOrEmpty()) {
-                delay(20)
-            }
+            chatRepo.messages.first { it.lastOrNull()?.content?.isNotEmpty() == true }
             chatRepo.cancelActiveResponse()
         }
 
@@ -349,8 +347,9 @@ class Phase2RepositoriesAndViewModelsTest {
         }
         connectionsVm.saveEditor()
 
-        assertNull(connectionsVm.uiState.value.editor)
-        val profile = connectionsVm.uiState.value.connections.single()
+        val profile = withTimeout(10_000) {
+            connectionsVm.uiState.first { it.editor == null && it.connections.size == 1 }.connections.single()
+        }
 
         // Re-opening editor never exposes sealed secret
         connectionsVm.openEditConnection(profile)

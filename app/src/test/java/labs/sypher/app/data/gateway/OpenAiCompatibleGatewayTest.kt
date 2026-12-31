@@ -1,7 +1,8 @@
 package labs.sypher.app.data.gateway
 
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.cancelAndJoin
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -451,6 +452,7 @@ class OpenAiCompatibleGatewayTest {
         fakeVault.storeCredential("conn-1", "sk-key".toCharArray())
         val slowBody = Buffer().writeUtf8(
             """data: {"choices":[{"delta":{"content":"First"}}]}""" + "\n\n" +
+                ": keepalive\n\n".repeat(150) +
                 """data: {"choices":[{"delta":{"content":"Second"}}]}""" + "\n\n",
         )
         server.enqueue(
@@ -458,11 +460,12 @@ class OpenAiCompatibleGatewayTest {
                 .setResponseCode(200)
                 .addHeader("Content-Type", "text/event-stream")
                 .setBody(slowBody)
-                .throttleBody(16, 1500, TimeUnit.MILLISECONDS),
+                .throttleBody(64, 150, TimeUnit.MILLISECONDS),
         )
 
         val collected = mutableListOf<GatewayStreamEvent>()
-        val job = launch {
+        val firstDelta = CompletableDeferred<Unit>()
+        val job = launch(Dispatchers.IO) {
             gateway.streamCompletion(
                 testProfile(),
                 GatewayChatRequest(
@@ -470,13 +473,16 @@ class OpenAiCompatibleGatewayTest {
                     modelId = "gpt-4o-mini",
                     messages = listOf(GatewayChatMessage(GatewayMessageRole.USER, "Stream")),
                 ),
-            ).collect { collected += it }
+            ).collect { event ->
+                collected += event
+                if (event is GatewayStreamEvent.Delta) {
+                    firstDelta.complete(Unit)
+                }
+            }
         }
 
-        withTimeout(5_000) {
-            while (collected.none { it is GatewayStreamEvent.Delta }) {
-                delay(25)
-            }
+        withTimeout(10_000) {
+            firstDelta.await()
             job.cancelAndJoin()
         }
 

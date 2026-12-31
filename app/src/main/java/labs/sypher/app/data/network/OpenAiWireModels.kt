@@ -29,7 +29,7 @@ internal data class OpenAiModelItem(
 internal data class OpenAiChatCompletionRequestDto(
     val model: String,
     val messages: List<OpenAiChatMessageDto>,
-    val stream: Boolean = true,
+    val stream: Boolean,
     val temperature: Double? = null,
 )
 
