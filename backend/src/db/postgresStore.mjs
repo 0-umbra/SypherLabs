@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -7,6 +8,20 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const MIGRATION_001_PATH = path.resolve(__dirname, '../../migrations/001_initial_postgres.sql');
 const MIGRATION_002_PATH = path.resolve(__dirname, '../../migrations/002_guest_abuse_controls_postgres.sql');
 const MIGRATION_003_PATH = path.resolve(__dirname, '../../migrations/003_token_reservations_postgres.sql');
+
+function isPrivateOrInternalPostgresHost(hostname) {
+  const host = hostname.toLowerCase();
+  if (host === '127.0.0.1' || host === 'localhost' || host === '::1') return true;
+  if (!host.includes('.')) return true; // single-label internal Docker/Render hostnames (e.g. dpg-xxxx-a, postgres)
+  if (host.endsWith('.internal') || host.endsWith('.local')) return true;
+  if (net.isIPv4(host)) {
+    const [a, b] = host.split('.').map((part) => Number.parseInt(part, 10));
+    if (a === 10 || a === 127 || (a === 192 && b === 168) || (a === 172 && b >= 16 && b <= 31)) {
+      return true;
+    }
+  }
+  return false;
+}
 
 export function resolvePgSslOption(databaseUrl, sslMode = 'auto') {
   const mode = (sslMode || 'auto').trim().toLowerCase();
@@ -29,6 +44,9 @@ export function resolvePgSslOption(databaseUrl, sslMode = 'auto') {
   const host = parsed.hostname.toLowerCase();
   if (host === '127.0.0.1' || host === 'localhost' || host === '::1') {
     return false;
+  }
+  if (!isPrivateOrInternalPostgresHost(host)) {
+    return { rejectUnauthorized: true };
   }
   return undefined;
 }
@@ -107,32 +125,43 @@ export class PostgresStore {
 
   async migrate() {
     const pool = await this.ensurePool();
-    const sql001 = fs.readFileSync(MIGRATION_001_PATH, 'utf8');
-    await pool.query(sql001);
-    await pool.query(
-      `INSERT INTO schema_migrations (version, name, applied_at)
-       VALUES (1, '001_initial_postgres', $1)
-       ON CONFLICT (version) DO NOTHING`,
-      [Date.now()],
-    );
+    const client = await pool.connect();
+    try {
+      await client.query(`SELECT pg_advisory_lock(hashtext('sypher_cloud_migrations'))`);
+      const sql001 = fs.readFileSync(MIGRATION_001_PATH, 'utf8');
+      await client.query(sql001);
+      await client.query(
+        `INSERT INTO schema_migrations (version, name, applied_at)
+         VALUES (1, '001_initial_postgres', $1)
+         ON CONFLICT (version) DO NOTHING`,
+        [Date.now()],
+      );
 
-    const sql002 = fs.readFileSync(MIGRATION_002_PATH, 'utf8');
-    await pool.query(sql002);
-    await pool.query(
-      `INSERT INTO schema_migrations (version, name, applied_at)
-       VALUES (2, '002_guest_abuse_controls_postgres', $1)
-       ON CONFLICT (version) DO NOTHING`,
-      [Date.now()],
-    );
+      const sql002 = fs.readFileSync(MIGRATION_002_PATH, 'utf8');
+      await client.query(sql002);
+      await client.query(
+        `INSERT INTO schema_migrations (version, name, applied_at)
+         VALUES (2, '002_guest_abuse_controls_postgres', $1)
+         ON CONFLICT (version) DO NOTHING`,
+        [Date.now()],
+      );
 
-    const sql003 = fs.readFileSync(MIGRATION_003_PATH, 'utf8');
-    await pool.query(sql003);
-    await pool.query(
-      `INSERT INTO schema_migrations (version, name, applied_at)
-       VALUES (3, '003_token_reservations_postgres', $1)
-       ON CONFLICT (version) DO NOTHING`,
-      [Date.now()],
-    );
+      const sql003 = fs.readFileSync(MIGRATION_003_PATH, 'utf8');
+      await client.query(sql003);
+      await client.query(
+        `INSERT INTO schema_migrations (version, name, applied_at)
+         VALUES (3, '003_token_reservations_postgres', $1)
+         ON CONFLICT (version) DO NOTHING`,
+        [Date.now()],
+      );
+    } finally {
+      try {
+        await client.query(`SELECT pg_advisory_unlock(hashtext('sypher_cloud_migrations'))`);
+      } catch {
+        // Ignore unlock error on broken connection; session lock releases on close
+      }
+      client.release();
+    }
   }
 
   async createUser({ id, username, passwordHash, now }) {

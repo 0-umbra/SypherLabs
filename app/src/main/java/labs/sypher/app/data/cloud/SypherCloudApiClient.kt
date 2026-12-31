@@ -607,7 +607,7 @@ internal class SypherCloudApiClient(
             allowPrivateOrLocal = validated.classification.isPrivateOrLocal,
             loopbackOnly = validated.classification.isLoopback,
             allowCleartext = validated.classification.isCleartextHttp,
-            callTimeoutSeconds = 45L,
+            callTimeoutSeconds = 65L,
         )
         val call = client.newCall(reqBuilder.build())
         val handle = currentCoroutineContext().job.invokeOnCompletion { cause ->

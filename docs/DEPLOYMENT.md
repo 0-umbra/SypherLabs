@@ -8,8 +8,8 @@ This document describes how to deploy the **Sypher Cloud Gateway (`backend/`)** 
 
 | Area | Status | Notes |
 | --- | --- | --- |
-| Gateway code, DB migrations (`001`–`003`), CORS/HSTS/CSP, live `/health` DB ping, quota reservations, and Android v0.5.0 integration | **Implemented** | Complete in `backend/` and `app/` (`arena/e036fd37-sypherlabs`). |
-| SQLite unit, gateway, security, and mock multi-provider tests (`npm run migrate`, `npm test`, `npm run security-check`) | **CI-Tested / Local Pass** | Runs locally and in `.github/workflows/backend-ci.yml`. |
+| Gateway code, DB migrations (`001`–`003`), CORS/HSTS/CSP, live `/health` DB ping, advisory migration locking, quota reservations, and Android v0.5.0 integration | **Implemented** | Complete in `backend/` and `app/` (`arena/83dc9c85-sypherlabs`). |
+| SQLite unit, gateway, security, and mock multi-provider tests (`npm run migrate`, `npm test`, `npm run security-check`) | **CI-Tested / Local Pass** | Runs locally (`21/21` gateway/unit + `9/9` security tests) and in `.github/workflows/backend-ci.yml`. |
 | Live PostgreSQL migration + concurrency + `ping()` suite (`npm run test:postgres`) | **CI-Tested** | Runs in `.github/workflows/backend-ci.yml` against `postgres:16-alpine` (requires `DATABASE_URL` locally). |
 | Android unit tests, Robolectric UI tests, Lint, `apksigner` / `aapt2` metadata check, and debug APK build (`sypher-labs-v0.5.0-debug-apk`) | **CI-Tested** | Runs in `.github/workflows/android-ci.yml`. |
 | Public HTTPS cloud deployment (Render / Fly.io / Cloud Run) | **Blocked (External Prerequisites Missing)** | No Render API key, cloud deploy credentials, or provisioned production Postgres `DATABASE_URL` exist in this environment. |
@@ -41,14 +41,14 @@ This document describes how to deploy the **Sypher Cloud Gateway (`backend/`)** 
 
 1. Connect the `0-umbra/SypherLabs` repository in the Render Dashboard as a **Blueprint** pointing to `backend/render.yaml`.
 2. Render automatically provisions:
-   - `sypher-cloud-gateway` (`node`, `rootDir: backend`, `buildCommand: npm install --omit=dev`, `preDeployCommand: node src/migrate.mjs`, `startCommand: node src/index.mjs`, `healthCheckPath: /health`)
+   - `sypher-cloud-gateway` (`node`, `rootDir: backend`, `buildCommand` installing production dependencies and verifying the `pg` driver imports cleanly, `preDeployCommand: node src/migrate.mjs`, `startCommand: node src/index.mjs`, `healthCheckPath: /health`)
    - `sypher-cloud-db` (`PostgreSQL`, linked via `DATABASE_URL`)
    - Auto-generated `SYPHER_ACCESS_TOKEN_SECRET` and `SYPHER_ABUSE_HMAC_SECRET`
-   - `SYPHER_TRUST_PROXY=true`, `SYPHER_TRUST_PROXY_HOPS=1`, `SYPHER_PG_SSL_MODE=auto`
+   - `SYPHER_TRUST_PROXY=true`, `SYPHER_TRUST_PROXY_HOPS=1`, `SYPHER_PG_SSL_MODE=auto` (automatically enforces verified TLS `{ rejectUnauthorized: true }` for external multi-label managed Postgres hostnames while preserving `undefined` for single-label internal Render hostnames like `dpg-...`)
 3. In Render Dashboard -> Environment for `sypher-cloud-gateway`, supply at least one provider secret (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`) and optionally `SYPHER_CLOUD_ALLOWED_MODELS` (comma-separated allowlist).
 4. **Important Free-Tier Caveats**:
-   - Render Free Web Services sleep after **15 minutes of inactivity** and incur **30–60 second cold starts** (Android `SypherCloudApiClient` uses a 45s REST call timeout and a `Retry Sypher Cloud` action in Chat to recover cleanly).
-   - Render Free PostgreSQL instances expire **30 days after creation** and do not run `preDeployCommand` on some free plans (`node src/index.mjs` runs idempotent SQL migrations `001..003` at boot automatically so Free deploys remain migration-safe). Upgrade to Starter (`plan: starter`) or attach an external Neon/Supabase Postgres URL (`SYPHER_PG_SSL_MODE=require`) for always-on public service.
+   - Render Free Web Services sleep after **15 minutes of inactivity** and incur **30–60 second cold starts** (Android `SypherCloudApiClient` uses a 65s REST call timeout, preserves waking/offline errors without masking them as auth failures, and exposes a `Retry Sypher Cloud` action in Chat to recover cleanly).
+   - Render Free PostgreSQL instances expire **30 days after creation** and do not run `preDeployCommand` on some free plans (`node src/index.mjs` runs advisory-locked idempotent SQL migrations `001..003` at boot automatically so concurrent or Free deploys remain migration-safe). Upgrade to Starter (`plan: starter`) or attach an external Neon/Supabase Postgres URL (`SYPHER_PG_SSL_MODE=require`) for always-on public service.
 
 ---
 
@@ -100,11 +100,11 @@ Security posture of `backend/Dockerfile`:
 
 All quotas are enforced server-side inside atomic database transactions (`daily_usage_ledger`, `guest_issuance_ledger`, `quota_reservations`) — no CAPTCHA, device fingerprinting, or invasive tracking is used:
 
-- `SYPHER_GUEST_DAILY_REQUESTS` (`20`) & `SYPHER_GUEST_DAILY_TOKENS` (`40000`)
+- `SYPHER_GUEST_DAILY_REQUESTS` (`25`) & `SYPHER_GUEST_DAILY_TOKENS` (`50000`)
 - `SYPHER_GUEST_NETWORK_DAILY_REQUESTS` (`40`) & `SYPHER_GUEST_NETWORK_DAILY_TOKENS` (`80000`)
 - `SYPHER_GUEST_ISSUANCE_HOURLY_LIMIT` (`5`) & `SYPHER_GUEST_ISSUANCE_DAILY_LIMIT` (`10`)
-- `SYPHER_USER_DAILY_REQUESTS` (`200`) & `SYPHER_USER_DAILY_TOKENS` (`400000`)
-- `SYPHER_GUEST_RPM` (`6`), `SYPHER_GUEST_NETWORK_RPM` (`12`), `SYPHER_USER_RPM` (`24`), `SYPHER_AUTH_IP_RPM` (`20`)
+- `SYPHER_USER_DAILY_REQUESTS` (`200`) & `SYPHER_USER_DAILY_TOKENS` (`500000`)
+- `SYPHER_GUEST_RPM` (`10`), `SYPHER_GUEST_NETWORK_RPM` (`15`), `SYPHER_USER_RPM` (`30`), `SYPHER_AUTH_IP_RPM` (`20`)
 - `SYPHER_GUEST_RESERVATION_OUTPUT_TOKENS` (`2048`) & `SYPHER_USER_RESERVATION_OUTPUT_TOKENS` (`2048`)
 
 ---
@@ -125,6 +125,8 @@ Run these against the deployed public gateway URL (`CLOUD_URL=https://your-gatew
    ```
    Each configured provider validates `/health`, `/v1/models`, real Guest streaming (`delta`, `usage`, `done`, quota deduction), Signed-In persisted conversation streaming, and strict cross-user isolation (`404`). Providers without keys report `BLOCKED`.
 3. **Android APK wiring & release signing** (run locally or in release pipeline with owner keystore):
+   - Inject `SYPHER_CLOUD_BASE_URL="$CLOUD_URL"` (`https://` enforced on release tasks; `vars.SYPHER_CLOUD_BASE_URL` supported cleanly in `.github/workflows/android-ci.yml`).
+   - Provide the existing authorized release signing inputs via Gradle properties or environment variables (`SYPHER_RELEASE_KEYSTORE_PATH`, `SYPHER_RELEASE_KEYSTORE_PASSWORD`, `SYPHER_RELEASE_KEY_ALIAS`, `SYPHER_RELEASE_KEY_PASSWORD`) so `app/build.gradle.kts` signs cleanly without generating a replacement key:
    ```bash
    ./gradlew testDebugUnitTest lintDebug assembleRelease -PSYPHER_CLOUD_BASE_URL="$CLOUD_URL" --no-daemon --stacktrace
    ```
