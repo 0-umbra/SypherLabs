@@ -181,7 +181,7 @@ fun DiscoverScreen(
                             modifier = Modifier.size(28.dp),
                         )
                         Text(
-                            text = "Querying provider /models...",
+                            text = "Querying provider model catalogues...",
                             style = MaterialTheme.typography.bodySmall,
                             color = tokens.secondaryText,
                         )
@@ -236,7 +236,7 @@ fun DiscoverScreen(
                         EmptyStatePanel(
                             icon = Icons.Outlined.Explore,
                             title = "Verify a Connection to Discover Models",
-                            description = "${catalog.reason}\n\nSypher Labs only displays models returned by real authenticated /v1/models calls.",
+                            description = "${catalog.reason}\n\nSypher Labs only displays models returned by real authenticated provider discovery calls.",
                             primaryActionLabel = "Connections",
                             onPrimaryAction = onNavigateToConnections,
                             secondaryActionLabel = "Refresh",

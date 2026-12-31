@@ -12,6 +12,18 @@ enum class ProviderKind(
         description = "Standard /v1/models and /v1/chat/completions REST/SSE contract.",
         defaultEndpointExample = "https://api.example.com/v1",
     ),
+    ANTHROPIC_CLAUDE(
+        displayName = "Anthropic Claude",
+        shortLabel = "Claude",
+        description = "Native Anthropic Messages API (/v1/messages) with SSE streaming and usage metadata.",
+        defaultEndpointExample = "https://api.anthropic.com",
+    ),
+    GOOGLE_GEMINI(
+        displayName = "Google Gemini",
+        shortLabel = "Gemini",
+        description = "Native Google Gemini GenerateContent API (/v1beta/models) with SSE streaming and usage metadata.",
+        defaultEndpointExample = "https://generativelanguage.googleapis.com",
+    ),
     CUSTOM_BASE_URL(
         displayName = "Custom Base URL",
         shortLabel = "Custom URL",

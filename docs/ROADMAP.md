@@ -15,25 +15,22 @@ Sypher Labs is built incrementally around real, verified capabilities rather tha
 
 ---
 
-## Phase 2 — `v0.2.0` First End-to-End Provider, Keystore Security & Hardening *(Current Release)*
+## Phase 2 — `v0.2.0` OpenAI-Compatible Provider, Keystore Vault & Security Hardening *(Completed)*
 
-- [x] **Android Keystore Credential Vault:** `AndroidKeyStore` AES-256-GCM encryption (`AndroidKeystoreCredentialVault`) with randomized IV checks, `connectionId` AAD binding, `CharArray`/`ByteArray` zeroisation, and fail-closed invalidation/corruption handling (device hardware TEE/StrongBox backing depends on device support and is not explicitly attested in `v0.2.0`)
+- [x] **Android Keystore Credential Vault:** `AndroidKeyStore` AES-256-GCM encryption (`AndroidKeystoreCredentialVault`) with randomized IVs, `connectionId` AAD binding, `CharArray`/`ByteArray` zeroing, and fail-closed invalidation/tampering verification
 - [x] **OpenAI-Compatible Gateway:** Live REST + SSE streaming transport for `/v1/models` and `/v1/chat/completions` (`Bearer` and custom header auth)
-- [x] **Response-Size & SSE Protections:** Hard caps (`GatewayResponseLimits`) across `/models` (`2 MiB`), `/chat/completions` (`1 MiB`), HTTP errors (`64 KiB`), SSE lines (`64 KiB`), SSE events (`256 KiB`), accumulated assistant deltas (`1 MiB`), and total SSE stream bytes (`4 MiB`), with sanitized provider error output
-- [x] **Live Connection Probing:** Authenticated `Test Connection` with latency measurement, typed error parsing, and atomic `VERIFIED` / `PROBE_FAILED` status persistence
-- [x] **Network & SSRF Hardening:** Exact parity between `network_security_config.xml` and `EndpointValidator` (`localhost`/`127.0.0.1`/`10.0.2.2` loopback HTTP only), pure-Kotlin IPv4/IPv6 parsing, obfuscated IP/metadata/CGNAT rejection, redirect blocking, `ConnectionSpec` isolation, and `SsrfGuardedDns` (`loopbackOnly` + DNS rebinding protection)
-- [x] **Request Cancellation & Persistent Turn Lifecycle:** Cooperative coroutine cancellation closing active OkHttp sockets immediately, `NonCancellable` DataStore terminal turn writes, and explicit retry on retryable failed/cancelled turns
-- [x] **Persistent Multi-Turn Chat & Live Model Discovery:** JSON-backed DataStore chat history, active verified connection/model selection, and live `Discover` catalogue indexing
-- [x] **Automated Verification:** `EndpointValidator`, Keystore crypto/invalidation, bounded `SseStreamParser`, `MockWebServer` gateway + size-limit/redirect/SSRF tests, DataStore persistence, ViewModel, and Robolectric Compose UI smoke tests
+- [x] **Response-Size & Network Hardening:** Hard caps (`GatewayResponseLimits`), `network_security_config.xml` parity (`localhost`/`127.0.0.1`/`10.0.2.2` loopback HTTP only), pure-Kotlin IPv4/IPv6 validation, redirect blocking, `ConnectionSpec` isolation, and `SsrfGuardedDns` (`loopbackOnly` + DNS rebinding protection)
+- [x] **Cancellation & Persistent Multi-Turn Chat:** Cooperative coroutine cancellation closing active sockets immediately, `NonCancellable` DataStore terminal turn writes, live model discovery, and comprehensive unit/Robolectric UI tests
 
 ---
 
-## Phase 3 — Multi-Provider Ecosystem & Model Discovery *(Planned)*
+## Phase 3 — `v0.3.0` Native Multi-Provider AI Support *(Current Release)*
 
-- [ ] **Non-OpenAI Provider Adapters:** Native gateways for Anthropic, Gemini, and multi-header enterprise gateways
-- [ ] **Extended Model Metadata:** Unified context window, modality (vision/audio), and tool-support capability indexing
-- [ ] **Model Comparison & Battle Mode:** Side-by-side prompt execution, latency/token metrics, and structured evaluation notes
-- [ ] **Custom AI Configurations:** Reusable parameter profiles (temperature, top-p, stop sequences) and portable non-secret config import/export
+- [x] **Shared Transport & SSE Engine:** `HardenedProviderTransport` (with allowlisted `ApprovedQueryParam` URL validation & bounded paginated fetch), `ProviderErrorSanitizer`, and shared bounded `SseStreamParser.readFrames` reused across all provider gateways
+- [x] **Native Anthropic Claude Adapter:** Paginated `/v1/models` discovery (`has_more`, `last_id`, `after_id`, `limit`, deduplication, page/byte caps), streaming & non-streaming `/v1/messages`, `x-api-key` + `anthropic-version` headers, top-level `system` instructions, alternating multi-turn support, merged `input_tokens`/`output_tokens` usage telemetry, sanitized errors, cancellation, and full security protections
+- [x] **Native Google Gemini Adapter:** Paginated `/v1beta/models` discovery (`nextPageToken`, `pageToken`, `pageSize`, strict `generateContent` capability filter rejecting missing/empty metadata, `models/` normalization, deduplication, page/byte caps), streaming `:streamGenerateContent?alt=sse` & `:generateContent`, header-only `x-goog-api-key` auth (never URL `?key=`), `systemInstruction`, `user`/`model` mapping, `thought` part filtering, `usageMetadata`, safety `blockReason` handling, model-ID path-injection protection, cancellation, and full security protections
+- [x] **OpenAI Compatibility & Telemetry Preservation:** Backward-compatible DataStore persistence, optional `usage` telemetry across OpenAI/Claude/Gemini, and preserved OpenAI-compatible Connections/Discover/Chat behavior
+- [x] **Monochrome Multi-Provider UI & Tests:** Provider quick-start templates (`Anthropic Claude`, `Google Gemini`), smart auth/URL defaults in Connection Editor, subtle monochrome usage telemetry in Chat, and `MockWebServer` unit + multi-provider integration + Robolectric UI tests
 
 ---
 

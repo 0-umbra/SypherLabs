@@ -61,13 +61,22 @@ class ProviderHttpClientFactory(
             .retryOnConnectionFailure(false)
             .build()
 
-        fun buildEndpointUrl(normalizedBaseUrl: String, resourcePath: String): String {
+        fun buildEndpointUrl(
+            normalizedBaseUrl: String,
+            resourcePath: String,
+            defaultVersionPrefix: String = "/v1",
+        ): String {
             val cleanBase = normalizedBaseUrl.trimEnd('/')
             val cleanPath = if (resourcePath.startsWith("/")) resourcePath else "/$resourcePath"
+            val cleanPrefix = if (defaultVersionPrefix.isEmpty() || defaultVersionPrefix.startsWith("/")) {
+                defaultVersionPrefix.trimEnd('/')
+            } else {
+                "/${defaultVersionPrefix.trimEnd('/')}"
+            }
             val parsed = URI(cleanBase)
             val path = parsed.path.orEmpty().trimEnd('/')
             return if (path.isEmpty()) {
-                "$cleanBase/v1$cleanPath"
+                "$cleanBase$cleanPrefix$cleanPath"
             } else {
                 "$cleanBase$cleanPath"
             }

@@ -107,14 +107,35 @@ class ConnectionsViewModel(
     )
 
     fun openNewConnection(kind: ProviderKind = ProviderKind.OPENAI_COMPATIBLE) {
-        val defaultAuth = if (kind == ProviderKind.LOCAL_INFERENCE) {
-            AuthScheme.NONE_LOCAL
-        } else {
-            AuthScheme.BEARER_KEYSTORE
-        }
+        val (defaultAuth, defaultHeader, defaultBaseUrl) = defaultsForKind(kind)
         editorState.value = ConnectionEditorState(
             kind = kind,
+            baseUrl = defaultBaseUrl,
             authScheme = defaultAuth,
+            customHeaderName = defaultHeader,
+        )
+    }
+
+    private fun defaultsForKind(kind: ProviderKind): Triple<AuthScheme, String, String> = when (kind) {
+        ProviderKind.ANTHROPIC_CLAUDE -> Triple(
+            AuthScheme.CUSTOM_HEADER_KEYSTORE,
+            "x-api-key",
+            kind.defaultEndpointExample,
+        )
+        ProviderKind.GOOGLE_GEMINI -> Triple(
+            AuthScheme.CUSTOM_HEADER_KEYSTORE,
+            "x-goog-api-key",
+            kind.defaultEndpointExample,
+        )
+        ProviderKind.LOCAL_INFERENCE -> Triple(
+            AuthScheme.NONE_LOCAL,
+            "",
+            kind.defaultEndpointExample,
+        )
+        else -> Triple(
+            AuthScheme.BEARER_KEYSTORE,
+            "",
+            "",
         )
     }
 
@@ -156,21 +177,53 @@ class ConnectionsViewModel(
 
     fun selectKindInEditor(kind: ProviderKind) {
         editorState.value = editorState.value?.let { current ->
-            val adjustedAuth = if (kind == ProviderKind.LOCAL_INFERENCE) {
-                AuthScheme.NONE_LOCAL
-            } else if (current.authScheme == AuthScheme.NONE_LOCAL && kind == ProviderKind.CLOUD_API) {
-                AuthScheme.BEARER_KEYSTORE
-            } else {
-                current.authScheme
+            val autoFilledUrls = setOf(
+                ProviderKind.ANTHROPIC_CLAUDE.defaultEndpointExample,
+                ProviderKind.GOOGLE_GEMINI.defaultEndpointExample,
+                ProviderKind.LOCAL_INFERENCE.defaultEndpointExample,
+            )
+            val autoFilledHeaders = setOf("x-api-key", "x-goog-api-key")
+
+            val (defaultAuth, defaultHeader, defaultUrl) = defaultsForKind(kind)
+
+            val adjustedAuth = when {
+                kind == ProviderKind.LOCAL_INFERENCE -> AuthScheme.NONE_LOCAL
+                kind == ProviderKind.ANTHROPIC_CLAUDE || kind == ProviderKind.GOOGLE_GEMINI -> defaultAuth
+                current.kind == ProviderKind.ANTHROPIC_CLAUDE || current.kind == ProviderKind.GOOGLE_GEMINI -> AuthScheme.BEARER_KEYSTORE
+                current.authScheme == AuthScheme.NONE_LOCAL && kind == ProviderKind.CLOUD_API -> AuthScheme.BEARER_KEYSTORE
+                else -> current.authScheme
             }
-            val adjustedUrl = if (kind == ProviderKind.LOCAL_INFERENCE && current.baseUrl.isBlank()) {
-                kind.defaultEndpointExample
-            } else {
-                current.baseUrl
+
+            val adjustedHeader = when {
+                kind == ProviderKind.ANTHROPIC_CLAUDE -> {
+                    if (current.customHeaderName.isBlank() || current.customHeaderName in autoFilledHeaders) {
+                        defaultHeader
+                    } else {
+                        current.customHeaderName
+                    }
+                }
+                kind == ProviderKind.GOOGLE_GEMINI -> {
+                    if (current.customHeaderName.isBlank() || current.customHeaderName in autoFilledHeaders) {
+                        defaultHeader
+                    } else {
+                        current.customHeaderName
+                    }
+                }
+                adjustedAuth != AuthScheme.CUSTOM_HEADER_KEYSTORE -> {
+                    if (current.customHeaderName in autoFilledHeaders) "" else current.customHeaderName
+                }
+                else -> current.customHeaderName
             }
+
+            val adjustedUrl = when {
+                current.baseUrl.isBlank() || current.baseUrl in autoFilledUrls -> defaultUrl
+                else -> current.baseUrl
+            }
+
             current.copy(
                 kind = kind,
                 authScheme = adjustedAuth,
+                customHeaderName = adjustedHeader,
                 baseUrl = adjustedUrl,
                 apiKeyInput = if (adjustedAuth == AuthScheme.NONE_LOCAL) "" else current.apiKeyInput,
                 errors = emptyList(),

@@ -160,6 +160,6 @@ jobs:
         if: success()
         uses: actions/upload-artifact@v7
         with:
-          name: sypher-labs-v0.2.0-debug-apk
+          name: sypher-labs-v0.3.0-debug-apk
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error

@@ -4,10 +4,7 @@ import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 
-internal val OpenAiJson: Json = Json {
-    ignoreUnknownKeys = true
-    explicitNulls = false
-}
+internal val OpenAiJson: Json = ProviderWireJson
 
 @Serializable
 internal data class OpenAiModelsResponse(
@@ -40,10 +37,18 @@ internal data class OpenAiChatMessageDto(
 )
 
 @Serializable
+internal data class OpenAiUsageDto(
+    @SerialName("prompt_tokens") val promptTokens: Int? = null,
+    @SerialName("completion_tokens") val completionTokens: Int? = null,
+    @SerialName("total_tokens") val totalTokens: Int? = null,
+)
+
+@Serializable
 internal data class OpenAiChatCompletionResponse(
     val id: String? = null,
     val model: String? = null,
     val choices: List<OpenAiCompletionChoice> = emptyList(),
+    val usage: OpenAiUsageDto? = null,
     val error: OpenAiErrorDetail? = null,
 )
 
@@ -65,6 +70,7 @@ internal data class OpenAiStreamChunk(
     val id: String? = null,
     val model: String? = null,
     val choices: List<OpenAiStreamChoice> = emptyList(),
+    val usage: OpenAiUsageDto? = null,
     val error: OpenAiErrorDetail? = null,
 )
 
@@ -96,7 +102,6 @@ internal data class OpenAiErrorDetail(
 )
 
 internal object OpenAiErrorParser {
-    private val BEARER_TOKEN_REGEX = Regex("(?i)Bearer\\s+\\S+")
 
     fun parse(statusCode: Int, rawBody: String?): ParsedOpenAiError {
         val trimmed = rawBody?.trim().orEmpty()
@@ -122,11 +127,7 @@ internal object OpenAiErrorParser {
     }
 
     internal fun sanitizeMessage(message: String): String =
-        message
-            .replace(Regex("[\\u0000-\\u001F\\u007F]+"), " ")
-            .replace(BEARER_TOKEN_REGEX, "Bearer [REDACTED]")
-            .trim()
-            .take(280)
+        ProviderErrorSanitizer.sanitize(message)
 
     private fun defaultMessageForStatus(statusCode: Int): String = when (statusCode) {
         400 -> "Provider rejected the request parameters (HTTP 400)."

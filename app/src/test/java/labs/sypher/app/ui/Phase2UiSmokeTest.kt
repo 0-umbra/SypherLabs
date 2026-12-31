@@ -293,4 +293,82 @@ class Phase2UiSmokeTest {
 
         composeRule.onNodeWithContentDescription("Send prompt").assertIsNotEnabled()
     }
+
+    @Test
+    fun connectionsEmptyState_exposesClaudeAndGeminiQuickStartTemplates() {
+        var selectedKind: ProviderKind? = null
+
+        composeRule.setContent {
+            SypherTheme {
+                ConnectionsScreen(
+                    uiState = ConnectionsUiState(
+                        connections = emptyList(),
+                        descriptors = emptyList(),
+                        vaultPosture = testPosture,
+                    ),
+                    onNewConnection = { selectedKind = it },
+                    onEditConnection = {},
+                    onDismissEditor = {},
+                    onUpdateEditor = {},
+                    onSelectKind = {},
+                    onFillExampleUrl = {},
+                    onSaveEditor = {},
+                    onProbeConnection = {},
+                    onSetActiveConnection = {},
+                    onClearStoredCredential = {},
+                    onRequestDelete = {},
+                    onDismissDelete = {},
+                    onConfirmDelete = {},
+                    onDismissNotice = {},
+                )
+            }
+        }
+
+        composeRule.onNodeWithText("Anthropic Claude").assertIsDisplayed().performClick()
+        assertEquals(ProviderKind.ANTHROPIC_CLAUDE, selectedKind)
+
+        composeRule.onNodeWithText("Google Gemini").assertIsDisplayed().performClick()
+        assertEquals(ProviderKind.GOOGLE_GEMINI, selectedKind)
+    }
+
+    @Test
+    fun chatScreen_displaysUsageMetadataOnCompletedAssistantMessage() {
+        composeRule.setContent {
+            SypherTheme {
+                ChatScreen(
+                    uiState = ChatUiState(
+                        activeSelection = ActiveChatSelection.Ready(verifiedProfile, readyModel),
+                        verifiedConnections = listOf(verifiedProfile),
+                        messages = listOf(
+                            ChatMessage(
+                                id = "a-usage",
+                                role = ChatRole.ASSISTANT,
+                                content = "Verified telemetry reply.",
+                                status = ChatMessageStatus.COMPLETED,
+                                statusLabel = "claude-sonnet-4 · Completed",
+                                timestampEpochMs = 2L,
+                                inputTokens = 120,
+                                outputTokens = 45,
+                                totalTokens = 165,
+                            ),
+                        ),
+                        isStreaming = false,
+                    ),
+                    onComposerTextChange = {},
+                    onApplyStarter = {},
+                    onSendPrompt = {},
+                    onCancelResponse = {},
+                    onRetryLastTurn = {},
+                    onClearSession = {},
+                    onOpenModelPicker = {},
+                    onDismissModelPicker = {},
+                    onSelectConnectionAndModel = { _, _ -> },
+                    onNavigateToConnections = {},
+                )
+            }
+        }
+
+        composeRule.onNodeWithText("Verified telemetry reply.").assertIsDisplayed()
+        composeRule.onNodeWithText("120 in · 45 out · 165 tok").assertIsDisplayed()
+    }
 }

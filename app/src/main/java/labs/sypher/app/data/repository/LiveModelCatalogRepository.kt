@@ -45,7 +45,7 @@ class LiveModelCatalogRepository(
             }
 
             val reason = if (connections.isEmpty()) {
-                "No AI provider endpoints are configured yet. Add an OpenAI-compatible connection and run Test Connection to index live models."
+                "No AI provider endpoints are configured yet. Add an Anthropic Claude, Google Gemini, or OpenAI-compatible connection and run Test Connection to index live models."
             } else {
                 val count = connections.size
                 "You have $count connection${if (count == 1) "" else "s"} saved, but none are verified yet. Run Test Connection in Connections to fetch real models."
@@ -76,7 +76,7 @@ class LiveModelCatalogRepository(
 
             if (allModels.isEmpty()) {
                 return@combine ModelCatalogState.Empty(
-                    reason = "Verified connection(s) returned 0 models from /v1/models. Check endpoint permissions or refresh.",
+                    reason = "Verified connection(s) returned 0 models from endpoint discovery. Check API permissions or refresh.",
                 )
             }
 

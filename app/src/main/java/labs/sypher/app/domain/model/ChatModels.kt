@@ -7,26 +7,104 @@ enum class ChatRole {
     ERROR,
 }
 
-enum class ChatMessageStatus(val label: String) {
-    COMPLETED("Completed"),
-    STREAMING("Streaming..."),
-    FAILED("Failed"),
-    CANCELLED("Cancelled"),
-    DRAFT("Draft"),
+enum class ChatMessageStatus {
+    STREAMING,
+    COMPLETED,
+    CANCELLED,
+    FAILED,
+}
+
+enum class GatewayMessageRole(val wireValue: String) {
+    SYSTEM("system"),
+    USER("user"),
+    ASSISTANT("assistant"),
+}
+
+data class GatewayChatMessage(
+    val role: GatewayMessageRole,
+    val content: String,
+)
+
+data class GatewayUsage(
+    val inputTokens: Int? = null,
+    val outputTokens: Int? = null,
+    val totalTokens: Int? = null,
+) {
+    val resolvedTotalTokens: Int?
+        get() = totalTokens ?: if (inputTokens != null && outputTokens != null) {
+            inputTokens + outputTokens
+        } else {
+            null
+        }
+}
+
+data class GatewayChatRequest(
+    val requestId: String,
+    val modelId: String,
+    val messages: List<GatewayChatMessage>,
+    val systemDirective: String? = null,
+    val temperature: Double? = null,
+    val maxOutputTokens: Int? = null,
+    val stream: Boolean = true,
+)
+
+sealed interface GatewayStreamEvent {
+    data class Started(val modelId: String) : GatewayStreamEvent
+    data class Delta(val text: String) : GatewayStreamEvent
+    data class Usage(val usage: GatewayUsage) : GatewayStreamEvent
+    data class Completed(
+        val finishReason: String? = null,
+        val usage: GatewayUsage? = null,
+    ) : GatewayStreamEvent
+
+    data class Failed(val failure: GatewayFailure) : GatewayStreamEvent
+}
+
+sealed interface GatewayChatResponse {
+    data class Completed(
+        val content: String,
+        val finishReason: String? = null,
+        val usage: GatewayUsage? = null,
+    ) : GatewayChatResponse
+
+    data class Failed(val failure: GatewayFailure) : GatewayChatResponse
+
+    data class Unavailable(val reason: String) : GatewayChatResponse
 }
 
 data class ChatMessage(
     val id: String,
     val role: ChatRole,
     val content: String,
-    val status: ChatMessageStatus = ChatMessageStatus.COMPLETED,
+    val status: ChatMessageStatus,
     val statusLabel: String,
     val timestampEpochMs: Long,
     val modelId: String? = null,
     val connectionId: String? = null,
     val errorDetail: String? = null,
     val retryable: Boolean = false,
-)
+    val inputTokens: Int? = null,
+    val outputTokens: Int? = null,
+    val totalTokens: Int? = null,
+) {
+    val hasUsageMetadata: Boolean
+        get() = inputTokens != null || outputTokens != null || totalTokens != null
+
+    fun formattedUsageSummary(): String? {
+        if (!hasUsageMetadata) return null
+        val parts = buildList {
+            inputTokens?.let { add("$it in") }
+            outputTokens?.let { add("$it out") }
+            val total = totalTokens ?: if (inputTokens != null && outputTokens != null) {
+                inputTokens + outputTokens
+            } else {
+                null
+            }
+            total?.let { add("$it tok") }
+        }
+        return parts.takeIf { it.isNotEmpty() }?.joinToString(" · ")
+    }
+}
 
 data class PromptStarter(
     val id: String,
@@ -54,48 +132,10 @@ sealed interface ChatDispatchResult {
         val assistantMessageId: String,
     ) : ChatDispatchResult
 
-    data class ValidationError(val message: String) : ChatDispatchResult
-
     data class ProviderUnavailable(
         val headline: String,
         val explanation: String,
     ) : ChatDispatchResult
-}
 
-enum class GatewayMessageRole(val wireValue: String) {
-    SYSTEM("system"),
-    USER("user"),
-    ASSISTANT("assistant"),
-}
-
-data class GatewayChatMessage(
-    val role: GatewayMessageRole,
-    val content: String,
-)
-
-data class GatewayChatRequest(
-    val requestId: String,
-    val modelId: String,
-    val messages: List<GatewayChatMessage>,
-    val systemDirective: String? = null,
-    val temperature: Double? = null,
-    val stream: Boolean = true,
-)
-
-sealed interface GatewayStreamEvent {
-    data class Started(val modelId: String) : GatewayStreamEvent
-    data class Delta(val text: String) : GatewayStreamEvent
-    data class Completed(val finishReason: String? = null) : GatewayStreamEvent
-    data class Failed(val failure: GatewayFailure) : GatewayStreamEvent
-}
-
-sealed interface GatewayChatResponse {
-    data class Completed(
-        val content: String,
-        val finishReason: String? = null,
-    ) : GatewayChatResponse
-
-    data class Failed(val failure: GatewayFailure) : GatewayChatResponse
-
-    data class Unavailable(val reason: String) : GatewayChatResponse
+    data class ValidationError(val message: String) : ChatDispatchResult
 }

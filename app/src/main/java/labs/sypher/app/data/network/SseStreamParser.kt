@@ -4,116 +4,66 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import labs.sypher.app.domain.model.GatewayFailure
 import labs.sypher.app.domain.model.GatewayStreamEvent
+import labs.sypher.app.domain.model.GatewayUsage
 import okio.BufferedSource
 
+internal data class SseFrame(
+    val eventType: String?,
+    val data: String,
+)
+
+internal sealed interface SseFrameEvent {
+    data class Frame(val frame: SseFrame) : SseFrameEvent
+    data object Eof : SseFrameEvent
+    data class Failure(val failure: GatewayFailure) : SseFrameEvent
+}
+
 /**
- * Parses OpenAI-compatible Server-Sent Events (`text/event-stream`) from an Okio [BufferedSource]
+ * Parses bounded Server-Sent Events (`text/event-stream`) from an Okio [BufferedSource]
  * with hard per-line, per-event, accumulated-delta, and total-stream byte limits.
  *
- * Handles:
- * - Standard single-line and multi-line `data:` event blocks (LF, CRLF, or CR line endings)
- * - Partial network chunks and arbitrary packet splits across lines/events
- * - SSE keep-alive comments (`:...`)
- * - `[DONE]` terminal sentinel
- * - Mid-stream provider error JSON payloads (sanitized)
- * - Streams ending with `finish_reason` vs unexpected connection drops (missing `[DONE]` and `finish_reason`)
- * - Malformed JSON payloads and oversized lines/events/streams without unbounded allocation
+ * Shared framing reader ([readFrames]) serves OpenAI-compatible, Anthropic Messages,
+ * and Google Gemini SSE streams without duplicating line/event/stream buffering checks.
  */
 internal object SseStreamParser {
 
-    suspend fun parse(
+    /**
+     * Reads complete SSE events from [source] under [limits], invoking [onEvent] with each parsed
+     * [SseFrameEvent.Frame], terminating with [SseFrameEvent.Failure] on size violations or
+     * [SseFrameEvent.Eof] when the stream finishes cleanly. Returning `false` from [onEvent]
+     * halts further reading immediately.
+     */
+    suspend fun readFrames(
         source: BufferedSource,
         limits: GatewayResponseLimits = GatewayResponseLimits(),
-        emit: suspend (GatewayStreamEvent) -> Unit,
+        onEvent: suspend (SseFrameEvent) -> Boolean,
     ) {
         val dataBuffer = StringBuilder()
+        var currentEventType: String? = null
         var eventByteCount = 0
         var totalStreamBytes = 0L
-        var accumulatedDeltaBytes = 0
-        var sawDone = false
-        var lastFinishReason: String? = null
-        var sawAnyChunk = false
 
-        suspend fun failWith(failure: GatewayFailure) {
-            dataBuffer.clear()
-            eventByteCount = 0
-            emit(GatewayStreamEvent.Failed(failure))
-        }
-
-        suspend fun flushEvent(): Boolean {
+        suspend fun flushCurrentFrame(): Boolean {
+            val eventType = currentEventType
+            currentEventType = null
             if (dataBuffer.isEmpty()) {
                 eventByteCount = 0
-                return false
+                return true
             }
             val payload = dataBuffer.toString().trim()
             dataBuffer.clear()
             eventByteCount = 0
-            if (payload.isEmpty()) return false
-
-            if (payload == "[DONE]") {
-                sawDone = true
-                emit(GatewayStreamEvent.Completed(finishReason = lastFinishReason))
+            if (payload.isEmpty()) {
                 return true
             }
-
-            val chunk = runCatching {
-                OpenAiJson.decodeFromString(OpenAiStreamChunk.serializer(), payload)
-            }.getOrElse {
-                failWith(
-                    GatewayFailure.MalformedResponse(
-                        "Provider returned malformed SSE JSON chunk.",
+            return onEvent(
+                SseFrameEvent.Frame(
+                    SseFrame(
+                        eventType = eventType,
+                        data = payload,
                     ),
-                )
-                return true
-            }
-
-            chunk.error?.let { err ->
-                val rawMessage = err.message?.takeIf { it.isNotBlank() }
-                val message = if (rawMessage != null) {
-                    OpenAiErrorParser.sanitizeMessage(rawMessage).ifBlank {
-                        "Provider reported an error mid-stream."
-                    }
-                } else {
-                    "Provider reported an error mid-stream."
-                }
-                val failure = when (err.code) {
-                    "rate_limit_exceeded" -> GatewayFailure.RateLimited(userMessage = message)
-                    "invalid_api_key", "authentication_error" -> GatewayFailure.Authentication(
-                        httpStatus = 401,
-                        userMessage = message,
-                    )
-                    else -> GatewayFailure.Http(
-                        httpStatus = 500,
-                        providerCode = err.code ?: err.type,
-                        userMessage = message,
-                    )
-                }
-                failWith(failure)
-                return true
-            }
-
-            sawAnyChunk = true
-            for (choice in chunk.choices) {
-                val deltaText = choice.delta?.content
-                if (!deltaText.isNullOrEmpty()) {
-                    val deltaBytes = utf8ByteLength(deltaText)
-                    if (accumulatedDeltaBytes + deltaBytes > limits.maxSseAccumulatedBytes) {
-                        failWith(
-                            GatewayFailure.ResponseTooLarge(
-                                maxBytes = limits.maxSseAccumulatedBytes.toLong(),
-                                userMessage = "Accumulated streaming response exceeded the ${limits.maxSseAccumulatedBytes}-byte safety limit.",
-                            ),
-                        )
-                        return true
-                    }
-                    accumulatedDeltaBytes += deltaBytes
-                    emit(GatewayStreamEvent.Delta(deltaText))
-                }
-                if (!choice.finishReason.isNullOrBlank()) {
-                    lastFinishReason = choice.finishReason
-                }
-            }
-            return false
+                ),
+            )
         }
 
         try {
@@ -129,19 +79,27 @@ internal object SseStreamParser {
                 val line = when (readResult) {
                     SseLineRead.Eof -> break
                     SseLineRead.LineTooLong -> {
-                        failWith(
-                            GatewayFailure.ResponseTooLarge(
-                                maxBytes = limits.maxSseLineBytes.toLong(),
-                                userMessage = "SSE line exceeded the ${limits.maxSseLineBytes}-byte line safety limit.",
+                        dataBuffer.clear()
+                        eventByteCount = 0
+                        onEvent(
+                            SseFrameEvent.Failure(
+                                GatewayFailure.ResponseTooLarge(
+                                    maxBytes = limits.maxSseLineBytes.toLong(),
+                                    userMessage = "SSE line exceeded the ${limits.maxSseLineBytes}-byte line safety limit.",
+                                ),
                             ),
                         )
                         return
                     }
                     SseLineRead.StreamTooLarge -> {
-                        failWith(
-                            GatewayFailure.ResponseTooLarge(
-                                maxBytes = limits.maxSseStreamBytes,
-                                userMessage = "Streaming SSE payload exceeded the ${limits.maxSseStreamBytes}-byte stream safety limit.",
+                        dataBuffer.clear()
+                        eventByteCount = 0
+                        onEvent(
+                            SseFrameEvent.Failure(
+                                GatewayFailure.ResponseTooLarge(
+                                    maxBytes = limits.maxSseStreamBytes,
+                                    userMessage = "Streaming SSE payload exceeded the ${limits.maxSseStreamBytes}-byte stream safety limit.",
+                                ),
                             ),
                         )
                         return
@@ -154,11 +112,19 @@ internal object SseStreamParser {
 
                 when {
                     line.isEmpty() -> {
-                        val finished = flushEvent()
-                        if (finished) return
+                        val keepReading = flushCurrentFrame()
+                        if (!keepReading) return
                     }
                     line.startsWith(":") -> {
-                        // SSE comment / keep-alive line; ignore after enforcing stream & line limits.
+                        // SSE comment / keep-alive line; already accounted in totalStreamBytes & line limit.
+                    }
+                    line.startsWith("event:") -> {
+                        val rawEvent = line.removePrefix("event:").let {
+                            if (it.startsWith(" ")) it.substring(1) else it
+                        }.trim()
+                        if (rawEvent.isNotEmpty()) {
+                            currentEventType = rawEvent
+                        }
                     }
                     line.startsWith("data:") -> {
                         val value = line.removePrefix("data:").let {
@@ -167,10 +133,14 @@ internal object SseStreamParser {
                         val separatorBytes = if (dataBuffer.isNotEmpty()) 1 else 0
                         val valueBytes = utf8ByteLength(value)
                         if (eventByteCount + separatorBytes + valueBytes > limits.maxSseEventBytes) {
-                            failWith(
-                                GatewayFailure.ResponseTooLarge(
-                                    maxBytes = limits.maxSseEventBytes.toLong(),
-                                    userMessage = "SSE event buffer exceeded the ${limits.maxSseEventBytes}-byte event safety limit.",
+                            dataBuffer.clear()
+                            eventByteCount = 0
+                            onEvent(
+                                SseFrameEvent.Failure(
+                                    GatewayFailure.ResponseTooLarge(
+                                        maxBytes = limits.maxSseEventBytes.toLong(),
+                                        userMessage = "SSE event buffer exceeded the ${limits.maxSseEventBytes}-byte event safety limit.",
+                                    ),
                                 ),
                             )
                             return
@@ -180,30 +150,149 @@ internal object SseStreamParser {
                         eventByteCount += separatorBytes + valueBytes
                     }
                     else -> {
-                        // Other SSE fields (event:, id:, retry:) do not alter OpenAI chunk decoding.
+                        // Ignore optional id:/retry: or unrecognized fields safely.
                     }
                 }
             }
 
-            // Flush any trailing buffered event at EOF without a final blank line.
             if (dataBuffer.isNotEmpty()) {
-                val finished = flushEvent()
-                if (finished) return
+                val keepReading = flushCurrentFrame()
+                if (!keepReading) return
             }
 
-            if (!sawDone) {
-                if (sawAnyChunk && lastFinishReason != null) {
-                    emit(GatewayStreamEvent.Completed(finishReason = lastFinishReason))
-                } else {
-                    failWith(
-                        GatewayFailure.Network(
-                            "Streaming response ended unexpectedly before completion.",
-                        ),
-                    )
-                }
-            }
+            onEvent(SseFrameEvent.Eof)
         } finally {
             dataBuffer.clear()
+        }
+    }
+
+    /**
+     * Parses OpenAI-compatible SSE stream events from [source] into [GatewayStreamEvent] emissions.
+     */
+    suspend fun parse(
+        source: BufferedSource,
+        limits: GatewayResponseLimits = GatewayResponseLimits(),
+        emit: suspend (GatewayStreamEvent) -> Unit,
+    ) {
+        var accumulatedDeltaBytes = 0
+        var sawDone = false
+        var lastFinishReason: String? = null
+        var lastUsage: GatewayUsage? = null
+        var sawAnyChunk = false
+        var terminated = false
+
+        readFrames(source, limits) { event ->
+            if (terminated) return@readFrames false
+            when (event) {
+                is SseFrameEvent.Failure -> {
+                    terminated = true
+                    emit(GatewayStreamEvent.Failed(event.failure))
+                    false
+                }
+                SseFrameEvent.Eof -> {
+                    if (!sawDone && !terminated) {
+                        if (sawAnyChunk && lastFinishReason != null) {
+                            emit(GatewayStreamEvent.Completed(finishReason = lastFinishReason, usage = lastUsage))
+                        } else {
+                            emit(
+                                GatewayStreamEvent.Failed(
+                                    GatewayFailure.Network(
+                                        "Streaming response ended unexpectedly before completion.",
+                                    ),
+                                ),
+                            )
+                        }
+                    }
+                    false
+                }
+                is SseFrameEvent.Frame -> {
+                    val payload = event.frame.data
+                    if (payload == "[DONE]") {
+                        sawDone = true
+                        terminated = true
+                        emit(GatewayStreamEvent.Completed(finishReason = lastFinishReason, usage = lastUsage))
+                        return@readFrames false
+                    }
+
+                    val chunk = runCatching {
+                        OpenAiJson.decodeFromString(OpenAiStreamChunk.serializer(), payload)
+                    }.getOrElse {
+                        terminated = true
+                        emit(
+                            GatewayStreamEvent.Failed(
+                                GatewayFailure.MalformedResponse(
+                                    "Provider returned malformed SSE JSON chunk.",
+                                ),
+                            ),
+                        )
+                        return@readFrames false
+                    }
+
+                    chunk.error?.let { err ->
+                        val rawMessage = err.message?.takeIf { it.isNotBlank() }
+                        val message = if (rawMessage != null) {
+                            OpenAiErrorParser.sanitizeMessage(rawMessage).ifBlank {
+                                "Provider reported an error mid-stream."
+                            }
+                        } else {
+                            "Provider reported an error mid-stream."
+                        }
+                        val failure = when (err.code) {
+                            "rate_limit_exceeded" -> GatewayFailure.RateLimited(userMessage = message)
+                            "invalid_api_key", "authentication_error" -> GatewayFailure.Authentication(
+                                httpStatus = 401,
+                                userMessage = message,
+                            )
+                            else -> GatewayFailure.Http(
+                                httpStatus = 500,
+                                providerCode = err.code ?: err.type,
+                                userMessage = message,
+                            )
+                        }
+                        terminated = true
+                        emit(GatewayStreamEvent.Failed(failure))
+                        return@readFrames false
+                    }
+
+                    sawAnyChunk = true
+                    chunk.usage?.let { dto ->
+                        val mapped = GatewayUsage(
+                            inputTokens = dto.promptTokens,
+                            outputTokens = dto.completionTokens,
+                            totalTokens = dto.totalTokens,
+                        )
+                        if (mapped.inputTokens != null || mapped.outputTokens != null || mapped.totalTokens != null) {
+                            lastUsage = mapped
+                            emit(GatewayStreamEvent.Usage(mapped))
+                        }
+                    }
+
+                    for (choice in chunk.choices) {
+                        val deltaText = choice.delta?.content
+                        if (!deltaText.isNullOrEmpty()) {
+                            val deltaBytes = utf8ByteLength(deltaText)
+                            if (accumulatedDeltaBytes + deltaBytes > limits.maxSseAccumulatedBytes) {
+                                terminated = true
+                                emit(
+                                    GatewayStreamEvent.Failed(
+                                        GatewayFailure.ResponseTooLarge(
+                                            maxBytes = limits.maxSseAccumulatedBytes.toLong(),
+                                            userMessage = "Accumulated streaming response exceeded the ${limits.maxSseAccumulatedBytes}-byte safety limit.",
+                                        ),
+                                    ),
+                                )
+                                return@readFrames false
+                            }
+                            accumulatedDeltaBytes += deltaBytes
+                            emit(GatewayStreamEvent.Delta(deltaText))
+                        }
+                        if (!choice.finishReason.isNullOrBlank()) {
+                            lastFinishReason = choice.finishReason
+                        }
+                    }
+                    true
+                }
+            }
         }
     }
 
@@ -274,7 +363,7 @@ internal object SseStreamParser {
         }
     }
 
-    private fun utf8ByteLength(text: CharSequence): Int {
+    internal fun utf8ByteLength(text: CharSequence): Int {
         var count = 0
         var i = 0
         val len = text.length

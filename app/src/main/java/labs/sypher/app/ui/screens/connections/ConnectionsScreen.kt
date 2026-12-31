@@ -123,7 +123,7 @@ fun ConnectionsScreen(
         item {
             NoticeBanner(
                 icon = Icons.Outlined.Lock,
-                title = "Keystore Vault · OpenAI-Compatible Gateway",
+                title = "Keystore Vault · Multi-Provider Gateway",
                 message = uiState.vaultPosture.summary,
                 actionLabel = "Add Endpoint",
                 onAction = { onNewConnection(ProviderKind.OPENAI_COMPATIBLE) },
@@ -135,7 +135,7 @@ fun ConnectionsScreen(
                 EmptyStatePanel(
                     icon = Icons.Outlined.Hub,
                     title = "No Provider Connections Yet",
-                    description = "Configure an OpenAI-compatible endpoint, seal your API key inside Android Keystore, and run Test Connection to verify and discover models.",
+                    description = "Configure Anthropic Claude, Google Gemini, or an OpenAI-compatible endpoint, seal your API key inside Android Keystore, and run Test Connection to verify and discover models.",
                     primaryActionLabel = "Add Connection",
                     onPrimaryAction = { onNewConnection(ProviderKind.OPENAI_COMPATIBLE) },
                 )
@@ -145,7 +145,7 @@ fun ConnectionsScreen(
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     SectionHeader(
                         title = "Quick-Start Templates",
-                        trailing = "OpenAI-compatible",
+                        trailing = "Native & OpenAI",
                     )
                     Row(
                         modifier = Modifier
@@ -153,6 +153,14 @@ fun ConnectionsScreen(
                             .horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
+                        OutlinedMonoButton(
+                            text = "Anthropic Claude",
+                            onClick = { onNewConnection(ProviderKind.ANTHROPIC_CLAUDE) },
+                        )
+                        OutlinedMonoButton(
+                            text = "Google Gemini",
+                            onClick = { onNewConnection(ProviderKind.GOOGLE_GEMINI) },
+                        )
                         OutlinedMonoButton(
                             text = "OpenAI-Compatible",
                             onClick = { onNewConnection(ProviderKind.OPENAI_COMPATIBLE) },
@@ -646,12 +654,36 @@ private fun ConnectionEditorDialog(
                     value = editor.displayName,
                     onValueChange = { value -> onUpdate { it.copy(displayName = value) } },
                     label = { Text("Display Name") },
-                    placeholder = { Text("e.g., Primary Gateway") },
+                    placeholder = {
+                        Text(
+                            when (editor.kind) {
+                                ProviderKind.ANTHROPIC_CLAUDE -> "e.g., Anthropic Claude"
+                                ProviderKind.GOOGLE_GEMINI -> "e.g., Google Gemini"
+                                else -> "e.g., Primary Gateway"
+                            },
+                        )
+                    },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(12.dp),
                     colors = monoFieldColors(),
                 )
+
+                if (editor.kind == ProviderKind.ANTHROPIC_CLAUDE || editor.kind == ProviderKind.GOOGLE_GEMINI) {
+                    SypherInsetPanel {
+                        Text(
+                            text = when (editor.kind) {
+                                ProviderKind.ANTHROPIC_CLAUDE ->
+                                    "Native Anthropic Messages API: sends anthropic-version (${labs.sypher.app.data.gateway.AnthropicClaudeGateway.ANTHROPIC_VERSION}) and Keystore-sealed x-api-key credentials."
+                                ProviderKind.GOOGLE_GEMINI ->
+                                    "Native Gemini API: sends Keystore-sealed credentials via x-goog-api-key header (never placed in URL query strings)."
+                                else -> ""
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = tokens.secondaryText,
+                        )
+                    }
+                }
 
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     OutlinedTextField(
@@ -709,13 +741,20 @@ private fun ConnectionEditorDialog(
                         style = MaterialTheme.typography.labelLarge,
                         color = tokens.primaryText,
                     )
+                    val availableAuthSchemes = when (editor.kind) {
+                        ProviderKind.ANTHROPIC_CLAUDE,
+                        ProviderKind.GOOGLE_GEMINI,
+                        ProviderKind.CLOUD_API,
+                        -> listOf(AuthScheme.BEARER_KEYSTORE, AuthScheme.CUSTOM_HEADER_KEYSTORE)
+                        else -> AuthScheme.entries
+                    }
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        AuthScheme.entries.forEach { scheme ->
+                        availableAuthSchemes.forEach { scheme ->
                             val selected = editor.authScheme == scheme
                             FilterChip(
                                 selected = selected,
@@ -738,7 +777,15 @@ private fun ConnectionEditorDialog(
                             value = editor.customHeaderName,
                             onValueChange = { value -> onUpdate { it.copy(customHeaderName = value) } },
                             label = { Text("API Key Header Name") },
-                            placeholder = { Text("e.g., x-api-key") },
+                            placeholder = {
+                                Text(
+                                    if (editor.kind == ProviderKind.GOOGLE_GEMINI) {
+                                        "e.g., x-goog-api-key"
+                                    } else {
+                                        "e.g., x-api-key"
+                                    },
+                                )
+                            },
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth(),
                             shape = RoundedCornerShape(12.dp),
@@ -766,7 +813,15 @@ private fun ConnectionEditorDialog(
                                     },
                                 )
                             },
-                            placeholder = { Text("sk-...") },
+                            placeholder = {
+                                Text(
+                                    when (editor.kind) {
+                                        ProviderKind.ANTHROPIC_CLAUDE -> "sk-ant-..."
+                                        ProviderKind.GOOGLE_GEMINI -> "AIza..."
+                                        else -> "sk-..."
+                                    },
+                                )
+                            },
                             singleLine = true,
                             enabled = !editor.clearStoredCredential,
                             visualTransformation = if (showSecretInput) {

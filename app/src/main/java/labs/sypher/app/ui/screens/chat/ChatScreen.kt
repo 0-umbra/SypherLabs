@@ -500,6 +500,14 @@ private fun ChatMessageBubble(
                     )
                 }
 
+                message.formattedUsageSummary()?.let { usageSummary ->
+                    Text(
+                        text = usageSummary,
+                        style = MonoCodeStyle,
+                        color = tokens.subtleText,
+                    )
+                }
+
                 if (showRetry || showConnectionsShortcut) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -588,7 +596,7 @@ private fun ConnectionModelPickerDialog(
                 } else {
                     connections.forEach { profile ->
                         Text(
-                            text = profile.displayName,
+                            text = "${profile.displayName} · ${profile.kind.shortLabel}",
                             style = MaterialTheme.typography.titleSmall,
                             color = tokens.primaryText,
                         )
