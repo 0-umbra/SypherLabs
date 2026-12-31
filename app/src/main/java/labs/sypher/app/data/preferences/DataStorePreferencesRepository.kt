@@ -39,12 +39,16 @@ class DataStorePreferencesRepository(
                 ?.mapNotNull { raw -> OnboardingStepId.entries.firstOrNull { it.name == raw } }
                 ?.toSet()
                 ?: emptySet()
+            val activeConnectionId = prefs[KEY_ACTIVE_CONNECTION_ID]?.takeIf { it.isNotBlank() }
+            val activeModelId = prefs[KEY_ACTIVE_MODEL_ID]?.takeIf { it.isNotBlank() }
 
             UserPreferences(
                 themeMode = theme,
                 compactDensity = compact,
                 showTechnicalDetails = showTech,
                 completedSteps = steps,
+                activeConnectionId = activeConnectionId,
+                activeModelId = activeModelId,
             )
         }
 
@@ -84,6 +88,21 @@ class DataStorePreferencesRepository(
         }
     }
 
+    override suspend fun setActiveSelection(connectionId: String?, modelId: String?) {
+        dataStore.edit { prefs ->
+            if (connectionId.isNullOrBlank()) {
+                prefs.remove(KEY_ACTIVE_CONNECTION_ID)
+            } else {
+                prefs[KEY_ACTIVE_CONNECTION_ID] = connectionId
+            }
+            if (modelId.isNullOrBlank()) {
+                prefs.remove(KEY_ACTIVE_MODEL_ID)
+            } else {
+                prefs[KEY_ACTIVE_MODEL_ID] = modelId
+            }
+        }
+    }
+
     override suspend fun resetOnboarding() {
         dataStore.edit { prefs ->
             prefs.remove(KEY_COMPLETED_STEPS)
@@ -95,5 +114,7 @@ class DataStorePreferencesRepository(
         val KEY_COMPACT_DENSITY = booleanPreferencesKey("compact_density")
         val KEY_SHOW_TECH_DETAILS = booleanPreferencesKey("show_technical_details")
         val KEY_COMPLETED_STEPS = stringSetPreferencesKey("completed_onboarding_steps")
+        val KEY_ACTIVE_CONNECTION_ID = stringPreferencesKey("active_connection_id")
+        val KEY_ACTIVE_MODEL_ID = stringPreferencesKey("active_model_id")
     }
 }

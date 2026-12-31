@@ -12,6 +12,9 @@ import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.builtins.ListSerializer
+import kotlinx.serialization.json.Json
 import labs.sypher.app.domain.model.AgentBlueprint
 import labs.sypher.app.domain.model.AgentBlueprintDraft
 import labs.sypher.app.domain.model.AgentExecutionMode
@@ -58,26 +61,42 @@ class InMemoryAgentBlueprintStore : AgentBlueprintStore {
     }
 }
 
+@Serializable
+private data class PersistedAgentBlueprintRecord(
+    val id: String,
+    val name: String,
+    val roleSummary: String,
+    val systemDirective: String,
+    val executionMode: String,
+    val reasoningPreset: String,
+    val updatedAtEpochMs: Long,
+)
+
 class DataStoreAgentBlueprintStore(
     private val dataStore: DataStore<Preferences>,
 ) : AgentBlueprintStore {
+
+    private val json = Json {
+        ignoreUnknownKeys = true
+        explicitNulls = false
+    }
 
     override val blueprints: Flow<List<AgentBlueprint>> = dataStore.data
         .catch { error ->
             if (error is IOException) emit(emptyPreferences()) else throw error
         }
-        .map { prefs -> decodeList(prefs[KEY_AGENT_BLUEPRINTS].orEmpty()) }
+        .map { prefs -> readFromPreferences(prefs) }
 
     override suspend fun upsert(blueprint: AgentBlueprint) {
         dataStore.edit { prefs ->
-            val current = decodeList(prefs[KEY_AGENT_BLUEPRINTS].orEmpty()).toMutableList()
+            val current = readFromPreferences(prefs).toMutableList()
             val index = current.indexOfFirst { it.id == blueprint.id }
             if (index >= 0) {
                 current[index] = blueprint
             } else {
                 current.add(0, blueprint)
             }
-            prefs[KEY_AGENT_BLUEPRINTS] = encodeList(current)
+            writeToPreferences(prefs, current)
         }
     }
 
@@ -86,59 +105,96 @@ class DataStoreAgentBlueprintStore(
 
     override suspend fun remove(id: String) {
         dataStore.edit { prefs ->
-            val filtered = decodeList(prefs[KEY_AGENT_BLUEPRINTS].orEmpty())
-                .filterNot { it.id == id }
-            prefs[KEY_AGENT_BLUEPRINTS] = encodeList(filtered)
+            val filtered = readFromPreferences(prefs).filterNot { it.id == id }
+            writeToPreferences(prefs, filtered)
         }
     }
 
     override suspend fun clear() {
-        dataStore.edit { prefs -> prefs.remove(KEY_AGENT_BLUEPRINTS) }
+        dataStore.edit { prefs ->
+            prefs.remove(KEY_AGENT_BLUEPRINTS_V2)
+            prefs.remove(KEY_AGENT_BLUEPRINTS_V1)
+        }
     }
 
-    private fun encodeList(items: List<AgentBlueprint>): String =
-        items.joinToString(separator = "\n") { item ->
-            listOf(
-                encodeField(item.id),
-                encodeField(item.name),
-                encodeField(item.roleSummary),
-                encodeField(item.systemDirective),
-                encodeField(item.executionMode.name),
-                encodeField(item.reasoningPreset.name),
-                encodeField(item.updatedAtEpochMs.toString()),
-            ).joinToString(separator = "|")
+    private fun readFromPreferences(prefs: Preferences): List<AgentBlueprint> {
+        val rawV2 = prefs[KEY_AGENT_BLUEPRINTS_V2]
+        if (!rawV2.isNullOrBlank()) {
+            return runCatching {
+                json.decodeFromString(
+                    ListSerializer(PersistedAgentBlueprintRecord.serializer()),
+                    rawV2,
+                ).mapNotNull { it.toDomainOrNull() }
+            }.getOrDefault(emptyList())
         }
+        val legacyV1 = prefs[KEY_AGENT_BLUEPRINTS_V1]
+        if (!legacyV1.isNullOrBlank()) {
+            return decodeLegacyV1(legacyV1)
+        }
+        return emptyList()
+    }
 
-    private fun decodeList(raw: String): List<AgentBlueprint> {
-        if (raw.isBlank()) return emptyList()
-        return raw.lineSequence()
+    private fun writeToPreferences(
+        prefs: androidx.datastore.preferences.core.MutablePreferences,
+        items: List<AgentBlueprint>,
+    ) {
+        prefs[KEY_AGENT_BLUEPRINTS_V2] = json.encodeToString(
+            ListSerializer(PersistedAgentBlueprintRecord.serializer()),
+            items.map { it.toRecord() },
+        )
+        prefs.remove(KEY_AGENT_BLUEPRINTS_V1)
+    }
+
+    private fun decodeLegacyV1(raw: String): List<AgentBlueprint> =
+        raw.lineSequence()
             .filter { it.isNotBlank() }
             .mapNotNull { line ->
                 runCatching {
                     val parts = line.split('|')
                     if (parts.size < 7) return@mapNotNull null
                     AgentBlueprint(
-                        id = decodeField(parts[0]),
-                        name = decodeField(parts[1]),
-                        roleSummary = decodeField(parts[2]),
-                        systemDirective = decodeField(parts[3]),
-                        executionMode = AgentExecutionMode.valueOf(decodeField(parts[4])),
-                        reasoningPreset = ReasoningPreset.valueOf(decodeField(parts[5])),
-                        updatedAtEpochMs = decodeField(parts[6]).toLong(),
+                        id = decodeBase64(parts[0]),
+                        name = decodeBase64(parts[1]),
+                        roleSummary = decodeBase64(parts[2]),
+                        systemDirective = decodeBase64(parts[3]),
+                        executionMode = AgentExecutionMode.valueOf(decodeBase64(parts[4])),
+                        reasoningPreset = ReasoningPreset.valueOf(decodeBase64(parts[5])),
+                        updatedAtEpochMs = decodeBase64(parts[6]).toLong(),
                     )
                 }.getOrNull()
             }
             .toList()
-    }
 
-    private fun encodeField(value: String): String =
-        Base64.getUrlEncoder().withoutPadding().encodeToString(value.toByteArray(StandardCharsets.UTF_8))
+    private fun AgentBlueprint.toRecord(): PersistedAgentBlueprintRecord =
+        PersistedAgentBlueprintRecord(
+            id = id,
+            name = name,
+            roleSummary = roleSummary,
+            systemDirective = systemDirective,
+            executionMode = executionMode.name,
+            reasoningPreset = reasoningPreset.name,
+            updatedAtEpochMs = updatedAtEpochMs,
+        )
 
-    private fun decodeField(value: String): String =
+    private fun PersistedAgentBlueprintRecord.toDomainOrNull(): AgentBlueprint? =
+        runCatching {
+            AgentBlueprint(
+                id = id,
+                name = name,
+                roleSummary = roleSummary,
+                systemDirective = systemDirective,
+                executionMode = AgentExecutionMode.valueOf(executionMode),
+                reasoningPreset = ReasoningPreset.valueOf(reasoningPreset),
+                updatedAtEpochMs = updatedAtEpochMs,
+            )
+        }.getOrNull()
+
+    private fun decodeBase64(value: String): String =
         String(Base64.getUrlDecoder().decode(value), StandardCharsets.UTF_8)
 
     private companion object {
-        val KEY_AGENT_BLUEPRINTS = stringPreferencesKey("agent_blueprints_v1")
+        val KEY_AGENT_BLUEPRINTS_V1 = stringPreferencesKey("agent_blueprints_v1")
+        val KEY_AGENT_BLUEPRINTS_V2 = stringPreferencesKey("agent_blueprints_v2")
     }
 }
 
