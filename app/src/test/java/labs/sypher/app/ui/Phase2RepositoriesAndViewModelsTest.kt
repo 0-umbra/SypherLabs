@@ -355,8 +355,11 @@ class Phase2RepositoriesAndViewModelsTest {
 
         // Re-opening editor never exposes sealed secret
         connectionsVm.openEditConnection(profile)
-        assertEquals("", connectionsVm.uiState.value.editor?.apiKeyInput)
-        assertTrue(connectionsVm.uiState.value.editor?.hasExistingSealedKey == true)
+        val reopenedEditor = withTimeout(5_000) {
+            connectionsVm.uiState.first { it.editor?.editingId == profile.id }.editor!!
+        }
+        assertEquals("", reopenedEditor.apiKeyInput)
+        assertTrue(reopenedEditor.hasExistingSealedKey)
         connectionsVm.dismissEditor()
 
         // Probe connection -> Discover & Chat become ready
