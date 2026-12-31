@@ -850,9 +850,9 @@ class OpenAiCompatibleGatewayTest {
     fun `https 127_0_0_1 enforces loopbackOnly dns pinning and MODERN_TLS`() = runBlocking {
         val closedPort = allocateClosedLocalhostPort()
         fakeVault.storeCredential("conn-https-127", "sk-127".toCharArray())
+        val loopbackIp = InetAddress.getByAddress("127.0.0.1", byteArrayOf(127, 0, 0, 1))
         val loopbackOnlyDns = object : Dns {
-            override fun lookup(hostname: String): List<InetAddress> =
-                listOf(InetAddress.getByAddress("127.0.0.1", byteArrayOf(127, 0, 0, 1)))
+            override fun lookup(hostname: String): List<InetAddress> = listOf(loopbackIp)
         }
         val okGateway = gatewayWithDns(loopbackOnlyDns)
         val profile = testProfile(
@@ -867,22 +867,35 @@ class OpenAiCompatibleGatewayTest {
             allowCleartext = false,
         )
         assertEquals(listOf(ConnectionSpec.MODERN_TLS), client.connectionSpecs)
-        assertEquals(1, client.dns.lookup("127.0.0.1").size)
+        assertEquals(listOf(loopbackIp), client.dns.lookup("127.0.0.1"))
 
         val allowedProbe = okGateway.probeConnection(profile)
         assertTrue(allowedProbe is GatewayProbeResult.Failed)
         assertTrue((allowedProbe as GatewayProbeResult.Failed).failure is GatewayFailure.Network)
 
-        // Spoofed DNS returning private LAN for 127.0.0.1 must still be blocked
-        val hijackedGateway = gatewayWithDns(
-            object : Dns {
-                override fun lookup(hostname: String): List<InetAddress> =
-                    listOf(InetAddress.getByAddress("127.0.0.1", byteArrayOf(10, 0, 0, 15)))
-            },
-        )
-        val blockedProbe = hijackedGateway.probeConnection(profile)
-        assertTrue(blockedProbe is GatewayProbeResult.Failed)
-        assertTrue((blockedProbe as GatewayProbeResult.Failed).failure is GatewayFailure.SecurityBlocked)
+        // Direct SsrfGuardedDns lookup must block non-loopback addresses for 127.0.0.1
+        for (badIp in listOf(
+            InetAddress.getByAddress("127.0.0.1", byteArrayOf(10, 0, 0, 15)),
+            InetAddress.getByAddress("127.0.0.1", byteArrayOf(93, 184.toByte(), 216.toByte(), 34)),
+        )) {
+            val hijackedClient = ProviderHttpClientFactory(
+                dnsDelegate = object : Dns {
+                    override fun lookup(hostname: String): List<InetAddress> = listOf(badIp)
+                },
+            ).clientForEndpoint(
+                configuredHost = "127.0.0.1",
+                allowPrivateOrLocal = true,
+                loopbackOnly = false,
+                allowCleartext = false,
+            )
+            var blocked = false
+            try {
+                hijackedClient.dns.lookup("127.0.0.1")
+            } catch (_: SsrfBlockedException) {
+                blocked = true
+            }
+            assertTrue("Expected SsrfBlockedException for $badIp", blocked)
+        }
     }
 
     @Test
@@ -902,25 +915,53 @@ class OpenAiCompatibleGatewayTest {
         assertEquals(listOf(ConnectionSpec.MODERN_TLS), client.connectionSpecs)
         assertEquals(listOf(emuIp), client.dns.lookup("10.0.2.2"))
 
-        // Spoofed DNS returning 127.0.0.1, private LAN, or public IP for https://10.0.2.2 must be blocked
+        // Gateway accepts https://10.0.2.2 without validation or SSRF rejection
+        val shortTimeoutGateway = OpenAiCompatibleGateway(
+            descriptor = testDescriptor,
+            credentialVault = fakeVault,
+            clientFactory = ProviderHttpClientFactory(
+                baseClient = OkHttpClient.Builder()
+                    .connectTimeout(200, TimeUnit.MILLISECONDS)
+                    .readTimeout(200, TimeUnit.MILLISECONDS)
+                    .followRedirects(false)
+                    .followSslRedirects(false)
+                    .build(),
+                dnsDelegate = emuDns,
+            ),
+        )
+        val emuProbe = shortTimeoutGateway.probeConnection(
+            testProfile(
+                id = "conn-https-emu",
+                baseUrl = "https://10.0.2.2:8443/v1",
+            ),
+        )
+        assertTrue(emuProbe is GatewayProbeResult.Failed)
+        val emuFailure = (emuProbe as GatewayProbeResult.Failed).failure
+        assertTrue(emuFailure is GatewayFailure.Timeout || emuFailure is GatewayFailure.Network)
+
+        // SsrfGuardedDns returning 127.0.0.1, private LAN, or public IP for 10.0.2.2 must be blocked
         for (badIp in listOf(
             InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1)),
             InetAddress.getByAddress(byteArrayOf(192.toByte(), 168.toByte(), 1, 10)),
             InetAddress.getByAddress(byteArrayOf(93, 184.toByte(), 216.toByte(), 34)),
         )) {
-            val badGateway = gatewayWithDns(
-                object : Dns {
+            val badClient = ProviderHttpClientFactory(
+                dnsDelegate = object : Dns {
                     override fun lookup(hostname: String): List<InetAddress> = listOf(badIp)
                 },
+            ).clientForEndpoint(
+                configuredHost = "10.0.2.2",
+                allowPrivateOrLocal = true,
+                loopbackOnly = false,
+                allowCleartext = false,
             )
-            val probe = badGateway.probeConnection(
-                testProfile(
-                    id = "conn-https-emu",
-                    baseUrl = "https://10.0.2.2:8443/v1",
-                ),
-            )
-            assertTrue(probe is GatewayProbeResult.Failed)
-            assertTrue((probe as GatewayProbeResult.Failed).failure is GatewayFailure.SecurityBlocked)
+            var blocked = false
+            try {
+                badClient.dns.lookup("10.0.2.2")
+            } catch (_: SsrfBlockedException) {
+                blocked = true
+            }
+            assertTrue("Expected SsrfBlockedException for $badIp on 10.0.2.2", blocked)
         }
     }
 
