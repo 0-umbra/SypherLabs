@@ -14,6 +14,7 @@ import {
 import {
   parseDurationToMs,
   parseRetryAfterMs,
+  SourceCooldownRegistry,
 } from '../src/upstream/sourceCooldownRegistry.mjs';
 import { apiJson, collectSseEvents, startMockUpstreamServer, startTestCloudServer } from './helpers.mjs';
 
@@ -154,7 +155,26 @@ test('OpenRouter billingGuard allows only exact verified zero-price free variant
     // Direct unit checks for pricing edge cases + forged candidate revalidation
     const cfg = srv.config;
     assert.equal(validateOpenRouterFreeModel({ id: 'x/y:free', pricing: { prompt: '0', completion: '0' } }, cfg.upstream.openrouter).eligible, true);
-    assert.equal(validateOpenRouterFreeModel({ id: 'x/y:free', pricing: { prompt: '0.0', completion: 0, request: '0' } }, cfg.upstream.openrouter).eligible, true);
+    assert.equal(
+      validateOpenRouterFreeModel(
+        {
+          id: 'x/y:free',
+          pricing: {
+            prompt: '0.0',
+            completion: 0,
+            request: null,
+            image: null,
+            web_search: undefined,
+            internal_reasoning: null,
+            input_cache_read: null,
+          },
+        },
+        cfg.upstream.openrouter,
+      ).eligible,
+      true,
+    );
+    assert.equal(validateOpenRouterFreeModel({ id: ':free', pricing: { prompt: '0', completion: '0' } }, cfg.upstream.openrouter).eligible, false);
+    assert.equal(validateOpenRouterFreeModel({ id: 'openrouter/auto:free', pricing: { prompt: '0', completion: '0' } }, cfg.upstream.openrouter).eligible, false);
     assert.equal(validateOpenRouterFreeModel({ id: 'x/y:free', pricing: { prompt: '-1', completion: '0' } }, cfg.upstream.openrouter).eligible, false);
     assert.equal(validateOpenRouterFreeModel({ id: 'x/y:free', pricing: { prompt: '0', completion: '0', internal_reasoning: '0.001' } }, cfg.upstream.openrouter).eligible, false);
     assert.equal(validateOpenRouterFreeModel({ id: 'x/y:free', pricing: { prompt: '0' } }, cfg.upstream.openrouter).eligible, false);
@@ -609,4 +629,334 @@ test('secret redaction scrubs OpenRouter, Groq, Gemini, Cloudflare, and blocked 
   assert.ok(!cleaned.includes('AIzaSy'));
   assert.ok(!cleaned.includes('nvapi-'));
   assert.ok(!cleaned.includes('cf_custom_token_value_123'));
+});
+
+test('multi-instance cooldown sync and concurrent monotonic state prevent downgrades and stale-success wipeout', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sypher-multi-inst-'));
+  const sqlitePath = path.join(dir, 'shared.sqlite');
+  const secret = 'multi-instance-cooldown-test-secret-minimum-32-chars';
+  const upstream = await startMockUpstreamServer();
+
+  const opts = {
+    sqlitePath,
+    accessTokenSecret: secret,
+    openrouterApiKey: 'sk-or-v1-multi-123456',
+    openrouterBaseUrl: `${upstream.baseUrl}/openrouter/api/v1`,
+    groqApiKey: 'gsk_multi_123456',
+    groqBaseUrl: `${upstream.baseUrl}/groq/openai/v1`,
+    groqFreePlanConfirmed: true,
+    groqFreeModels: 'openai/gpt-oss-120b',
+    guestRpm: 100,
+    guestNetworkRpm: 100,
+  };
+
+  let srvA;
+  let srvB;
+  try {
+    srvA = await startTestCloudServer(opts);
+    srvB = await startTestCloudServer(opts);
+
+    // Warm catalog on srvB BEFORE OpenRouter fails on srvA
+    const guestB = await apiJson(srvB.baseUrl, '/v1/auth/guest', { method: 'POST', body: {} });
+    const initialModelsB = await apiJson(srvB.baseUrl, '/v1/models', { token: guestB.json.accessToken });
+    assert.equal(
+      initialModelsB.json.sources.find((s) => s.sourceId === 'openrouter').availabilityState,
+      'available',
+    );
+
+    // Instance A hits HTTP 402 (BILLING_BLOCKED) on OpenRouter -> fails over to Groq
+    const guestA = await apiJson(srvA.baseUrl, '/v1/auth/guest', { method: 'POST', body: {} });
+    upstream.state.nextOpenRouterBehavior = { status: 402 };
+    const chatA = await fetch(`${srvA.baseUrl}/v1/chat/stream`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${guestA.json.accessToken}` },
+      body: JSON.stringify({
+        modelId: 'openai/gpt-oss-120b:free',
+        messages: [{ role: 'user', content: 'instance A 402' }],
+      }),
+    });
+    assert.equal(chatA.status, 200);
+    const evA = await collectSseEvents(chatA);
+    assert.equal(evA.find((e) => e.event === 'done').data.sourceId, 'groq');
+
+    // WITHOUT restarting srvB, srvB /health, /v1/models, and /v1/chat/stream must observe BILLING_BLOCKED
+    const orCallsBeforeB = upstream.state.openRouterRequests.length;
+    const healthB = await apiJson(srvB.baseUrl, '/health');
+    assert.equal(
+      healthB.json.sources.find((s) => s.sourceId === 'openrouter').availabilityState,
+      'billing_blocked',
+    );
+
+    const modelsB = await apiJson(srvB.baseUrl, '/v1/models', { token: guestB.json.accessToken });
+    assert.equal(
+      modelsB.json.sources.find((s) => s.sourceId === 'openrouter').availabilityState,
+      'billing_blocked',
+    );
+
+    const chatB = await fetch(`${srvB.baseUrl}/v1/chat/stream`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${guestB.json.accessToken}` },
+      body: JSON.stringify({
+        modelId: 'openai/gpt-oss-120b:free',
+        messages: [{ role: 'user', content: 'instance B skips openrouter' }],
+      }),
+    });
+    assert.equal(chatB.status, 200);
+    const evB = await collectSseEvents(chatB);
+    assert.equal(evB.find((e) => e.event === 'done').data.sourceId, 'groq');
+    assert.equal(upstream.state.openRouterRequests.length, orCallsBeforeB);
+
+    // Concurrent store updates: 429 COOLDOWN must NEVER downgrade BILLING_BLOCKED
+    const now = Date.now();
+    await srvA.app.store.upsertSourceCooldown({
+      scopeKey: 'source:openrouter',
+      sourceId: 'openrouter',
+      availabilityState: 'COOLDOWN',
+      cooldownUntilEpochMs: now + 30_000,
+      cooldownReason: 'UPSTREAM_429_RATE_LIMITED',
+      billingBlocked: false,
+      lastHttpStatus: 429,
+      updatedAt: now + 5,
+    });
+    const afterConcurrent429 = (await srvA.app.store.getAllSourceCooldowns({ now })).find(
+      (r) => r.scopeKey === 'source:openrouter',
+    );
+    assert.equal(afterConcurrent429.availabilityState, 'BILLING_BLOCKED');
+    assert.equal(afterConcurrent429.billingBlocked, true);
+    assert.equal(afterConcurrent429.cooldownReason, 'UPSTREAM_402_PAYMENT_REQUIRED');
+
+    // Longer COOLDOWN must NOT be shortened by a concurrent shorter COOLDOWN
+    await srvA.app.store.upsertSourceCooldown({
+      scopeKey: 'source:groq',
+      sourceId: 'groq',
+      availabilityState: 'COOLDOWN',
+      cooldownUntilEpochMs: now + 180_000,
+      cooldownReason: 'LONG_COOLDOWN',
+      billingBlocked: false,
+      lastHttpStatus: 429,
+      updatedAt: now,
+    });
+    await srvA.app.store.upsertSourceCooldown({
+      scopeKey: 'source:groq',
+      sourceId: 'groq',
+      availabilityState: 'COOLDOWN',
+      cooldownUntilEpochMs: now + 15_000,
+      cooldownReason: 'SHORT_COOLDOWN',
+      billingBlocked: false,
+      lastHttpStatus: 503,
+      updatedAt: now + 10,
+    });
+    const groqRow = (await srvA.app.store.getAllSourceCooldowns({ now })).find(
+      (r) => r.scopeKey === 'source:groq',
+    );
+    assert.equal(groqRow.cooldownUntilEpochMs, now + 180_000);
+    assert.equal(groqRow.cooldownReason, 'LONG_COOLDOWN');
+
+    // Stale in-flight recordSuccess (even in the SAME ms!) must NOT wipe a concurrent model COOLDOWN
+    let clock = 5_000_000;
+    const reg = new SourceCooldownRegistry({
+      store: srvA.app.store,
+      config: srvA.config,
+      nowFn: () => clock,
+    });
+    const startedAt = clock;
+    const startEpoch = reg.getScopeEpoch('openrouter', 'x/y:free');
+    await reg.recordUpstreamFailure({
+      sourceId: 'openrouter',
+      upstreamModelId: 'x/y:free',
+      status: 429,
+      code: 'UPSTREAM_RATE_LIMITED',
+      limitSource: 'upstream_provider_shared_pool',
+    });
+    assert.equal(reg.isAvailable({ sourceId: 'openrouter', upstreamModelId: 'x/y:free' }), false);
+
+    // Req 1 finishes in the SAME ms with its earlier epoch -> must preserve the concurrent COOLDOWN!
+    await reg.recordSuccess({
+      sourceId: 'openrouter',
+      upstreamModelId: 'x/y:free',
+      startedAt,
+      expectedScopeEpoch: startEpoch,
+    });
+    assert.equal(reg.isAvailable({ sourceId: 'openrouter', upstreamModelId: 'x/y:free' }), false);
+
+    // Positive OpenRouter /key probe must NOT clear source COOLDOWN (only DAILY_EXHAUSTED)
+    await reg._persistState({
+      scopeKey: 'source:openrouter_probe_test',
+      sourceId: 'openrouter',
+      availabilityState: 'COOLDOWN',
+      cooldownUntilEpochMs: clock + 60_000,
+      cooldownReason: 'UPSTREAM_429_RATE_LIMITED',
+      billingBlocked: false,
+      lastHttpStatus: 429,
+    });
+    const savedCooldown = await srvA.app.store.upsertSourceCooldown({
+      scopeKey: 'source:openrouter',
+      sourceId: 'openrouter',
+      availabilityState: 'AVAILABLE',
+      updatedAt: clock + 20,
+      expectedPrevState: 'DAILY_EXHAUSTED',
+    });
+    assert.equal(savedCooldown.availabilityState, 'BILLING_BLOCKED');
+  } finally {
+    await srvA?.close();
+    await srvB?.close();
+    await upstream.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('v0.5.0 Android message sync preserves server sourceId and billingTier attribution', async () => {
+  const upstream = await startMockUpstreamServer();
+  const srv = await startTestCloudServer({
+    openrouterApiKey: 'sk-or-v1-sync-test-123',
+    openrouterBaseUrl: `${upstream.baseUrl}/openrouter/api/v1`,
+    groqApiKey: 'gsk_sync_test_123',
+    groqBaseUrl: `${upstream.baseUrl}/groq/openai/v1`,
+    groqFreePlanConfirmed: true,
+    groqFreeModels: 'openai/gpt-oss-120b',
+    guestRpm: 100,
+  });
+
+  try {
+    const user = await apiJson(srv.baseUrl, '/v1/auth/register', {
+      method: 'POST',
+      body: { username: 'android_sync_user', password: 'StrongPassword!123' },
+    });
+    const token = user.json.accessToken;
+    const conv = await apiJson(srv.baseUrl, '/v1/conversations', {
+      method: 'POST',
+      token,
+      body: { title: 'Android Sync Test', activeModelId: 'openai/gpt-oss-120b:free' },
+    });
+    const convId = conv.json.conversation.id;
+
+    // Stream failover resolves to groq / FREE
+    upstream.state.nextOpenRouterBehavior = { status: 429 };
+    const streamRes = await fetch(`${srv.baseUrl}/v1/chat/stream`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({
+        modelId: 'openai/gpt-oss-120b:free',
+        conversationId: convId,
+        userMessageId: 'sync-u-1',
+        assistantMessageId: 'sync-a-1',
+        messages: [{ role: 'user', content: 'sync attribution check' }],
+      }),
+    });
+    assert.equal(streamRes.status, 200);
+    await collectSseEvents(streamRes);
+
+    // Simulate v0.5.0 Android SypherWorkspaceCoordinator.finalizeStreamMessage calling POST /messages without sourceId/billingTier
+    const syncRes = await apiJson(srv.baseUrl, `/v1/conversations/${convId}/messages`, {
+      method: 'POST',
+      token,
+      body: {
+        activeModelId: 'openai/gpt-oss-120b',
+        messages: [
+          {
+            id: 'sync-u-1',
+            role: 'user',
+            content: 'sync attribution check',
+            status: 'COMPLETED',
+            statusLabel: 'You',
+            timestampEpochMs: Date.now() - 100,
+          },
+          {
+            id: 'sync-a-1',
+            role: 'assistant',
+            content: 'Groq reply',
+            status: 'COMPLETED',
+            statusLabel: 'openai/gpt-oss-120b · Completed',
+            modelId: 'openai/gpt-oss-120b',
+            providerId: 'sypher-cloud',
+            retryable: false,
+            timestampEpochMs: Date.now(),
+          },
+        ],
+      },
+    });
+    assert.equal(syncRes.status, 200);
+    const assistantMsg = syncRes.json.messages.find((m) => m.id === 'sync-a-1');
+    assert.equal(assistantMsg.sourceId, 'groq');
+    assert.equal(assistantMsg.billingTier, 'FREE');
+  } finally {
+    await srv.close();
+    await upstream.close();
+  }
+});
+
+test('mid-stream stream timeout and pre-delta TCP socket drop classify into cooldowns, failover, and zero-token settlement', async () => {
+  const upstream = await startMockUpstreamServer();
+  const srv = await startTestCloudServer({
+    openrouterApiKey: 'sk-or-v1-stream-drop-123',
+    openrouterBaseUrl: `${upstream.baseUrl}/openrouter/api/v1`,
+    groqApiKey: 'gsk_stream_drop_123',
+    groqBaseUrl: `${upstream.baseUrl}/groq/openai/v1`,
+    groqFreePlanConfirmed: true,
+    groqFreeModels: 'openai/gpt-oss-120b',
+    upstreamFirstByteTimeoutMs: 500,
+    upstreamStreamTimeoutMs: 80,
+    guestRpm: 100,
+    guestDailyTokens: 5000,
+  });
+
+  try {
+    const guest = await apiJson(srv.baseUrl, '/v1/auth/guest', { method: 'POST', body: {} });
+    const token = guest.json.accessToken;
+
+    // 1. Pre-delta stall AFTER headers/keepalive triggers UPSTREAM_STREAM_TIMEOUT -> OpenRouter cooldown + failover to Groq
+    upstream.state.nextOpenRouterBehavior = { stallMidStreamAfterHeadMs: 250 };
+    const timeoutRes = await fetch(`${srv.baseUrl}/v1/chat/stream`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({
+        modelId: 'openai/gpt-oss-120b:free',
+        messages: [{ role: 'user', content: 'stream stall timeout' }],
+      }),
+    });
+    assert.equal(timeoutRes.status, 200);
+    const timeoutEvents = await collectSseEvents(timeoutRes);
+    const timeoutDone = timeoutEvents.find((e) => e.event === 'done');
+    assert.equal(timeoutDone.data.sourceId, 'groq');
+    assert.equal(timeoutDone.data.fallbackUsed, true);
+    assert.equal(
+      srv.app.cooldownRegistry.getCandidateStatus({
+        sourceId: 'openrouter',
+        upstreamModelId: 'openai/gpt-oss-120b:free',
+      }).cooldownReason,
+      'UPSTREAM_STREAM_TIMEOUT',
+    );
+
+    // 2. Pre-delta TCP socket drop classifies as UPSTREAM_NETWORK_ERROR, fails over cleanly, and charges 0 tokens on allowFallback=false
+    await srv.app.store.clearSourceCooldown({ scopeKey: 'model:openrouter::openai/gpt-oss-120b:free' });
+    await srv.app.cooldownRegistry.loadFromStore();
+
+    const tokensBefore = (await apiJson(srv.baseUrl, '/v1/models', { token })).json.quota.tokensUsedToday;
+    upstream.state.nextOpenRouterBehavior = { dropSocketBeforeDelta: true };
+    const dropNoFallback = await fetch(`${srv.baseUrl}/v1/chat/stream`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({
+        modelId: 'openai/gpt-oss-120b:free',
+        allowFallback: false,
+        messages: [{ role: 'user', content: 'socket drop no fallback' }],
+      }),
+    });
+    assert.equal(dropNoFallback.status, 200);
+    const dropEvents = await collectSseEvents(dropNoFallback);
+    const dropErr = dropEvents.find((e) => e.event === 'error');
+    assert.equal(dropErr.data.code, 'UPSTREAM_NETWORK_ERROR');
+    assert.equal(
+      srv.app.cooldownRegistry.getCandidateStatus({
+        sourceId: 'openrouter',
+        upstreamModelId: 'openai/gpt-oss-120b:free',
+      }).cooldownReason,
+      'UPSTREAM_NETWORK_ERROR',
+    );
+    const tokensAfter = (await apiJson(srv.baseUrl, '/v1/models', { token })).json.quota.tokensUsedToday;
+    assert.equal(tokensAfter, tokensBefore); // Pre-output network failure settled 0 tokens!
+  } finally {
+    await srv.close();
+    await upstream.close();
+  }
 });

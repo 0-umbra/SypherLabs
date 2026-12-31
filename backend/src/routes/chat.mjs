@@ -94,6 +94,10 @@ export async function handleChatStream(
     }
   }
 
+  if (cooldownRegistry && typeof cooldownRegistry.syncFromStore === 'function') {
+    await cooldownRegistry.syncFromStore();
+  }
+
   // Verify model belongs to genuinely configured & billing-eligible server sources
   const catalog = await catalogService.getCatalog();
   if (catalog.configuredProviders.length === 0) {
@@ -284,6 +288,10 @@ export async function handleChatStream(
         candidate.id !== resolution.primary.id ||
         candidate.sourceId !== resolution.primary.sourceId;
 
+      if (attemptIdx > 0 && cooldownRegistry && typeof cooldownRegistry.syncFromStore === 'function') {
+        await cooldownRegistry.syncFromStore();
+      }
+
       if (cooldownRegistry && !cooldownRegistry.isAvailable(candidate)) {
         lastAttemptError = new UpstreamGatewayError(
           'UPSTREAM_RATE_LIMITED',
@@ -311,6 +319,11 @@ export async function handleChatStream(
 
       activeCandidate = candidate;
       fallbackUsed = attemptFallbackUsed;
+      const attemptStartedAt = Date.now();
+      const attemptScopeEpoch =
+        typeof cooldownRegistry?.getScopeEpoch === 'function'
+          ? cooldownRegistry.getScopeEpoch(candidate.sourceId, candidate.upstreamModelId)
+          : null;
 
       try {
         const result = await streamUpstreamChat({
@@ -346,6 +359,8 @@ export async function handleChatStream(
             sourceId: candidate.sourceId,
             upstreamModelId: candidate.upstreamModelId,
             headers: result.headers ?? null,
+            startedAt: attemptStartedAt,
+            expectedScopeEpoch: attemptScopeEpoch,
           });
         }
 

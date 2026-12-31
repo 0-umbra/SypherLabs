@@ -2,6 +2,9 @@ import { sendJson } from '../httpHelpers.mjs';
 
 export async function handleHealth(req, res, { store, config, catalogService, cooldownRegistry = null }) {
   const dbOk = typeof store?.ping === 'function' ? await store.ping() : true;
+  if (dbOk && cooldownRegistry && typeof cooldownRegistry.syncFromStore === 'function') {
+    await cooldownRegistry.syncFromStore();
+  }
   const status = dbOk ? 200 : 503;
   const configuredProviders = catalogService.configuredProviderNames();
   return sendJson(res, status, {

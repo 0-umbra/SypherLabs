@@ -79,12 +79,154 @@ export function utcDayString(nowMs = Date.now()) {
   return new Date(nowMs).toISOString().slice(0, 10);
 }
 
-const STATE_PRIORITY = {
+export const COOLDOWN_STATE_PRIORITY = {
   AVAILABLE: 0,
   COOLDOWN: 1,
   DAILY_EXHAUSTED: 2,
   BILLING_BLOCKED: 3,
 };
+
+export function mapSourceCooldownRow(row) {
+  return {
+    scopeKey: row.scope_key,
+    sourceId: row.source_id,
+    modelId: row.model_id ?? null,
+    availabilityState: row.availability_state,
+    cooldownUntilEpochMs:
+      row.cooldown_until_epoch_ms != null ? Number(row.cooldown_until_epoch_ms) : null,
+    cooldownReason: row.cooldown_reason ?? null,
+    dailyRequestsRemaining:
+      row.daily_requests_remaining != null ? Number(row.daily_requests_remaining) : null,
+    dailyWindowDayUtc: row.daily_window_day_utc ?? null,
+    billingBlocked: Boolean(row.billing_blocked),
+    lastHttpStatus: row.last_http_status != null ? Number(row.last_http_status) : null,
+    updatedAt: Number(row.updated_at),
+  };
+}
+
+export function isSourceCooldownRowActive(row, now) {
+  if (!row || row.availabilityState === 'AVAILABLE') return false;
+  if (row.billingBlocked || row.availabilityState === 'BILLING_BLOCKED') {
+    return !row.cooldownUntilEpochMs || row.cooldownUntilEpochMs > now;
+  }
+  return Number.isFinite(row.cooldownUntilEpochMs) && row.cooldownUntilEpochMs > now;
+}
+
+export function mergeSourceCooldownState(existingMapped, incoming) {
+  if (incoming.availabilityState === 'AVAILABLE') {
+    if (!existingMapped) {
+      return { skipWrite: true, row: null };
+    }
+    if (existingMapped.billingBlocked || existingMapped.availabilityState === 'BILLING_BLOCKED') {
+      return { skipWrite: true, row: existingMapped };
+    }
+    if (incoming.expectedPrevState && existingMapped.availabilityState !== incoming.expectedPrevState) {
+      return { skipWrite: true, row: existingMapped };
+    }
+    if (incoming.ifUpdatedAtLte != null && existingMapped.updatedAt > incoming.ifUpdatedAtLte) {
+      return { skipWrite: true, row: existingMapped };
+    }
+    return {
+      skipWrite: false,
+      row: {
+        scopeKey: incoming.scopeKey,
+        sourceId: incoming.sourceId,
+        modelId: incoming.modelId ?? existingMapped.modelId ?? null,
+        availabilityState: 'AVAILABLE',
+        cooldownUntilEpochMs: null,
+        cooldownReason: null,
+        dailyRequestsRemaining:
+          incoming.dailyRequestsRemaining ?? existingMapped.dailyRequestsRemaining ?? null,
+        dailyWindowDayUtc:
+          incoming.dailyWindowDayUtc ?? existingMapped.dailyWindowDayUtc ?? null,
+        billingBlocked: false,
+        lastHttpStatus: incoming.lastHttpStatus ?? 200,
+        updatedAt: Math.max(incoming.updatedAt, existingMapped.updatedAt),
+      },
+    };
+  }
+
+  if (!existingMapped || !isSourceCooldownRowActive(existingMapped, incoming.updatedAt)) {
+    return {
+      skipWrite: false,
+      row: {
+        scopeKey: incoming.scopeKey,
+        sourceId: incoming.sourceId,
+        modelId: incoming.modelId ?? null,
+        availabilityState: incoming.availabilityState,
+        cooldownUntilEpochMs: incoming.cooldownUntilEpochMs ?? null,
+        cooldownReason: incoming.cooldownReason ?? null,
+        dailyRequestsRemaining: incoming.dailyRequestsRemaining ?? null,
+        dailyWindowDayUtc: incoming.dailyWindowDayUtc ?? null,
+        billingBlocked: Boolean(incoming.billingBlocked),
+        lastHttpStatus: incoming.lastHttpStatus ?? null,
+        updatedAt: incoming.updatedAt,
+      },
+    };
+  }
+
+  const existingPrio = COOLDOWN_STATE_PRIORITY[existingMapped.availabilityState] ?? 0;
+  const incomingPrio = COOLDOWN_STATE_PRIORITY[incoming.availabilityState] ?? 0;
+  const existingUntil = existingMapped.cooldownUntilEpochMs ?? 0;
+  const incomingUntil = incoming.cooldownUntilEpochMs ?? 0;
+
+  let mergedUntil;
+  if (existingMapped.cooldownUntilEpochMs != null && incoming.cooldownUntilEpochMs != null) {
+    mergedUntil = Math.max(existingUntil, incomingUntil);
+  } else if (existingPrio > incomingPrio) {
+    mergedUntil = existingMapped.cooldownUntilEpochMs ?? null;
+  } else {
+    mergedUntil = incoming.cooldownUntilEpochMs ?? existingMapped.cooldownUntilEpochMs ?? null;
+  }
+
+  let mergedRemaining;
+  if (
+    existingMapped.dailyWindowDayUtc === incoming.dailyWindowDayUtc &&
+    existingMapped.dailyRequestsRemaining != null &&
+    incoming.dailyRequestsRemaining != null
+  ) {
+    mergedRemaining = Math.min(
+      existingMapped.dailyRequestsRemaining,
+      incoming.dailyRequestsRemaining,
+    );
+  } else if (incoming.dailyRequestsRemaining != null) {
+    mergedRemaining = incoming.dailyRequestsRemaining;
+  } else {
+    mergedRemaining = existingMapped.dailyRequestsRemaining ?? null;
+  }
+
+  let winningState = incoming.availabilityState;
+  let winningBillingBlocked = Boolean(incoming.billingBlocked);
+  let winningReason = incoming.cooldownReason ?? null;
+  let winningStatus = incoming.lastHttpStatus ?? null;
+
+  if (existingPrio > incomingPrio) {
+    winningState = existingMapped.availabilityState;
+    winningBillingBlocked = existingMapped.billingBlocked;
+    winningReason = existingMapped.cooldownReason ?? null;
+    winningStatus = existingMapped.lastHttpStatus ?? null;
+  } else if (existingPrio === incomingPrio && existingUntil > incomingUntil) {
+    winningReason = existingMapped.cooldownReason ?? incoming.cooldownReason ?? null;
+    winningStatus = existingMapped.lastHttpStatus ?? incoming.lastHttpStatus ?? null;
+  }
+
+  return {
+    skipWrite: false,
+    row: {
+      scopeKey: incoming.scopeKey,
+      sourceId: incoming.sourceId,
+      modelId: incoming.modelId ?? existingMapped.modelId ?? null,
+      availabilityState: winningState,
+      cooldownUntilEpochMs: mergedUntil,
+      cooldownReason: winningReason,
+      dailyRequestsRemaining: mergedRemaining,
+      dailyWindowDayUtc: incoming.dailyWindowDayUtc ?? existingMapped.dailyWindowDayUtc ?? null,
+      billingBlocked: winningBillingBlocked,
+      lastHttpStatus: winningStatus,
+      updatedAt: Math.max(incoming.updatedAt, existingMapped.updatedAt),
+    },
+  };
+}
 
 export class SourceCooldownRegistry {
   constructor({ store = null, config, nowFn = () => Date.now() }) {
@@ -94,6 +236,9 @@ export class SourceCooldownRegistry {
     this.states = new Map();
     this.dailyHints = new Map();
     this.transientStreak = new Map();
+    this._writeEpoch = 0;
+    this._epochSeq = 0;
+    this._scopeEpochs = new Map();
   }
 
   static sourceScopeKey(sourceId) {
@@ -104,39 +249,88 @@ export class SourceCooldownRegistry {
     return `model:${sourceId}::${upstreamModelId}`;
   }
 
+  getScopeEpoch(sourceId, upstreamModelId = null) {
+    const key = upstreamModelId
+      ? SourceCooldownRegistry.modelScopeKey(sourceId, upstreamModelId)
+      : SourceCooldownRegistry.sourceScopeKey(sourceId);
+    return this._scopeEpochs.get(key) ?? 0;
+  }
+
   async loadFromStore() {
     if (!this.store || typeof this.store.getAllSourceCooldowns !== 'function') {
       return;
     }
-    const now = this.nowFn();
-    const rows = await this.store.getAllSourceCooldowns({ now });
-    this.states.clear();
-    this.dailyHints.clear();
-    for (const row of rows) {
-      if (this._isRowActive(row, now)) {
-        this.states.set(row.scopeKey, row);
-      }
-      if (Number.isFinite(row.dailyRequestsRemaining)) {
-        this.dailyHints.set(row.sourceId, {
-          remaining: row.dailyRequestsRemaining,
-          dayUtc: row.dailyWindowDayUtc ?? utcDayString(now),
-        });
+    let rows;
+    let now;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const startEpoch = this._writeEpoch;
+      now = this.nowFn();
+      rows = await this.store.getAllSourceCooldowns({ now });
+      if (this._writeEpoch === startEpoch) {
+        break;
       }
     }
+
+    const today = utcDayString(now);
+    const prevStates = this.states;
+    this.states = new Map();
+    for (const [sourceId, existingHint] of this.dailyHints.entries()) {
+      if (existingHint.dayUtc !== today) {
+        this.dailyHints.delete(sourceId);
+      }
+    }
+
+    const dbHints = new Map();
+    for (const row of rows) {
+      const prevRow = prevStates.get(row.scopeKey);
+      if (this._isRowActive(row, now)) {
+        this.states.set(row.scopeKey, row);
+        if (
+          !prevRow ||
+          prevRow.updatedAt !== row.updatedAt ||
+          prevRow.availabilityState !== row.availabilityState
+        ) {
+          this._epochSeq += 1;
+          this._scopeEpochs.set(row.scopeKey, this._epochSeq);
+        }
+      }
+      if (Number.isFinite(row.dailyRequestsRemaining)) {
+        const rowDay = row.dailyWindowDayUtc ?? today;
+        if (rowDay === today) {
+          const prev = dbHints.get(row.sourceId);
+          if (!prev || (row.updatedAt ?? 0) >= prev.updatedAt) {
+            dbHints.set(row.sourceId, {
+              remaining: row.dailyRequestsRemaining,
+              dayUtc: rowDay,
+              updatedAt: row.updatedAt ?? 0,
+            });
+          }
+        }
+      }
+    }
+
+    for (const [sourceId, dbHint] of dbHints.entries()) {
+      const localHint = this.dailyHints.get(sourceId);
+      if (!localHint || dbHint.updatedAt >= (localHint.updatedAt ?? 0)) {
+        this.dailyHints.set(sourceId, dbHint);
+      }
+    }
+  }
+
+  async syncFromStore() {
+    return this.loadFromStore();
   }
 
   _isRowActive(row, now) {
-    if (!row) return false;
-    if (row.availabilityState === 'AVAILABLE') return false;
-    if (row.billingBlocked) {
-      return !row.cooldownUntilEpochMs || row.cooldownUntilEpochMs > now;
-    }
-    return Number.isFinite(row.cooldownUntilEpochMs) && row.cooldownUntilEpochMs > now;
+    return isSourceCooldownRowActive(row, now);
   }
 
   async _persistState(entry) {
+    this._writeEpoch += 1;
+    this._epochSeq += 1;
+    this._scopeEpochs.set(entry.scopeKey, this._epochSeq);
     const now = this.nowFn();
-    const row = {
+    const incoming = {
       scopeKey: entry.scopeKey,
       sourceId: entry.sourceId,
       modelId: entry.modelId ?? null,
@@ -148,25 +342,43 @@ export class SourceCooldownRegistry {
       billingBlocked: Boolean(entry.billingBlocked),
       lastHttpStatus: entry.lastHttpStatus ?? null,
       updatedAt: now,
+      expectedPrevState: entry.expectedPrevState ?? null,
+      ifUpdatedAtLte: entry.ifUpdatedAtLte ?? null,
     };
 
-    if (row.availabilityState === 'AVAILABLE' && !row.billingBlocked) {
-      this.states.delete(row.scopeKey);
-    } else {
-      this.states.set(row.scopeKey, row);
+    const existingLocal = this.states.get(incoming.scopeKey) ?? null;
+    const localMerged = mergeSourceCooldownState(existingLocal, incoming);
+    let winningRow = localMerged.row ?? existingLocal;
+
+    if (this.store && typeof this.store.upsertSourceCooldown === 'function') {
+      const persisted = await this.store.upsertSourceCooldown(incoming);
+      if (persisted !== undefined) {
+        winningRow = persisted;
+      }
     }
 
-    if (Number.isFinite(row.dailyRequestsRemaining)) {
-      this.dailyHints.set(row.sourceId, {
-        remaining: row.dailyRequestsRemaining,
-        dayUtc: row.dailyWindowDayUtc,
+    if (!winningRow || (winningRow.availabilityState === 'AVAILABLE' && !winningRow.billingBlocked)) {
+      this.states.delete(incoming.scopeKey);
+    } else if (this._isRowActive(winningRow, now)) {
+      this.states.set(incoming.scopeKey, winningRow);
+    } else {
+      this.states.delete(incoming.scopeKey);
+    }
+
+    const hintRemaining =
+      winningRow && Number.isFinite(winningRow.dailyRequestsRemaining)
+        ? winningRow.dailyRequestsRemaining
+        : incoming.dailyRequestsRemaining;
+    const hintDay = winningRow?.dailyWindowDayUtc ?? incoming.dailyWindowDayUtc;
+    if (Number.isFinite(hintRemaining) && hintDay === utcDayString(now)) {
+      this.dailyHints.set(incoming.sourceId, {
+        remaining: hintRemaining,
+        dayUtc: hintDay,
+        updatedAt: winningRow?.updatedAt ?? now,
       });
     }
 
-    if (this.store && typeof this.store.upsertSourceCooldown === 'function') {
-      await this.store.upsertSourceCooldown(row);
-    }
-    return row;
+    return winningRow ?? incoming;
   }
 
   getCandidateStatus({ sourceId, upstreamModelId }, now = this.nowFn()) {
@@ -188,6 +400,7 @@ export class SourceCooldownRegistry {
       this.states.delete(modelRow.scopeKey);
     }
 
+    const today = utcDayString(now);
     if (active.length === 0) {
       const hint = this.dailyHints.get(sourceId);
       return {
@@ -195,24 +408,31 @@ export class SourceCooldownRegistry {
         availabilityState: 'available',
         cooldownUntilEpochMs: null,
         cooldownReason: null,
-        dailyRemainingHint: hint && hint.dayUtc === utcDayString(now) ? hint.remaining : null,
+        dailyRemainingHint: hint && hint.dayUtc === today ? hint.remaining : null,
       };
     }
 
     active.sort((a, b) => {
-      const prioDiff = (STATE_PRIORITY[b.availabilityState] ?? 0) - (STATE_PRIORITY[a.availabilityState] ?? 0);
+      const prioDiff =
+        (COOLDOWN_STATE_PRIORITY[b.availabilityState] ?? 0) -
+        (COOLDOWN_STATE_PRIORITY[a.availabilityState] ?? 0);
       if (prioDiff !== 0) return prioDiff;
       return (b.cooldownUntilEpochMs ?? 0) - (a.cooldownUntilEpochMs ?? 0);
     });
 
     const top = active[0];
     const hint = this.dailyHints.get(sourceId);
+    const topHint =
+      Number.isFinite(top.dailyRequestsRemaining) &&
+      (!top.dailyWindowDayUtc || top.dailyWindowDayUtc === today)
+        ? top.dailyRequestsRemaining
+        : null;
     return {
       available: false,
       availabilityState: top.availabilityState.toLowerCase(),
       cooldownUntilEpochMs: top.cooldownUntilEpochMs ?? null,
       cooldownReason: top.cooldownReason ?? null,
-      dailyRemainingHint: hint && hint.dayUtc === utcDayString(now) ? hint.remaining : top.dailyRequestsRemaining ?? null,
+      dailyRemainingHint: hint && hint.dayUtc === today ? hint.remaining : topHint,
     };
   }
 
@@ -235,7 +455,7 @@ export class SourceCooldownRegistry {
     if (!Number.isFinite(remainingDailyFreeRequests)) return;
     const rem = Math.max(0, Math.trunc(remainingDailyFreeRequests));
     const dayUtc = utcDayString(now);
-    this.dailyHints.set('openrouter', { remaining: rem, dayUtc });
+    this.dailyHints.set('openrouter', { remaining: rem, dayUtc, updatedAt: now });
 
     const scopeKey = SourceCooldownRegistry.sourceScopeKey('openrouter');
     if (rem <= 0) {
@@ -263,12 +483,16 @@ export class SourceCooldownRegistry {
           dailyWindowDayUtc: dayUtc,
           billingBlocked: false,
           lastHttpStatus: 200,
+          expectedPrevState: 'DAILY_EXHAUSTED',
         });
       }
     }
   }
 
-  async recordSuccess({ sourceId, upstreamModelId = null, headers = null }, now = this.nowFn()) {
+  async recordSuccess(
+    { sourceId, upstreamModelId = null, headers = null, startedAt = null, expectedScopeEpoch = null },
+    now = this.nowFn(),
+  ) {
     const remainingRequestsRaw = readHeader(headers, 'x-ratelimit-remaining-requests');
     const resetRequestsRaw = readHeader(headers, 'x-ratelimit-reset-requests');
     const parsedRemaining =
@@ -280,6 +504,7 @@ export class SourceCooldownRegistry {
       this.dailyHints.set(sourceId, {
         remaining: parsedRemaining,
         dayUtc: utcDayString(now),
+        updatedAt: now,
       });
     }
 
@@ -302,12 +527,24 @@ export class SourceCooldownRegistry {
       return;
     }
 
-    // Clear transient model cooldown & streak after a successful response
+    // Clear transient model cooldown & streak only if no newer failure arrived since attempt started
     if (upstreamModelId) {
       const mKey = SourceCooldownRegistry.modelScopeKey(sourceId, upstreamModelId);
-      this.transientStreak.delete(mKey);
-      this.transientStreak.delete(SourceCooldownRegistry.sourceScopeKey(sourceId));
-      if (this.states.has(mKey)) {
+      const existingModelState = this.states.get(mKey);
+      const cutoff = startedAt ?? now;
+      const currentScopeEpoch = this._scopeEpochs.get(mKey) ?? 0;
+      const noNewerLocalWrite = expectedScopeEpoch === null || currentScopeEpoch <= expectedScopeEpoch;
+      if (!existingModelState || (existingModelState.updatedAt <= cutoff && noNewerLocalWrite)) {
+        this.transientStreak.delete(mKey);
+        this.transientStreak.delete(SourceCooldownRegistry.sourceScopeKey(sourceId));
+      }
+      if (
+        existingModelState &&
+        existingModelState.availabilityState === 'COOLDOWN' &&
+        !existingModelState.billingBlocked &&
+        existingModelState.updatedAt <= cutoff &&
+        noNewerLocalWrite
+      ) {
         await this._persistState({
           scopeKey: mKey,
           sourceId,
@@ -318,6 +555,7 @@ export class SourceCooldownRegistry {
           dailyRequestsRemaining: parsedRemaining,
           billingBlocked: false,
           lastHttpStatus: 200,
+          ifUpdatedAtLte: cutoff,
         });
       }
     }

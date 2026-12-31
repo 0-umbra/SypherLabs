@@ -569,6 +569,33 @@ test('proxy IP spoofing resistance, IPv6 /64 normalization, SQLite v1->v2 migrat
           rows: params[0].map((key) => ({ subject_key: key, requests_count: 1, tokens_count: 100 })),
         };
       }
+      if (normalized.includes('FROM conversations WHERE id = $1 AND user_id = $2 FOR UPDATE')) {
+        return { rows: [{ id: 'pg-c1' }] };
+      }
+      if (normalized.includes('COALESCE(MAX(seq), 0) AS max_seq FROM messages')) {
+        return { rows: [{ max_seq: 0 }] };
+      }
+      if (normalized.includes('FROM upstream_source_state WHERE scope_key = $1 FOR UPDATE')) {
+        return {
+          rows: pgState.sourceState ? [pgState.sourceState] : [],
+        };
+      }
+      if (normalized.startsWith('INSERT INTO upstream_source_state')) {
+        pgState.sourceState = {
+          scope_key: params[0],
+          source_id: params[1],
+          model_id: params[2],
+          availability_state: params[3],
+          cooldown_until_epoch_ms: params[4],
+          cooldown_reason: params[5],
+          daily_requests_remaining: params[6],
+          daily_window_day_utc: params[7],
+          billing_blocked: params[8],
+          last_http_status: params[9],
+          updated_at: params[10],
+        };
+        return { rows: [], rowCount: 1 };
+      }
       return { rows: [], rowCount: 1 };
     },
     release() {},
@@ -631,6 +658,65 @@ test('proxy IP spoofing resistance, IPv6 /64 normalization, SQLite v1->v2 migrat
   });
   assert.equal(pgReserve.allowed, true);
   assert.ok(pgCalls.some((c) => c.sql.includes('FROM daily_usage_ledger') && c.sql.includes('ORDER BY subject_key ASC FOR UPDATE')));
+
+  // Verify PostgresStore.upsertSourceCooldown locks row FOR UPDATE & never downgrades BILLING_BLOCKED
+  const pgNow = 10_000;
+  await pgStore.upsertSourceCooldown({
+    scopeKey: 'source:openrouter',
+    sourceId: 'openrouter',
+    availabilityState: 'BILLING_BLOCKED',
+    cooldownUntilEpochMs: pgNow + 86_400_000,
+    cooldownReason: 'UPSTREAM_402_PAYMENT_REQUIRED',
+    billingBlocked: true,
+    lastHttpStatus: 402,
+    updatedAt: pgNow,
+  });
+  const pgDowngradeAttempt = await pgStore.upsertSourceCooldown({
+    scopeKey: 'source:openrouter',
+    sourceId: 'openrouter',
+    availabilityState: 'COOLDOWN',
+    cooldownUntilEpochMs: pgNow + 60_000,
+    cooldownReason: 'UPSTREAM_429_RATE_LIMITED',
+    billingBlocked: false,
+    lastHttpStatus: 429,
+    updatedAt: pgNow + 10,
+  });
+  assert.equal(pgDowngradeAttempt.availabilityState, 'BILLING_BLOCKED');
+  assert.equal(pgDowngradeAttempt.billingBlocked, true);
+  assert.ok(pgCalls.some((c) => c.sql.includes('FROM upstream_source_state WHERE scope_key = $1 FOR UPDATE')));
+
+  await pgStore.upsertMessages({
+    userId: 'pg-u1',
+    conversationId: 'pg-c1',
+    activeModelId: 'openai/gpt-oss-120b',
+    messages: [
+      {
+        clientMessageId: 'm1',
+        role: 'assistant',
+        content: 'ok',
+        status: 'COMPLETED',
+        statusLabel: 'Done',
+        modelId: 'openai/gpt-oss-120b',
+        providerId: 'sypher-cloud',
+        sourceId: null,
+        billingTier: 'UNKNOWN',
+        errorDetail: null,
+        retryable: false,
+        inputTokens: 1,
+        outputTokens: 1,
+        totalTokens: 2,
+        createdAt: pgNow,
+      },
+    ],
+    now: pgNow,
+  });
+  assert.ok(
+    pgCalls.some(
+      (c) =>
+        c.sql.includes('source_id = COALESCE(EXCLUDED.source_id, messages.source_id)') &&
+        c.sql.includes("WHEN EXCLUDED.billing_tier = 'UNKNOWN' THEN messages.billing_tier"),
+    ),
+  );
   await pgStore.close();
 });
 

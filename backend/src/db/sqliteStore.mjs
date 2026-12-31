@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
+import { mapSourceCooldownRow, mergeSourceCooldownState } from '../upstream/sourceCooldownRegistry.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const MIGRATION_001_PATH = path.resolve(__dirname, '../../migrations/001_initial_sqlite.sql');
@@ -597,8 +598,11 @@ export class SqliteStore {
            status_label = excluded.status_label,
            model_id = excluded.model_id,
            provider_id = excluded.provider_id,
-           source_id = excluded.source_id,
-           billing_tier = excluded.billing_tier,
+           source_id = COALESCE(excluded.source_id, messages.source_id),
+           billing_tier = CASE
+             WHEN excluded.billing_tier = 'UNKNOWN' THEN messages.billing_tier
+             ELSE excluded.billing_tier
+           END,
            error_detail = excluded.error_detail,
            retryable = excluded.retryable,
            input_tokens = excluded.input_tokens,
@@ -1126,21 +1130,7 @@ export class SqliteStore {
     const rows = this.db
       .prepare(`SELECT * FROM upstream_source_state`)
       .all();
-    return rows.map((row) => ({
-      scopeKey: row.scope_key,
-      sourceId: row.source_id,
-      modelId: row.model_id ?? null,
-      availabilityState: row.availability_state,
-      cooldownUntilEpochMs:
-        row.cooldown_until_epoch_ms != null ? Number(row.cooldown_until_epoch_ms) : null,
-      cooldownReason: row.cooldown_reason ?? null,
-      dailyRequestsRemaining:
-        row.daily_requests_remaining != null ? Number(row.daily_requests_remaining) : null,
-      dailyWindowDayUtc: row.daily_window_day_utc ?? null,
-      billingBlocked: Boolean(row.billing_blocked),
-      lastHttpStatus: row.last_http_status != null ? Number(row.last_http_status) : null,
-      updatedAt: Number(row.updated_at),
-    }));
+    return rows.map(mapSourceCooldownRow);
   }
 
   async upsertSourceCooldown({
@@ -1155,39 +1145,70 @@ export class SqliteStore {
     billingBlocked = false,
     lastHttpStatus = null,
     updatedAt = Date.now(),
+    expectedPrevState = null,
+    ifUpdatedAtLte = null,
   }) {
-    this.db
-      .prepare(
-        `INSERT INTO upstream_source_state (
-           scope_key, source_id, model_id, availability_state, cooldown_until_epoch_ms,
-           cooldown_reason, daily_requests_remaining, daily_window_day_utc, billing_blocked,
-           last_http_status, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(scope_key) DO UPDATE SET
-           source_id = excluded.source_id,
-           model_id = excluded.model_id,
-           availability_state = excluded.availability_state,
-           cooldown_until_epoch_ms = excluded.cooldown_until_epoch_ms,
-           cooldown_reason = excluded.cooldown_reason,
-           daily_requests_remaining = excluded.daily_requests_remaining,
-           daily_window_day_utc = excluded.daily_window_day_utc,
-           billing_blocked = excluded.billing_blocked,
-           last_http_status = excluded.last_http_status,
-           updated_at = excluded.updated_at`,
-      )
-      .run(
+    return this.withTransaction(() => {
+      const existingRaw = this.db
+        .prepare(`SELECT * FROM upstream_source_state WHERE scope_key = ?`)
+        .get(scopeKey);
+      const existingMapped = existingRaw ? mapSourceCooldownRow(existingRaw) : null;
+
+      const { skipWrite, row } = mergeSourceCooldownState(existingMapped, {
         scopeKey,
         sourceId,
-        modelId ?? null,
+        modelId,
         availabilityState,
-        cooldownUntilEpochMs ?? null,
-        cooldownReason ?? null,
-        dailyRequestsRemaining ?? null,
-        dailyWindowDayUtc ?? null,
-        billingBlocked ? 1 : 0,
-        lastHttpStatus ?? null,
+        cooldownUntilEpochMs,
+        cooldownReason,
+        dailyRequestsRemaining,
+        dailyWindowDayUtc,
+        billingBlocked,
+        lastHttpStatus,
         updatedAt,
-      );
+        expectedPrevState,
+        ifUpdatedAtLte,
+      });
+
+      if (skipWrite || !row) {
+        return row;
+      }
+
+      this.db
+        .prepare(
+          `INSERT INTO upstream_source_state (
+             scope_key, source_id, model_id, availability_state, cooldown_until_epoch_ms,
+             cooldown_reason, daily_requests_remaining, daily_window_day_utc, billing_blocked,
+             last_http_status, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(scope_key) DO UPDATE SET
+             source_id = excluded.source_id,
+             model_id = excluded.model_id,
+             availability_state = excluded.availability_state,
+             cooldown_until_epoch_ms = excluded.cooldown_until_epoch_ms,
+             cooldown_reason = excluded.cooldown_reason,
+             daily_requests_remaining = excluded.daily_requests_remaining,
+             daily_window_day_utc = excluded.daily_window_day_utc,
+             billing_blocked = excluded.billing_blocked,
+             last_http_status = excluded.last_http_status,
+             updated_at = excluded.updated_at`,
+        )
+        .run(
+          row.scopeKey,
+          row.sourceId,
+          row.modelId ?? null,
+          row.availabilityState,
+          row.cooldownUntilEpochMs ?? null,
+          row.cooldownReason ?? null,
+          row.dailyRequestsRemaining ?? null,
+          row.dailyWindowDayUtc ?? null,
+          row.billingBlocked ? 1 : 0,
+          row.lastHttpStatus ?? null,
+          row.updatedAt,
+        );
+
+      return row;
+    });
   }
 
   async clearSourceCooldown({ scopeKey }) {

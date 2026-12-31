@@ -83,6 +83,34 @@ async function* iterateSseFrames(body, abortSignal) {
   }
 }
 
+async function* readSseFramesSafely(streamCtx, clientSignal, knownSecrets) {
+  try {
+    yield* iterateSseFrames(streamCtx.response.body, streamCtx.signal);
+  } catch (err) {
+    if (err instanceof UpstreamGatewayError) throw err;
+    if (clientSignal?.aborted) {
+      throw new UpstreamGatewayError('CLIENT_CANCELLED', 'Client aborted stream.', {
+        retryable: false,
+      });
+    }
+    const timedOutType = streamCtx.getTimedOutType();
+    if (timedOutType) {
+      throw new UpstreamGatewayError(timedOutType, 'Upstream stream timed out.', {
+        retryable: true,
+        headers: streamCtx.response.headers,
+      });
+    }
+    throw new UpstreamGatewayError(
+      'UPSTREAM_NETWORK_ERROR',
+      sanitizeMessage(err?.message ?? 'Upstream stream connection failed.', knownSecrets),
+      {
+        retryable: true,
+        headers: streamCtx.response.headers,
+      },
+    );
+  }
+}
+
 function mapHttpStatusToError(status, rawBody, knownSecrets, headers = null) {
   let extracted = '';
   let limitSource = null;
@@ -310,7 +338,7 @@ async function streamAnthropicChat({ cfg, modelId, messages, systemDirective, co
   };
 
   try {
-    for await (const frame of iterateSseFrames(streamCtx.response.body, streamCtx.signal)) {
+    for await (const frame of readSseFramesSafely(streamCtx, clientSignal, knownSecrets)) {
       if (!frame.data || frame.data === '[DONE]') continue;
       let parsed;
       try {
@@ -438,7 +466,7 @@ async function streamGeminiChat({ cfg, modelId, messages, systemDirective, confi
   };
 
   try {
-    for await (const frame of iterateSseFrames(streamCtx.response.body, streamCtx.signal)) {
+    for await (const frame of readSseFramesSafely(streamCtx, clientSignal, knownSecrets)) {
       if (!frame.data || frame.data === '[DONE]') continue;
       let parsed;
       try {
@@ -564,7 +592,7 @@ async function streamOpenAiCompatibleChat({
   };
 
   try {
-    for await (const frame of iterateSseFrames(streamCtx.response.body, streamCtx.signal)) {
+    for await (const frame of readSseFramesSafely(streamCtx, clientSignal, knownSecrets)) {
       if (!frame.data || frame.data === '[DONE]') continue;
       let parsed;
       try {

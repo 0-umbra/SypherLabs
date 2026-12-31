@@ -30,7 +30,12 @@ export function isOpenRouterFreeVariantId(modelId, { allowFreeRouter = true } = 
     return false;
   }
   const lower = trimmed.toLowerCase();
-  if (lower === 'openrouter/auto' || lower.endsWith('/auto')) {
+  if (
+    lower === 'openrouter/auto' ||
+    lower.startsWith('openrouter/auto:') ||
+    lower.endsWith('/auto') ||
+    lower.includes('/auto:')
+  ) {
     return false;
   }
   for (const modifier of PAID_MODIFIERS) {
@@ -41,7 +46,11 @@ export function isOpenRouterFreeVariantId(modelId, { allowFreeRouter = true } = 
   if (lower === 'openrouter/free') {
     return Boolean(allowFreeRouter);
   }
-  return lower.endsWith(':free') && lower.indexOf(':') === lower.length - 5;
+  return (
+    lower.endsWith(':free') &&
+    lower.indexOf(':') > 0 &&
+    lower.indexOf(':') === lower.length - 5
+  );
 }
 
 export function validateOpenRouterFreeModel(rawModel, openrouterConfig) {

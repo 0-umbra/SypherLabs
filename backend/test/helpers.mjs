@@ -40,6 +40,28 @@ export async function startMockUpstreamServer() {
         await new Promise((r) => setTimeout(r, behavior.firstByteDelayMs));
         if (req.aborted || res.destroyed) return;
       }
+      if (behavior.dropSocketBeforeDelta) {
+        res.writeHead(200, {
+          'Content-Type': 'text/event-stream',
+          ...(behavior.headers ?? {}),
+        });
+        res.write(': keepalive\n\n');
+        await new Promise((r) => setTimeout(r, 15));
+        res.socket?.destroy();
+        return;
+      }
+      if (behavior.stallMidStreamAfterHeadMs > 0) {
+        res.writeHead(200, {
+          'Content-Type': 'text/event-stream',
+          ...(behavior.headers ?? {}),
+        });
+        res.write(': keepalive\n\n');
+        await new Promise((r) => setTimeout(r, behavior.stallMidStreamAfterHeadMs));
+        if (!res.destroyed && !res.writableEnded) {
+          res.end();
+        }
+        return;
+      }
       if (behavior.status) {
         res.writeHead(behavior.status, {
           'Content-Type': 'application/json',

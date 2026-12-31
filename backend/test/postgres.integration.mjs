@@ -616,6 +616,85 @@ test('PostgreSQL FREE_ONLY failover persists upstream_source_state cooldowns acr
       const ev2 = await collectSseEvents(resAfterRestart);
       assert.equal(ev2.find((e) => e.event === 'done').data.sourceId, 'groq');
       assert.equal(upstream.state.openRouterRequests.length, openRouterHitsBeforeRestart);
+
+      // Verify concurrent 429 cannot downgrade BILLING_BLOCKED in PostgreSQL and syncFromStore reflects DB writes
+      const pgNow = Date.now();
+      await srvFreeRestarted.app.store.upsertSourceCooldown({
+        scopeKey: 'source:openrouter',
+        sourceId: 'openrouter',
+        availabilityState: 'BILLING_BLOCKED',
+        cooldownUntilEpochMs: pgNow + 86_400_000,
+        cooldownReason: 'UPSTREAM_402_PAYMENT_REQUIRED',
+        billingBlocked: true,
+        lastHttpStatus: 402,
+        updatedAt: pgNow,
+      });
+      await srvFreeRestarted.app.store.upsertSourceCooldown({
+        scopeKey: 'source:openrouter',
+        sourceId: 'openrouter',
+        availabilityState: 'COOLDOWN',
+        cooldownUntilEpochMs: pgNow + 30_000,
+        cooldownReason: 'UPSTREAM_429_RATE_LIMITED',
+        billingBlocked: false,
+        lastHttpStatus: 429,
+        updatedAt: pgNow + 5,
+      });
+      const healthPg = await apiJson(srvFreeRestarted.baseUrl, '/health');
+      assert.equal(
+        healthPg.json.sources.find((s) => s.sourceId === 'openrouter').availabilityState,
+        'billing_blocked',
+      );
+
+      // Verify v0.5.0 Android message sync preserves server source_id & billing_tier in PostgreSQL
+      const pgUser = await apiJson(srvFreeRestarted.baseUrl, '/v1/auth/register', {
+        method: 'POST',
+        body: { username: 'pg_android_sync', password: 'StrongPassword!123' },
+      });
+      const pgTok = pgUser.json.accessToken;
+      const pgConv = await apiJson(srvFreeRestarted.baseUrl, '/v1/conversations', {
+        method: 'POST',
+        token: pgTok,
+        body: { title: 'PG Sync', activeModelId: 'openai/gpt-oss-120b:free' },
+      });
+      const pgConvId = pgConv.json.conversation.id;
+      const pgStream = await fetch(`${srvFreeRestarted.baseUrl}/v1/chat/stream`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${pgTok}` },
+        body: JSON.stringify({
+          modelId: 'openai/gpt-oss-120b:free',
+          conversationId: pgConvId,
+          userMessageId: 'pg-u-1',
+          assistantMessageId: 'pg-a-1',
+          messages: [{ role: 'user', content: 'pg sync test' }],
+        }),
+      });
+      assert.equal(pgStream.status, 200);
+      await collectSseEvents(pgStream);
+
+      const pgSync = await apiJson(srvFreeRestarted.baseUrl, `/v1/conversations/${pgConvId}/messages`, {
+        method: 'POST',
+        token: pgTok,
+        body: {
+          activeModelId: 'openai/gpt-oss-120b',
+          messages: [
+            {
+              id: 'pg-a-1',
+              role: 'assistant',
+              content: 'Groq reply',
+              status: 'COMPLETED',
+              statusLabel: 'openai/gpt-oss-120b · Completed',
+              modelId: 'openai/gpt-oss-120b',
+              providerId: 'sypher-cloud',
+              retryable: false,
+              timestampEpochMs: Date.now(),
+            },
+          ],
+        },
+      });
+      assert.equal(pgSync.status, 200);
+      const syncedPgMsg = pgSync.json.messages.find((m) => m.id === 'pg-a-1');
+      assert.equal(syncedPgMsg.sourceId, 'groq');
+      assert.equal(syncedPgMsg.billingTier, 'FREE');
     } finally {
       await resetTestDatabaseTables(srvFreeRestarted.app.store);
       await srvFreeRestarted.close();

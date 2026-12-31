@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { mapSourceCooldownRow, mergeSourceCooldownState } from '../upstream/sourceCooldownRegistry.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const MIGRATION_001_PATH = path.resolve(__dirname, '../../migrations/001_initial_postgres.sql');
@@ -654,8 +655,11 @@ export class PostgresStore {
              status_label = EXCLUDED.status_label,
              model_id = EXCLUDED.model_id,
              provider_id = EXCLUDED.provider_id,
-             source_id = EXCLUDED.source_id,
-             billing_tier = EXCLUDED.billing_tier,
+             source_id = COALESCE(EXCLUDED.source_id, messages.source_id),
+             billing_tier = CASE
+               WHEN EXCLUDED.billing_tier = 'UNKNOWN' THEN messages.billing_tier
+               ELSE EXCLUDED.billing_tier
+             END,
              error_detail = EXCLUDED.error_detail,
              retryable = EXCLUDED.retryable,
              input_tokens = EXCLUDED.input_tokens,
@@ -1182,21 +1186,7 @@ export class PostgresStore {
   async getAllSourceCooldowns({ now = Date.now() } = {}) {
     const pool = await this.ensurePool();
     const res = await pool.query(`SELECT * FROM upstream_source_state`);
-    return res.rows.map((row) => ({
-      scopeKey: row.scope_key,
-      sourceId: row.source_id,
-      modelId: row.model_id ?? null,
-      availabilityState: row.availability_state,
-      cooldownUntilEpochMs:
-        row.cooldown_until_epoch_ms != null ? Number(row.cooldown_until_epoch_ms) : null,
-      cooldownReason: row.cooldown_reason ?? null,
-      dailyRequestsRemaining:
-        row.daily_requests_remaining != null ? Number(row.daily_requests_remaining) : null,
-      dailyWindowDayUtc: row.daily_window_day_utc ?? null,
-      billingBlocked: Boolean(row.billing_blocked),
-      lastHttpStatus: row.last_http_status != null ? Number(row.last_http_status) : null,
-      updatedAt: Number(row.updated_at),
-    }));
+    return res.rows.map(mapSourceCooldownRow);
   }
 
   async upsertSourceCooldown({
@@ -1211,39 +1201,70 @@ export class PostgresStore {
     billingBlocked = false,
     lastHttpStatus = null,
     updatedAt = Date.now(),
+    expectedPrevState = null,
+    ifUpdatedAtLte = null,
   }) {
-    const pool = await this.ensurePool();
-    await pool.query(
-      `INSERT INTO upstream_source_state (
-         scope_key, source_id, model_id, availability_state, cooldown_until_epoch_ms,
-         cooldown_reason, daily_requests_remaining, daily_window_day_utc, billing_blocked,
-         last_http_status, updated_at
-       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-       ON CONFLICT(scope_key) DO UPDATE SET
-         source_id = EXCLUDED.source_id,
-         model_id = EXCLUDED.model_id,
-         availability_state = EXCLUDED.availability_state,
-         cooldown_until_epoch_ms = EXCLUDED.cooldown_until_epoch_ms,
-         cooldown_reason = EXCLUDED.cooldown_reason,
-         daily_requests_remaining = EXCLUDED.daily_requests_remaining,
-         daily_window_day_utc = EXCLUDED.daily_window_day_utc,
-         billing_blocked = EXCLUDED.billing_blocked,
-         last_http_status = EXCLUDED.last_http_status,
-         updated_at = EXCLUDED.updated_at`,
-      [
+    return this.withTransaction(async (client) => {
+      const existingRes = await client.query(
+        `SELECT * FROM upstream_source_state WHERE scope_key = $1 FOR UPDATE`,
+        [scopeKey],
+      );
+      const existingMapped = existingRes.rows[0] ? mapSourceCooldownRow(existingRes.rows[0]) : null;
+
+      const { skipWrite, row } = mergeSourceCooldownState(existingMapped, {
         scopeKey,
         sourceId,
-        modelId ?? null,
+        modelId,
         availabilityState,
-        cooldownUntilEpochMs ?? null,
-        cooldownReason ?? null,
-        dailyRequestsRemaining ?? null,
-        dailyWindowDayUtc ?? null,
-        Boolean(billingBlocked),
-        lastHttpStatus ?? null,
+        cooldownUntilEpochMs,
+        cooldownReason,
+        dailyRequestsRemaining,
+        dailyWindowDayUtc,
+        billingBlocked,
+        lastHttpStatus,
         updatedAt,
-      ],
-    );
+        expectedPrevState,
+        ifUpdatedAtLte,
+      });
+
+      if (skipWrite || !row) {
+        return row;
+      }
+
+      await client.query(
+        `INSERT INTO upstream_source_state (
+           scope_key, source_id, model_id, availability_state, cooldown_until_epoch_ms,
+           cooldown_reason, daily_requests_remaining, daily_window_day_utc, billing_blocked,
+           last_http_status, updated_at
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+         ON CONFLICT(scope_key) DO UPDATE SET
+           source_id = EXCLUDED.source_id,
+           model_id = EXCLUDED.model_id,
+           availability_state = EXCLUDED.availability_state,
+           cooldown_until_epoch_ms = EXCLUDED.cooldown_until_epoch_ms,
+           cooldown_reason = EXCLUDED.cooldown_reason,
+           daily_requests_remaining = EXCLUDED.daily_requests_remaining,
+           daily_window_day_utc = EXCLUDED.daily_window_day_utc,
+           billing_blocked = EXCLUDED.billing_blocked,
+           last_http_status = EXCLUDED.last_http_status,
+           updated_at = EXCLUDED.updated_at`,
+        [
+          row.scopeKey,
+          row.sourceId,
+          row.modelId ?? null,
+          row.availabilityState,
+          row.cooldownUntilEpochMs ?? null,
+          row.cooldownReason ?? null,
+          row.dailyRequestsRemaining ?? null,
+          row.dailyWindowDayUtc ?? null,
+          Boolean(row.billingBlocked),
+          row.lastHttpStatus ?? null,
+          row.updatedAt,
+        ],
+      );
+
+      return row;
+    });
   }
 
   async clearSourceCooldown({ scopeKey }) {
