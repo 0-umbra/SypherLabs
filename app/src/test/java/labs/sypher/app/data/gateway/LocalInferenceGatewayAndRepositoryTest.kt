@@ -626,16 +626,21 @@ class LocalInferenceGatewayAndRepositoryTest {
             billingMode = BillingMode.FREE_ONLY,
         )
 
+        val probeResult = gateway.probeConnection(profile) as GatewayProbeResult.Verified
+        val probedProfile = profile.copy(discoveredModels = probeResult.models)
         val directResp = gateway.sendCompletion(
-            profile,
+            probedProfile,
             GatewayChatRequest(
                 requestId = "req-empty-local",
                 modelId = installed.id,
                 messages = listOf(GatewayChatMessage(GatewayMessageRole.USER, "Hello")),
             ),
         )
-        assertTrue(directResp is GatewayChatResponse.Failed)
-        assertTrue((directResp as GatewayChatResponse.Failed).failure is GatewayFailure.MalformedResponse)
+        assertTrue("Expected Failed, got $directResp", directResp is GatewayChatResponse.Failed)
+        assertTrue(
+            "Expected MalformedResponse, got ${(directResp as GatewayChatResponse.Failed).failure}",
+            directResp.failure is GatewayFailure.MalformedResponse,
+        )
 
         val dsScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         try {
