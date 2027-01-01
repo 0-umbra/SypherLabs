@@ -106,8 +106,16 @@ internal class SypherWorkspaceCoordinator(
 
     override val endpointInfo: StateFlow<CloudEndpointInfo> = preferencesRepository.preferences
         .map { prefs ->
-            val override = prefs.cloudEndpointOverride?.trim()?.trimEnd('/')?.takeIf { it.isNotEmpty() }
-            val buildUrl = buildCloudBaseUrl.trim().trimEnd('/').takeIf { it.isNotEmpty() }
+            val override = prefs.cloudEndpointOverride
+                ?.trim()
+                ?.trimEnd('/')
+                ?.takeIf { it.isNotEmpty() }
+                ?.let { apiClient.validateEndpoint(it).getOrNull()?.baseUrl }
+            val buildUrl = buildCloudBaseUrl
+                .trim()
+                .trimEnd('/')
+                .takeIf { it.isNotEmpty() }
+                ?.let { apiClient.validateEndpoint(it).getOrNull()?.baseUrl }
             val effective = override ?: buildUrl
             CloudEndpointInfo(
                 effectiveUrl = effective,
@@ -120,7 +128,11 @@ internal class SypherWorkspaceCoordinator(
             scope = scope,
             started = SharingStarted.Eagerly,
             initialValue = run {
-                val buildUrl = buildCloudBaseUrl.trim().trimEnd('/').takeIf { it.isNotEmpty() }
+                val buildUrl = buildCloudBaseUrl
+                    .trim()
+                    .trimEnd('/')
+                    .takeIf { it.isNotEmpty() }
+                    ?.let { apiClient.validateEndpoint(it).getOrNull()?.baseUrl }
                 CloudEndpointInfo(
                     effectiveUrl = buildUrl,
                     buildConfiguredUrl = buildUrl,
@@ -649,11 +661,15 @@ internal class SypherWorkspaceCoordinator(
             return Result.failure(validated.exceptionOrNull()!!)
         }
         val normalized = validated.getOrThrow().baseUrl
+        val prevEffective = endpointInfo.value.effectiveUrl
         // If changing endpoint URL while holding an old session from another server, reset session cleanly
-        if (endpointInfo.value.effectiveUrl != normalized) {
+        if (prevEffective != normalized) {
             resetEndpointSessionState()
         }
         preferencesRepository.setCloudEndpointOverride(normalized)
+        if (prevEffective == normalized) {
+            scope.launch { refreshModels(force = true) }
+        }
         return Result.success(Unit)
     }
 

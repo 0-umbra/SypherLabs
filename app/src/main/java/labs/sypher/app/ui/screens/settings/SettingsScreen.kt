@@ -40,6 +40,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import labs.sypher.app.domain.model.BillingMode
 import labs.sypher.app.domain.model.CloudAuthState
+import labs.sypher.app.domain.model.CloudCatalogState
 import labs.sypher.app.domain.model.CuratedLocalModels
 import labs.sypher.app.domain.model.LocalRuntimeBackend
 import labs.sypher.app.domain.model.ThemeMode
@@ -126,10 +127,35 @@ fun SettingsScreen(
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
+                            if (uiState.cloudEndpointInfo.isConfigured) {
+                                val reachabilitySummary = when (val catalog = uiState.cloudCatalogState) {
+                                    is CloudCatalogState.Loading -> "Checking gateway reachability..."
+                                    is CloudCatalogState.Ready -> "Reachable · ${catalog.models.size} model(s) ready"
+                                    is CloudCatalogState.Empty -> catalog.reason
+                                    is CloudCatalogState.Error -> catalog.message
+                                    CloudCatalogState.Unconfigured -> "Gateway configured · not yet probed"
+                                }
+                                Text(
+                                    text = reachabilitySummary,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = tokens.secondaryText,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                        val (pillText, pillInverted) = when {
+                            !uiState.cloudEndpointInfo.isConfigured -> "Unset" to false
+                            uiState.cloudCatalogState is CloudCatalogState.Ready -> "Reachable" to true
+                            uiState.cloudCatalogState is CloudCatalogState.Loading -> "Checking" to false
+                            uiState.cloudCatalogState is CloudCatalogState.Empty -> "No Models" to false
+                            uiState.cloudCatalogState is CloudCatalogState.Error ->
+                                (if (uiState.cloudCatalogState.isOffline) "Offline" else "Unreachable") to false
+                            else -> "Unverified" to (uiState.cloudAuthState is CloudAuthState.SignedIn)
                         }
                         StatusPill(
-                            text = if (uiState.cloudEndpointInfo.isConfigured) "Linked" else "Unset",
-                            inverted = uiState.cloudAuthState is CloudAuthState.SignedIn,
+                            text = pillText,
+                            inverted = pillInverted,
                             leadingDot = false,
                         )
                     }

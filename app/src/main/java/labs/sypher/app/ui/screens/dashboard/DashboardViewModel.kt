@@ -31,6 +31,7 @@ data class DashboardUiData(
     val cloudAuthState: CloudAuthState = CloudAuthState.Guest(),
     val cloudEndpointInfo: CloudEndpointInfo = CloudEndpointInfo(),
     val cloudModelCount: Int = 0,
+    val cloudCatalogState: CloudCatalogState = CloudCatalogState.Unconfigured,
 )
 
 class DashboardViewModel(
@@ -130,6 +131,7 @@ class DashboardViewModel(
                 cloudAuthState = auth,
                 cloudEndpointInfo = endpoint,
                 cloudModelCount = cloudModels.size,
+                cloudCatalogState = cloudCatalog,
             ),
         )
     }.stateIn(

@@ -14,6 +14,7 @@ import labs.sypher.app.domain.gateway.CredentialVault
 import labs.sypher.app.domain.gateway.CredentialVaultPosture
 import labs.sypher.app.domain.model.BillingMode
 import labs.sypher.app.domain.model.CloudAuthState
+import labs.sypher.app.domain.model.CloudCatalogState
 import labs.sypher.app.domain.model.CloudEndpointInfo
 import labs.sypher.app.domain.model.LocalRuntimeBackend
 import labs.sypher.app.domain.model.ThemeMode
@@ -36,6 +37,7 @@ data class SettingsUiState(
     val vaultPosture: CredentialVaultPosture,
     val cloudAuthState: CloudAuthState = CloudAuthState.Guest(),
     val cloudEndpointInfo: CloudEndpointInfo = CloudEndpointInfo(),
+    val cloudCatalogState: CloudCatalogState = CloudCatalogState.Unconfigured,
     val appVersionName: String = BuildConfig.VERSION_NAME,
     val appVersionCode: Int = BuildConfig.VERSION_CODE,
     val applicationId: String = BuildConfig.APPLICATION_ID,
@@ -70,14 +72,21 @@ class SettingsViewModel(
         DialogFlags(sec, scope, reset, notice)
     }
 
-    private val cloudPairFlow = if (sypherCloudRepository == null) {
-        flowOf(CloudAuthState.Guest() to CloudEndpointInfo())
+    private val cloudTripleFlow = if (sypherCloudRepository == null) {
+        flowOf(
+            Triple(
+                CloudAuthState.Guest() as CloudAuthState,
+                CloudEndpointInfo(),
+                CloudCatalogState.Unconfigured as CloudCatalogState,
+            ),
+        )
     } else {
         combine(
             sypherCloudRepository.authState,
             sypherCloudRepository.endpointInfo,
-        ) { auth, endpoint ->
-            auth to endpoint
+            sypherCloudRepository.cloudCatalogState,
+        ) { auth, endpoint, catalog ->
+            Triple(auth, endpoint, catalog)
         }
     }
 
@@ -103,9 +112,9 @@ class SettingsViewModel(
 
     val uiState: StateFlow<SettingsUiState> = combine(
         baseWorkspaceFlow,
-        cloudPairFlow,
+        cloudTripleFlow,
         localRuntimePairFlow,
-    ) { base, (auth, endpoint), (localCount, localBytes, localBackend) ->
+    ) { base, (auth, endpoint, cloudCatalog), (localCount, localBytes, localBackend) ->
         SettingsUiState(
             preferences = base.prefs,
             connectionDraftCount = base.connections.size,
@@ -118,6 +127,7 @@ class SettingsViewModel(
             vaultPosture = vaultPosture,
             cloudAuthState = auth,
             cloudEndpointInfo = endpoint,
+            cloudCatalogState = cloudCatalog,
             showSecurityDialog = base.dialogs.security,
             showReleaseScopeDialog = base.dialogs.scope,
             showResetConfirmDialog = base.dialogs.reset,

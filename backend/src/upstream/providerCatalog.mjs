@@ -644,7 +644,8 @@ export class ProviderCatalogService {
       refreshedAtEpochMs: now,
     };
 
-    this.cache = cachedSnapshot;
+    // Never cache failed discovery snapshots so transient upstream outages recover immediately on retry
+    this.cache = succeededCount > 0 ? cachedSnapshot : null;
     return {
       ...cachedSnapshot,
       models: internalModels.map((m) => sanitizePublicModelDto(m, this.cooldownRegistry)),

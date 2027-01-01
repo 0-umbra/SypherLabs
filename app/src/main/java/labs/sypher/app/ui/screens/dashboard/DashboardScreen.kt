@@ -46,6 +46,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import labs.sypher.app.BuildConfig
 import labs.sypher.app.domain.model.CloudAuthState
+import labs.sypher.app.domain.model.CloudCatalogState
 import labs.sypher.app.domain.model.OnboardingStepId
 import labs.sypher.app.ui.components.OutlinedMonoButton
 import labs.sypher.app.ui.components.PrimaryMonoButton
@@ -295,6 +296,10 @@ private fun WorkspaceOverviewCard(
                     "$verifiedConnections verified BYOK connection${if (verifiedConnections == 1) "" else "s"} ready with ${data.totalDiscoveredModels} discovered model${if (data.totalDiscoveredModels == 1) "" else "s"}. Active model: ${data.activeModelLabel}."
                 totalConnections == 0 && !data.cloudEndpointInfo.isConfigured ->
                     "Configure a Sypher Cloud gateway URL in Account/Settings for key-free chat, or connect Anthropic Claude, Google Gemini, or OpenAI-compatible BYOK endpoints in Connections."
+                data.cloudEndpointInfo.isConfigured && data.cloudCatalogState is CloudCatalogState.Error ->
+                    "Sypher Cloud unreachable: ${data.cloudCatalogState.message}"
+                data.cloudEndpointInfo.isConfigured && data.cloudCatalogState is CloudCatalogState.Empty ->
+                    data.cloudCatalogState.reason
                 else ->
                     "Sypher Cloud or saved connections need verification to index enabled models before chatting."
             },
@@ -335,8 +340,22 @@ private fun ReadinessMetricsRow(data: DashboardUiData) {
     ) {
         MetricCell(
             label = "CLOUD",
-            value = if (data.cloudModelCount > 0) "${data.cloudModelCount}" else if (data.cloudEndpointInfo.isConfigured) "0" else "Off",
-            caption = if (data.cloudAuthState is CloudAuthState.SignedIn) "Signed In" else "Guest",
+            value = when {
+                !data.cloudEndpointInfo.isConfigured -> "Off"
+                data.cloudModelCount > 0 -> "${data.cloudModelCount}"
+                data.cloudCatalogState is CloudCatalogState.Loading -> "..."
+                data.cloudCatalogState is CloudCatalogState.Error -> "Err"
+                else -> "0"
+            },
+            caption = when {
+                !data.cloudEndpointInfo.isConfigured ->
+                    if (data.cloudAuthState is CloudAuthState.SignedIn) "Signed In" else "Guest"
+                data.cloudCatalogState is CloudCatalogState.Error ->
+                    if (data.cloudCatalogState.isOffline) "Offline" else "Unreachable"
+                data.cloudCatalogState is CloudCatalogState.Empty -> "No Models"
+                data.cloudAuthState is CloudAuthState.SignedIn -> "Signed In"
+                else -> "Guest"
+            },
             modifier = Modifier.weight(1f),
         )
         MetricCell(

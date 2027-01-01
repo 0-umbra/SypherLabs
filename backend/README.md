@@ -7,10 +7,10 @@ Self-contained Node.js 22+ managed AI gateway, session authentication service, q
 - **Server-Side Managed AI Gateway** (`src/upstream/providerCatalog.mjs`, `src/upstream/providerRouter.mjs`, `src/upstream/billingGuard.mjs`, `src/upstream/sourceCooldownRegistry.mjs`):
   - Holds provider credentials strictly server-side (`process.env`), defaulting to `SYPHER_BILLING_MODE=FREE_ONLY` (fail-closed zero-price verification for OpenRouter `:free`/`openrouter/free`, operator-confirmed allowlists for Groq, Google Gemini, and Cloudflare Workers AI, and automatic blocking of paid `OPENAI_API_KEY`/`ANTHROPIC_API_KEY` routes unless `SYPHER_BILLING_MODE=ALLOW_PAID`).
   - Probes only configured and billing-eligible upstream providers, filters out non-chat models (embeddings, image/audio/realtime/TTS/Veo/moderation), and optionally restricts models via `SYPHER_CLOUD_ALLOWED_MODELS`.
-  - If no upstream provider keys (or eligible `FREE_ONLY` sources) are configured, `/v1/models` honestly returns `models: []` with `status: "no_upstream_providers_configured"` rather than fabricating models.
+  - If no upstream provider keys (or eligible `FREE_ONLY` sources) are configured, `/v1/models` honestly returns `models: []` with `status: "no_upstream_providers_configured"` rather than fabricating models. When all configured providers fail discovery simultaneously, `/v1/models` returns `status: "error"` without poisoning the discovery cache, and `POST /v1/chat/stream` responds with `503 UPSTREAM_UNAVAILABLE` so the next request recovers immediately once upstream comes back.
   - Streams unified SSE frames (`start`, `delta`, `usage`, `done`, `error`) over `POST /v1/chat/stream` with pre-output failover across verified free fallback chains (`SYPHER_FREE_FALLBACK_GROUPS`), DB-backed monotonic source/model cooldowns, fail-closed `UPSTREAM_EMPTY_RESPONSE` handling if an upstream returns zero text deltas, and immediate `AbortController` cancellation propagation on client disconnect.
 - **Operational Readiness & HTTP Hardening** (`src/routes/health.mjs`, `src/httpHelpers.mjs`, `src/server.mjs`, `src/db/postgresStore.mjs`):
-  - `GET /health` executes a live `store.ping()` database check (`200 ok` when healthy, `503 degraded` when unreachable).
+  - `GET /health` and `GET /ready` both execute a live `store.ping()` database check (`200 ok` when healthy, `503 degraded` when unreachable).
   - Strict default-deny CORS (`SYPHER_CORS_ALLOWED_ORIGINS`), `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'`, `Cross-Origin-Resource-Policy: same-site`, and production `Strict-Transport-Security`.
   - Configurable PostgreSQL TLS mode (`SYPHER_PG_SSL_MODE`), pool `connectionTimeoutMillis` / idle error handler, and statement timeout (`SYPHER_DATABASE_STATEMENT_TIMEOUT_MS`).
 - **Authentication & Sessions** (`src/routes/auth.mjs`, `src/crypto/`):
@@ -62,8 +62,8 @@ Run verification suites (uses Node 22 built-in test runner):
 cd backend
 npm test           # SQLite unit, integration, and concurrency tests
 npm run security-check
-# Bounded real-provider verification (reports BLOCKED per provider if API key is missing):
-OPENROUTER_API_KEY=... GROQ_API_KEY=... GEMINI_API_KEY=... OPENAI_API_KEY=... ANTHROPIC_API_KEY=... npm run test:live
+# Bounded real-provider verification (reports BLOCKED per provider if API key/confirmations are missing):
+OPENROUTER_API_KEY=... GROQ_API_KEY=... GEMINI_API_KEY=... CLOUDFLARE_ACCOUNT_ID=... CLOUDFLARE_API_TOKEN=... OPENAI_API_KEY=... ANTHROPIC_API_KEY=... npm run test:live
 # With a live temporary PostgreSQL database & `npm install` (for `pg`):
 DATABASE_URL=postgresql://user:pass@127.0.0.1:5432/sypher_test npm run migrate
 DATABASE_URL=postgresql://user:pass@127.0.0.1:5432/sypher_test npm run test:postgres
@@ -79,7 +79,7 @@ See [`docs/DEPLOYMENT.md`](../docs/DEPLOYMENT.md) for the complete deployment & 
    - `SYPHER_ACCESS_TOKEN_SECRET`: minimum 32 random characters (`node -e "console.log(require('crypto').randomBytes(48).toString('base64url'))"`).
    - `SYPHER_ABUSE_HMAC_SECRET`: minimum 32 random characters for network HMAC hashing.
    - Upstream keys & free-tier confirmations:
-     - Default `SYPHER_BILLING_MODE=FREE_ONLY` enables `OPENROUTER_API_KEY` (`:free` / `openrouter/free` zero-price models), `GROQ_API_KEY` (requires `SYPHER_GROQ_FREE_PLAN_CONFIRMED=true` + `SYPHER_GROQ_FREE_MODELS`), `GEMINI_API_KEY` (requires `SYPHER_GEMINI_BILLING_DISABLED_CONFIRMED=true` + `SYPHER_GEMINI_FREE_MODELS`), and Cloudflare Workers AI (`CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN`, `SYPHER_CLOUDFLARE_FREE_PLAN_CONFIRMED=true`, `SYPHER_CLOUDFLARE_OVERAGE_PROTECTED=true`, `SYPHER_CLOUDFLARE_FREE_MODELS`), while blocking paid `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` routes unless `SYPHER_BILLING_MODE=ALLOW_PAID` is explicitly set.
+     - Default `SYPHER_BILLING_MODE=FREE_ONLY` enables `OPENROUTER_API_KEY` (`:free` / `openrouter/free` zero-price models), `GROQ_API_KEY` (requires `SYPHER_GROQ_FREE_PLAN_CONFIRMED=true` + `SYPHER_GROQ_FREE_MODELS`), `GEMINI_API_KEY` (requires `SYPHER_GEMINI_BILLING_DISABLED_CONFIRMED=true` + `SYPHER_GEMINI_FREE_MODELS`), and Cloudflare Workers AI (`CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN`, `SYPHER_CLOUDFLARE_FREE_PLAN_CONFIRMED=true`, `SYPHER_CLOUDFLARE_OVERAGE_PROTECTED=true`, `SYPHER_CLOUDFLARE_FREE_MODELS`; `CLOUDFLARE_AI_GATEWAY_ID` is parsed/reserved and currently unused by direct Workers AI routing), while blocking paid `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` routes unless `SYPHER_BILLING_MODE=ALLOW_PAID` is explicitly set.
    - Optional: `SYPHER_CLOUD_ALLOWED_MODELS` to pin specific model IDs, `SYPHER_FREE_FALLBACK_GROUPS` for cross-source failover chains, and `SYPHER_CORS_ALLOWED_ORIGINS` if browser origins require CORS.
 3. **Host Options**:
    - **Render**: Use `backend/render.yaml` (Blueprint for Web Service + PostgreSQL).

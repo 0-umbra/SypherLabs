@@ -49,6 +49,7 @@ import androidx.compose.ui.window.DialogProperties
 import kotlinx.coroutines.launch
 import labs.sypher.app.domain.model.CloudAuthResult
 import labs.sypher.app.domain.model.CloudAuthState
+import labs.sypher.app.domain.model.CloudCatalogState
 import labs.sypher.app.domain.model.CloudEndpointInfo
 import labs.sypher.app.domain.model.GuestTransferOffer
 import labs.sypher.app.ui.theme.LocalSypherTokens
@@ -65,6 +66,8 @@ fun AccountAccessDialog(
     onSignOut: suspend () -> Unit,
     onSaveCloudEndpoint: suspend (String?) -> Result<Unit>,
     onDismiss: () -> Unit,
+    cloudCatalogState: CloudCatalogState = CloudCatalogState.Unconfigured,
+    onRetryCloudCatalog: () -> Unit = {},
 ) {
     val tokens = LocalSypherTokens.current
     val scope = rememberCoroutineScope()
@@ -354,10 +357,15 @@ fun AccountAccessDialog(
                             modifier = Modifier.size(16.dp),
                         )
                         Text(
-                            text = if (endpointInfo.isConfigured) {
-                                "Gateway Configured"
-                            } else {
-                                "Gateway Not Configured"
+                            text = when {
+                                !endpointInfo.isConfigured -> "Gateway Not Configured"
+                                cloudCatalogState is CloudCatalogState.Loading -> "Connecting to Gateway..."
+                                cloudCatalogState is CloudCatalogState.Ready ->
+                                    "Gateway Reachable · ${cloudCatalogState.models.size} model(s)"
+                                cloudCatalogState is CloudCatalogState.Empty -> "Gateway Reachable · 0 Models"
+                                cloudCatalogState is CloudCatalogState.Error ->
+                                    if (cloudCatalogState.isOffline) "Gateway Offline" else "Gateway Unreachable"
+                                else -> "Gateway Configured"
                             },
                             style = MaterialTheme.typography.labelMedium,
                             color = tokens.primaryText,
@@ -370,6 +378,32 @@ fun AccountAccessDialog(
                             color = tokens.secondaryText,
                         )
                     }
+                }
+
+                if (endpointInfo.isConfigured && cloudCatalogState is CloudCatalogState.Error) {
+                    SypherInsetPanel {
+                        Text(
+                            text = cloudCatalogState.message,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = tokens.secondaryText,
+                        )
+                        TextButton(
+                            onClick = onRetryCloudCatalog,
+                            contentPadding = androidx.compose.foundation.layout.PaddingValues(0.dp),
+                        ) {
+                            Text(
+                                text = "Retry Connection",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = tokens.primaryText,
+                            )
+                        }
+                    }
+                } else if (endpointInfo.isConfigured && cloudCatalogState is CloudCatalogState.Empty) {
+                    Text(
+                        text = cloudCatalogState.reason,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = tokens.secondaryText,
+                    )
                 }
 
                 if (showEndpointSection) {
@@ -420,11 +454,30 @@ fun AccountAccessDialog(
                             text = "Save URL",
                             onClick = {
                                 scope.launch {
-                                    val res = onSaveCloudEndpoint(endpointInput)
-                                    endpointStatus = res.fold(
-                                        onSuccess = { "Sypher Cloud URL saved." },
-                                        onFailure = { it.message ?: "Invalid Sypher Cloud URL." },
-                                    )
+                                    val cleanInput = endpointInput.trim()
+                                    if (cleanInput.isEmpty()) {
+                                        if (endpointInfo.overrideUrl != null) {
+                                            onSaveCloudEndpoint(null)
+                                            endpointInput = endpointInfo.buildConfiguredUrl.orEmpty()
+                                            endpointStatus = if (endpointInfo.buildConfiguredUrl != null) {
+                                                "Cleared custom URL; using build gateway."
+                                            } else {
+                                                "Cleared custom Sypher Cloud URL."
+                                            }
+                                        } else {
+                                            endpointStatus =
+                                                "Enter an https:// Sypher Cloud URL (or http://10.0.2.2:8787 for Android Emulator)."
+                                        }
+                                    } else {
+                                        val res = onSaveCloudEndpoint(cleanInput)
+                                        endpointStatus = res.fold(
+                                            onSuccess = {
+                                                endpointInput = cleanInput.trimEnd('/')
+                                                "Sypher Cloud URL saved."
+                                            },
+                                            onFailure = { it.message ?: "Invalid Sypher Cloud URL." },
+                                        )
+                                    }
                                 }
                             },
                             modifier = Modifier.weight(1f),
