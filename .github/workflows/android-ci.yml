@@ -366,17 +366,26 @@ jobs:
               except Exception as exc:
                   messages.append(f"AndroidTest XML parse err {path}: {exc}")
 
-          for log_name in ("gradle-emulator.log", "emulator-runner.log"):
+          for log_name in ("emulator-runner.log", "gradle-emulator.log"):
               if not messages and os.path.exists(log_name):
                   lines = open(log_name, errors="replace").read().splitlines()
                   for idx, ln in enumerate(lines):
                       s = ln.strip()
-                      if s.startswith("e:") or "Unresolved reference" in s or "FAILED" in s or s.startswith("ERROR:"):
+                      if (
+                          s.startswith("e:")
+                          or "Unresolved reference" in s
+                          or "FAILED" in s
+                          or s.startswith("ERROR:")
+                          or "AssertionError" in s
+                          or "INSTRUMENTATION_" in s
+                          or "ClassNotFoundException" in s
+                      ):
                           nxt = lines[idx + 1].strip() if idx + 1 < len(lines) else ""
                           messages.append(f"{s} | {nxt}" if nxt and not nxt.startswith("at ") else s)
                   if not messages:
                       messages.extend(ln.strip() for ln in lines[-20:] if ln.strip())
-                  break
+                  if messages:
+                      break
 
           for msg in messages[:10]:
               clean = msg.replace("%", "%25").replace("\r", "").replace("\n", " ")[:400]

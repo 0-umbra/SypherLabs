@@ -85,10 +85,15 @@ summary = (
     f"tests={total} failures={failures} errors={errors} skipped={skipped}"
 )
 print(summary)
+if total < 3 or failures != 0 or errors != 0 or skipped != 0:
+    for path in xml_files:
+        print(f"=== XML {path} ===")
+        print(open(path, errors="replace").read())
+    raise AssertionError(
+        f"Android instrumentation check failed: files={len(xml_files)} total={total} "
+        f"failures={failures} errors={errors} skipped={skipped}"
+    )
+
 print(f"::notice::{summary}")
 print("::notice::ANDROID CASES: " + ", ".join(cases))
-assert total >= 3, f"Expected >= 3 Android instrumentation tests, got {total}"
-assert failures == 0 and errors == 0 and skipped == 0, (
-    f"Android instrumentation tests failed or skipped: failures={failures} errors={errors} skipped={skipped}"
-)
 PY
