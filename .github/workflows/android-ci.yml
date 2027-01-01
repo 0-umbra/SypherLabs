@@ -170,23 +170,25 @@ jobs:
               except Exception as exc:
                   messages.append(f"Lint parse err: {exc}")
 
-          for log_name in ("fetch.log", "gradle-smoke.log", "gradle-ci.log"):
+          for log_name in ("gradle-ci.log", "gradle-smoke.log", "fetch.log"):
               if not messages and os.path.exists(log_name):
                   lines = open(log_name, errors="replace").read().splitlines()
                   for idx, ln in enumerate(lines):
                       s = ln.strip()
-                      if s.startswith("e:") or "Unresolved reference" in s or s.startswith("> Task ") and "FAILED" in s:
+                      if s.startswith("e:") or "Unresolved reference" in s or (s.startswith("> Task ") and "FAILED" in s):
                           nxt = lines[idx + 1].strip() if idx + 1 < len(lines) else ""
                           messages.append(f"{s} | {nxt}" if nxt and not nxt.startswith("at ") else s)
                   if "* What went wrong:" in lines:
                       pos = lines.index("* What went wrong:")
-                      for ln in lines[pos + 1:pos + 10]:
+                      for ln in lines[pos + 1:pos + 12]:
                           st = ln.strip()
                           if st and not st.startswith("* Try:"):
                               messages.append(st)
                   if not messages:
-                      for ln in lines[-15:]:
-                          messages.append(ln.strip())
+                      for ln in lines[-20:]:
+                          if ln.strip():
+                              messages.append(ln.strip())
+                  break
 
           for msg in messages[:10]:
               clean = msg.replace("%", "%25").replace("\r", "").replace("\n", " ")[:400]

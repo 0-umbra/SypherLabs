@@ -176,6 +176,12 @@ val syncRobolectricSdks by tasks.registering(Sync::class) {
 
 tasks.withType<Test>().configureEach {
     dependsOn(syncRobolectricSdks)
+    System.getProperty("sypher.litertlm.smoke.required")?.let {
+        systemProperty("sypher.litertlm.smoke.required", it)
+    }
+    System.getProperty("sypher.litertlm.smoke.model")?.let {
+        systemProperty("sypher.litertlm.smoke.model", it)
+    }
     val sdkDirProvider = robolectricSdkDir
     jvmArgumentProviders.add(
         CommandLineArgumentProvider {
