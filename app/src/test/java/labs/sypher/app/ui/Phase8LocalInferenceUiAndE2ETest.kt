@@ -2,6 +2,7 @@ package labs.sypher.app.ui
 
 import android.app.Application
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasScrollToNodeAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -213,8 +214,8 @@ class Phase8LocalInferenceUiAndE2ETest {
         composeRule.onNodeWithText("Import .task").performClick()
         assertTrue(importedClicked)
 
-        composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("CPU"))
-        composeRule.onNodeWithText("CPU").performClick()
+        composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("MediaPipe Tasks GenAI Runtime"))
+        composeRule.onNode(hasText("CPU") and hasClickAction()).performClick()
         assertEquals(LocalRuntimeBackend.CPU, selectedBackend)
 
         composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("Use in Chat"))
@@ -227,12 +228,12 @@ class Phase8LocalInferenceUiAndE2ETest {
         assertEquals(CuratedLocalModels.QWEN2_5_0_5B.id, pausedId)
 
         composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("Download"))
-        composeRule.onNodeWithText("Download").performClick()
+        composeRule.onNode(hasText("Download") and hasClickAction()).performClick()
         assertEquals(CuratedLocalModels.QWEN2_5_1_5B.id, downloadedSpec?.id)
     }
 
     @Test
-    fun discoverScreen_and_settingsScreen_exposeOnDeviceBadgesAndRuntimeControls() {
+    fun discoverScreen_exposesOnDeviceOfflineAndZeroPriceBadges() {
         val localDescriptor = ModelDescriptor(
             id = CuratedLocalModels.SMOLLM_135M.id,
             displayName = CuratedLocalModels.SMOLLM_135M.displayName,
@@ -246,8 +247,6 @@ class Phase8LocalInferenceUiAndE2ETest {
             billingConfidence = BillingConfidence.VERIFIED_ZERO_PRICE,
             availabilityState = AvailabilityState.AVAILABLE,
         )
-
-        var chosenBackend: LocalRuntimeBackend? = null
 
         composeRule.setContent {
             SypherTheme {
@@ -267,6 +266,11 @@ class Phase8LocalInferenceUiAndE2ETest {
 
         composeRule.onNodeWithText("On-Device · Offline").assertIsDisplayed()
         composeRule.onNodeWithText("Free · $0.00").assertIsDisplayed()
+    }
+
+    @Test
+    fun settingsScreen_exposesOnDeviceRuntimeBackendControls() {
+        var chosenBackend: LocalRuntimeBackend? = null
 
         composeRule.setContent {
             SypherTheme {
