@@ -1012,6 +1012,8 @@ class SypherWorkspaceCoordinatorTest {
                 createdAtEpochMs = 100L,
                 billingMode = BillingMode.FREE_ONLY,
                 billingTier = BillingTier.FREE,
+                billingConfidence = BillingConfidence.VERIFIED_ZERO_PRICE,
+                availabilityState = AvailabilityState.AVAILABLE,
                 discoveredModels = listOf(
                     ModelDescriptor(
                         id = "gemma-local-1b",
@@ -1021,6 +1023,8 @@ class SypherWorkspaceCoordinatorTest {
                         ownedBy = "On-Device",
                         category = DiscoveryCategory.ON_DEVICE,
                         billingTier = BillingTier.FREE,
+                        billingConfidence = BillingConfidence.VERIFIED_ZERO_PRICE,
+                        availabilityState = AvailabilityState.AVAILABLE,
                     ),
                 ),
             ),
