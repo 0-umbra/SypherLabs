@@ -909,7 +909,7 @@ class SypherWorkspaceCoordinatorTest {
     }
 
     @Test
-    fun `Phase 10 endpoint validation rejects unsafe endpoints filters unsafe persisted URLs explains unset state without fake AI and probes recovery`() = runBlocking {
+    fun `Phase 10 endpoint validation rejects unsafe endpoints filters unsafe persisted URLs explains unset state without fake AI and probes recovery`(): Unit = runBlocking {
         // 1. Pre-populated unsafe remote HTTP override & unsafe buildUrl are sanitized to unconfigured
         prefsRepo.setCloudEndpointOverride("http://insecure-remote.example.com")
         val unsafeCoordinator = createCoordinator(buildUrl = "https://169.254.169.254")
@@ -985,5 +985,6 @@ class SypherWorkspaceCoordinatorTest {
         withTimeout(5_000) {
             unsafeCoordinator.cloudCatalogState.first { it is CloudCatalogState.Unconfigured }
         }
+        Unit
     }
 }
