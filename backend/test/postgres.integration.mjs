@@ -49,7 +49,7 @@ async function startPostgresCloudServer(overrides = {}) {
 async function resetTestDatabaseTables(store) {
   const pool = await store.ensurePool();
   await pool.query(
-    `TRUNCATE TABLE quota_reservations, daily_usage_ledger, guest_issuance_ledger, messages, conversations, auth_sessions, guest_sessions, users CASCADE`,
+    `TRUNCATE TABLE upstream_source_state, quota_reservations, daily_usage_ledger, guest_issuance_ledger, messages, conversations, auth_sessions, guest_sessions, users CASCADE`,
   );
 }
 
@@ -66,7 +66,7 @@ test('PostgreSQL migrations and live ping work cleanly, idempotently, and under 
     );
     assert.deepEqual(
       migRes.rows.map((r) => Number(r.version)),
-      [1, 2, 3],
+      [1, 2, 3, 4],
     );
   } finally {
     await store.close();
@@ -119,8 +119,10 @@ test('PostgreSQL guest issuance ledger enforces atomic limits under concurrent r
 });
 
 test('PostgreSQL concurrent request & token reservations enforce guest session and aggregate network caps with zero leaks or deadlocks', async () => {
+  assertLivePostgresConfigured();
   const upstream = await startMockUpstreamServer();
   const srv = await startPostgresCloudServer({
+    billingMode: 'ALLOW_PAID',
     anthropicApiKey: 'sk-ant-pg-test-123456',
     anthropicBaseUrl: upstream.baseUrl,
     guestIssuanceHourlyLimit: 20,
@@ -529,5 +531,175 @@ test('PostgreSQL transaction rollback, deterministic multi-row locking (no deadl
   } finally {
     await resetTestDatabaseTables(store);
     await store.close();
+  }
+});
+
+test('PostgreSQL FREE_ONLY failover persists upstream_source_state cooldowns across restarts and preserves single reservation', async () => {
+  assertLivePostgresConfigured();
+  const upstream = await startMockUpstreamServer();
+  const srvFree = await startPostgresCloudServer({
+    billingMode: 'FREE_ONLY',
+    openrouterApiKey: 'sk-or-pg-test-123456',
+    openrouterBaseUrl: `${upstream.baseUrl}/openrouter/api/v1`,
+    groqApiKey: 'gsk_pg_test_123456',
+    groqBaseUrl: `${upstream.baseUrl}/groq/openai/v1`,
+    groqFreePlanConfirmed: true,
+    groqFreeModels: 'openai/gpt-oss-120b',
+    guestRpm: 100,
+    guestNetworkRpm: 100,
+  });
+
+  try {
+    await resetTestDatabaseTables(srvFree.app.store);
+    const guestFree = await apiJson(srvFree.baseUrl, '/v1/auth/guest', { method: 'POST', body: {} });
+    assert.equal(guestFree.status, 201);
+
+    // Inject 429 on OpenRouter with Retry-After -> failover to Groq using a single reservation
+    upstream.state.nextOpenRouterBehavior = {
+      status: 429,
+      headers: { 'Retry-After': '45' },
+    };
+    const failoverRes = await fetch(`${srvFree.baseUrl}/v1/chat/stream`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${guestFree.json.accessToken}`,
+      },
+      body: JSON.stringify({
+        modelId: 'openai/gpt-oss-120b:free',
+        messages: [{ role: 'user', content: 'pg free failover' }],
+      }),
+    });
+    assert.equal(failoverRes.status, 200);
+    const failoverEvents = await collectSseEvents(failoverRes);
+    const doneEv = failoverEvents.find((e) => e.event === 'done');
+    assert.equal(doneEv.data.sourceId, 'groq');
+    assert.equal(doneEv.data.fallbackUsed, true);
+    assert.equal(doneEv.data.quota.requestsUsedToday, 1);
+
+    // Verify quota_reservations recorded FREE tier and UNKNOWN is not used for live free rows
+    const pool = await srvFree.app.store.ensurePool();
+    const resRows = await pool.query(`SELECT billing_tier, billing_mode, source_id FROM quota_reservations`);
+    assert.equal(resRows.rows.length, 1);
+    assert.equal(resRows.rows[0].billing_tier, 'FREE');
+    assert.equal(resRows.rows[0].billing_mode, 'FREE_ONLY');
+    assert.equal(resRows.rows[0].source_id, 'groq');
+
+    // Restart Postgres server -> persisted cooldown must route straight to Groq without calling OpenRouter
+    const openRouterHitsBeforeRestart = upstream.state.openRouterRequests.length;
+    await srvFree.close();
+
+    const srvFreeRestarted = await startPostgresCloudServer({
+      billingMode: 'FREE_ONLY',
+      openrouterApiKey: 'sk-or-pg-test-123456',
+      openrouterBaseUrl: `${upstream.baseUrl}/openrouter/api/v1`,
+      groqApiKey: 'gsk_pg_test_123456',
+      groqBaseUrl: `${upstream.baseUrl}/groq/openai/v1`,
+      groqFreePlanConfirmed: true,
+      groqFreeModels: 'openai/gpt-oss-120b',
+      guestRpm: 100,
+      guestNetworkRpm: 100,
+    });
+    try {
+      const resAfterRestart = await fetch(`${srvFreeRestarted.baseUrl}/v1/chat/stream`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${guestFree.json.accessToken}`,
+        },
+        body: JSON.stringify({
+          modelId: 'openai/gpt-oss-120b:free',
+          messages: [{ role: 'user', content: 'pg cooldown persisted' }],
+        }),
+      });
+      assert.equal(resAfterRestart.status, 200);
+      const ev2 = await collectSseEvents(resAfterRestart);
+      assert.equal(ev2.find((e) => e.event === 'done').data.sourceId, 'groq');
+      assert.equal(upstream.state.openRouterRequests.length, openRouterHitsBeforeRestart);
+
+      // Verify concurrent 429 cannot downgrade BILLING_BLOCKED in PostgreSQL and syncFromStore reflects DB writes
+      const pgNow = Date.now();
+      await srvFreeRestarted.app.store.upsertSourceCooldown({
+        scopeKey: 'source:openrouter',
+        sourceId: 'openrouter',
+        availabilityState: 'BILLING_BLOCKED',
+        cooldownUntilEpochMs: pgNow + 86_400_000,
+        cooldownReason: 'UPSTREAM_402_PAYMENT_REQUIRED',
+        billingBlocked: true,
+        lastHttpStatus: 402,
+        updatedAt: pgNow,
+      });
+      await srvFreeRestarted.app.store.upsertSourceCooldown({
+        scopeKey: 'source:openrouter',
+        sourceId: 'openrouter',
+        availabilityState: 'COOLDOWN',
+        cooldownUntilEpochMs: pgNow + 30_000,
+        cooldownReason: 'UPSTREAM_429_RATE_LIMITED',
+        billingBlocked: false,
+        lastHttpStatus: 429,
+        updatedAt: pgNow + 5,
+      });
+      const healthPg = await apiJson(srvFreeRestarted.baseUrl, '/health');
+      assert.equal(
+        healthPg.json.sources.find((s) => s.sourceId === 'openrouter').availabilityState,
+        'billing_blocked',
+      );
+
+      // Verify v0.5.0 Android message sync preserves server source_id & billing_tier in PostgreSQL
+      const pgUser = await apiJson(srvFreeRestarted.baseUrl, '/v1/auth/register', {
+        method: 'POST',
+        body: { username: 'pg_android_sync', password: 'StrongPassword!123' },
+      });
+      const pgTok = pgUser.json.accessToken;
+      const pgConv = await apiJson(srvFreeRestarted.baseUrl, '/v1/conversations', {
+        method: 'POST',
+        token: pgTok,
+        body: { title: 'PG Sync', activeModelId: 'openai/gpt-oss-120b:free' },
+      });
+      const pgConvId = pgConv.json.conversation.id;
+      const pgStream = await fetch(`${srvFreeRestarted.baseUrl}/v1/chat/stream`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${pgTok}` },
+        body: JSON.stringify({
+          modelId: 'openai/gpt-oss-120b:free',
+          conversationId: pgConvId,
+          userMessageId: 'pg-u-1',
+          assistantMessageId: 'pg-a-1',
+          messages: [{ role: 'user', content: 'pg sync test' }],
+        }),
+      });
+      assert.equal(pgStream.status, 200);
+      await collectSseEvents(pgStream);
+
+      const pgSync = await apiJson(srvFreeRestarted.baseUrl, `/v1/conversations/${pgConvId}/messages`, {
+        method: 'POST',
+        token: pgTok,
+        body: {
+          activeModelId: 'openai/gpt-oss-120b',
+          messages: [
+            {
+              id: 'pg-a-1',
+              role: 'assistant',
+              content: 'Groq reply',
+              status: 'COMPLETED',
+              statusLabel: 'openai/gpt-oss-120b · Completed',
+              modelId: 'openai/gpt-oss-120b',
+              providerId: 'sypher-cloud',
+              retryable: false,
+              timestampEpochMs: Date.now(),
+            },
+          ],
+        },
+      });
+      assert.equal(pgSync.status, 200);
+      const syncedPgMsg = pgSync.json.messages.find((m) => m.id === 'pg-a-1');
+      assert.equal(syncedPgMsg.sourceId, 'groq');
+      assert.equal(syncedPgMsg.billingTier, 'FREE');
+    } finally {
+      await resetTestDatabaseTables(srvFreeRestarted.app.store);
+      await srvFreeRestarted.close();
+    }
+  } finally {
+    await upstream.close();
   }
 });

@@ -1,5 +1,7 @@
 const PRE_OUTPUT_ZERO_TOKEN_ERRORS = new Set([
   'UPSTREAM_RATE_LIMITED',
+  'UPSTREAM_BILLING_REQUIRED',
+  'BILLING_GUARD_BLOCKED',
   'UPSTREAM_UNAVAILABLE',
   'UPSTREAM_REJECTED',
   'UPSTREAM_REDIRECT_BLOCKED',
@@ -58,12 +60,17 @@ export function computeStreamTokenSettlement({
 }) {
   const errCode = typeof err?.code === 'string' ? err.code : null;
 
-  // 1. Server credential rejection before any AI work -> refund request + release all reserved tokens
-  if (!completed && !emittedDelta && !usageSummary && errCode === 'UPSTREAM_AUTH_ERROR') {
+  // 1. Server credential rejection or billing guard block before any AI work -> refund request + release all reserved tokens
+  if (
+    !completed &&
+    !emittedDelta &&
+    !usageSummary &&
+    (errCode === 'UPSTREAM_AUTH_ERROR' || errCode === 'BILLING_GUARD_BLOCKED')
+  ) {
     return {
       actualTokens: 0,
       refundRequest: true,
-      outcomeReason: 'UPSTREAM_AUTH_ERROR',
+      outcomeReason: errCode,
     };
   }
 

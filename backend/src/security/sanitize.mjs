@@ -3,9 +3,13 @@ const REDACTION_PATTERNS = [
   /sypher_rt_[A-Za-z0-9_-]{6,}/gi,
   /eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g,
   /sk-ant-[A-Za-z0-9_-]{6,}/gi,
-  /sk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{10,}/gi,
+  /sk-or-(?:v1-)?[A-Za-z0-9_-]{6,}/gi,
+  /sk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{8,}/gi,
+  /gsk_[A-Za-z0-9_-]{6,}/gi,
   /AIza[0-9A-Za-z_-]{12,}/g,
-  /(?:x-api-key|x-goog-api-key|authorization)\s*[:=]\s*[^\s,;]+/gi,
+  /nvapi-[A-Za-z0-9_-]{6,}/gi,
+  /\b(?:sk|pk)_[A-Za-z0-9_-]{8,}/g,
+  /(?:x-api-key|x-goog-api-key|cf-aig-authorization|authorization|api[-_]?key)\s*[:=]\s*[^\s,;]+/gi,
 ];
 
 export function collectKnownSecrets(config) {
@@ -15,7 +19,13 @@ export function collectKnownSecrets(config) {
   if (config?.upstream?.anthropic?.apiKey) list.push(config.upstream.anthropic.apiKey);
   if (config?.upstream?.gemini?.apiKey) list.push(config.upstream.gemini.apiKey);
   if (config?.upstream?.openai?.apiKey) list.push(config.upstream.openai.apiKey);
-  return list.filter((item) => typeof item === 'string' && item.length >= 6);
+  if (config?.upstream?.openrouter?.apiKey) list.push(config.upstream.openrouter.apiKey);
+  if (config?.upstream?.groq?.apiKey) list.push(config.upstream.groq.apiKey);
+  if (config?.upstream?.cloudflare?.apiToken) list.push(config.upstream.cloudflare.apiToken);
+  if (Array.isArray(config?._redactedExtraSecrets)) {
+    list.push(...config._redactedExtraSecrets);
+  }
+  return [...new Set(list)].filter((item) => typeof item === 'string' && item.length >= 6);
 }
 
 export function sanitizeMessage(raw, knownSecrets = [], maxLength = 320) {

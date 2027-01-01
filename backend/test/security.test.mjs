@@ -13,6 +13,7 @@ import { apiJson, startMockUpstreamServer, startTestCloudServer } from './helper
 test('tampered tokens, oversized payloads, invalid models/roles, SQL injection strings, and client quota spoofing fail safely without leaking secrets', async () => {
   const upstream = await startMockUpstreamServer();
   const srv = await startTestCloudServer({
+    billingMode: 'ALLOW_PAID',
     accessTokenSecret: 'super-secret-signing-key-never-expose-0123456789',
     anthropicApiKey: 'sk-ant-secret-leak-check-000',
     anthropicBaseUrl: upstream.baseUrl,
@@ -89,6 +90,7 @@ test('tampered tokens, oversized payloads, invalid models/roles, SQL injection s
 test('per-minute sliding window rate limiter blocks excessive requests with Retry-After', async () => {
   const upstream = await startMockUpstreamServer();
   const srv = await startTestCloudServer({
+    billingMode: 'ALLOW_PAID',
     anthropicApiKey: 'sk-ant-rate-test-123',
     anthropicBaseUrl: upstream.baseUrl,
     guestRpm: 2,
@@ -218,6 +220,7 @@ test('concurrent guest session issuance cannot exceed atomic limits', async () =
 test('minting new guest sessions cannot bypass aggregate guest daily quota while signed-in accounts keep working', async () => {
   const upstream = await startMockUpstreamServer();
   const srv = await startTestCloudServer({
+    billingMode: 'ALLOW_PAID',
     anthropicApiKey: 'sk-ant-quota-bypass-test-123',
     anthropicBaseUrl: upstream.baseUrl,
     guestIssuanceHourlyLimit: 10,
@@ -281,6 +284,7 @@ test('minting new guest sessions cannot bypass aggregate guest daily quota while
 
     // Concurrent requests across multiple fresh guest sessions cannot breach guestNetworkDailyRequests
     const srvConc = await startTestCloudServer({
+      billingMode: 'ALLOW_PAID',
       anthropicApiKey: 'sk-ant-conc-test-123',
       anthropicBaseUrl: upstream.baseUrl,
       guestIssuanceHourlyLimit: 10,
@@ -346,6 +350,7 @@ test('minting new guest sessions cannot bypass aggregate guest daily quota while
 test('aggregate guest token cap blocks new guest sessions after prior guests spend network token budget', async () => {
   const upstream = await startMockUpstreamServer();
   const srv = await startTestCloudServer({
+    billingMode: 'ALLOW_PAID',
     anthropicApiKey: 'sk-ant-tokencap-test-123',
     anthropicBaseUrl: upstream.baseUrl,
     guestIssuanceHourlyLimit: 10,
@@ -482,6 +487,26 @@ test('proxy IP spoofing resistance, IPv6 /64 normalization, SQLite v1->v2 migrat
     legacyDb
       .prepare(`INSERT INTO guest_sessions (id, install_id_hash, created_at, expires_at) VALUES ('legacy-g', 'h1', 1000, 2000)`)
       .run();
+    legacyDb
+      .prepare(`INSERT INTO users (id, username, username_lower, password_hash, created_at) VALUES ('legacy-u', 'legacy_user', 'legacy_user', 'hash', 1000)`)
+      .run();
+    legacyDb
+      .prepare(`INSERT INTO conversations (id, user_id, title, active_model_id, created_at, updated_at) VALUES ('legacy-c', 'legacy-u', 'Legacy Chat', 'claude-sonnet-4', 1000, 1000)`)
+      .run();
+    legacyDb
+      .prepare(
+        `INSERT INTO messages (id, conversation_id, user_id, client_message_id, seq, role, content, status, status_label, model_id, provider_id, created_at)
+         VALUES ('legacy-m', 'legacy-c', 'legacy-u', 'cm-1', 1, 'assistant', 'Old reply', 'COMPLETED', 'Done', 'claude-sonnet-4', 'sypher-cloud', 1000)`,
+      )
+      .run();
+    const v3Sql = fs.readFileSync(path.resolve(testDir, '../migrations/003_token_reservations_sqlite.sql'), 'utf8');
+    legacyDb.exec(v3Sql);
+    legacyDb
+      .prepare(
+        `INSERT INTO quota_reservations (id, primary_subject_key, day_utc, reserved_requests, reserved_tokens, actual_tokens, status, created_at, finalized_at)
+         VALUES ('legacy-res', 'user:legacy-u', '2026-12-30', 1, 100, 42, 'FINALIZED', 1000, 1005)`,
+      )
+      .run();
     legacyDb.close();
 
     const upgradedStore = new SqliteStore(sqlitePath);
@@ -493,8 +518,21 @@ test('proxy IP spoofing resistance, IPv6 /64 normalization, SQLite v1->v2 migrat
     const legacyRow = upgradedStore.db.prepare('SELECT id, network_signal_hash FROM guest_sessions WHERE id = ?').get('legacy-g');
     assert.equal(legacyRow.id, 'legacy-g');
     assert.equal(legacyRow.network_signal_hash, null);
+
+    // Historical attribution MUST stay UNKNOWN (never backfilled as FREE)
+    const legacyMsg = upgradedStore.db
+      .prepare('SELECT source_id, billing_tier FROM messages WHERE id = ?')
+      .get('legacy-m');
+    assert.equal(legacyMsg.source_id, null);
+    assert.equal(legacyMsg.billing_tier, 'UNKNOWN');
+
+    const legacyRes = await upgradedStore.getQuotaReservation('legacy-res');
+    assert.equal(legacyRes.sourceId, null);
+    assert.equal(legacyRes.billingTier, 'UNKNOWN');
+    assert.equal(legacyRes.billingMode, 'UNKNOWN');
+
     const migVersions = upgradedStore.db.prepare('SELECT version FROM schema_migrations ORDER BY version ASC').all().map((m) => m.version);
-    assert.deepEqual(migVersions, [1, 2, 3]);
+    assert.deepEqual(migVersions, [1, 2, 3, 4]);
     await upgradedStore.close();
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
@@ -531,6 +569,33 @@ test('proxy IP spoofing resistance, IPv6 /64 normalization, SQLite v1->v2 migrat
           rows: params[0].map((key) => ({ subject_key: key, requests_count: 1, tokens_count: 100 })),
         };
       }
+      if (normalized.includes('FROM conversations WHERE id = $1 AND user_id = $2 FOR UPDATE')) {
+        return { rows: [{ id: 'pg-c1' }] };
+      }
+      if (normalized.includes('COALESCE(MAX(seq), 0) AS max_seq FROM messages')) {
+        return { rows: [{ max_seq: 0 }] };
+      }
+      if (normalized.includes('FROM upstream_source_state WHERE scope_key = $1 FOR UPDATE')) {
+        return {
+          rows: pgState.sourceState ? [pgState.sourceState] : [],
+        };
+      }
+      if (normalized.startsWith('INSERT INTO upstream_source_state')) {
+        pgState.sourceState = {
+          scope_key: params[0],
+          source_id: params[1],
+          model_id: params[2],
+          availability_state: params[3],
+          cooldown_until_epoch_ms: params[4],
+          cooldown_reason: params[5],
+          daily_requests_remaining: params[6],
+          daily_window_day_utc: params[7],
+          billing_blocked: params[8],
+          last_http_status: params[9],
+          updated_at: params[10],
+        };
+        return { rows: [], rowCount: 1 };
+      }
       return { rows: [], rowCount: 1 };
     },
     release() {},
@@ -549,6 +614,7 @@ test('proxy IP spoofing resistance, IPv6 /64 normalization, SQLite v1->v2 migrat
   await pgStore.migrate();
   assert.ok(pgCalls.some((c) => c.sql.includes('CREATE TABLE IF NOT EXISTS guest_issuance_ledger')));
   assert.ok(pgCalls.some((c) => c.sql.includes('CREATE TABLE IF NOT EXISTS quota_reservations')));
+  assert.ok(pgCalls.some((c) => c.sql.includes('CREATE TABLE IF NOT EXISTS upstream_source_state')));
 
   const pgIssued = await pgStore.issueGuestSessionWithLimits({
     guestId: 'g1',
@@ -592,6 +658,65 @@ test('proxy IP spoofing resistance, IPv6 /64 normalization, SQLite v1->v2 migrat
   });
   assert.equal(pgReserve.allowed, true);
   assert.ok(pgCalls.some((c) => c.sql.includes('FROM daily_usage_ledger') && c.sql.includes('ORDER BY subject_key ASC FOR UPDATE')));
+
+  // Verify PostgresStore.upsertSourceCooldown locks row FOR UPDATE & never downgrades BILLING_BLOCKED
+  const pgNow = 10_000;
+  await pgStore.upsertSourceCooldown({
+    scopeKey: 'source:openrouter',
+    sourceId: 'openrouter',
+    availabilityState: 'BILLING_BLOCKED',
+    cooldownUntilEpochMs: pgNow + 86_400_000,
+    cooldownReason: 'UPSTREAM_402_PAYMENT_REQUIRED',
+    billingBlocked: true,
+    lastHttpStatus: 402,
+    updatedAt: pgNow,
+  });
+  const pgDowngradeAttempt = await pgStore.upsertSourceCooldown({
+    scopeKey: 'source:openrouter',
+    sourceId: 'openrouter',
+    availabilityState: 'COOLDOWN',
+    cooldownUntilEpochMs: pgNow + 60_000,
+    cooldownReason: 'UPSTREAM_429_RATE_LIMITED',
+    billingBlocked: false,
+    lastHttpStatus: 429,
+    updatedAt: pgNow + 10,
+  });
+  assert.equal(pgDowngradeAttempt.availabilityState, 'BILLING_BLOCKED');
+  assert.equal(pgDowngradeAttempt.billingBlocked, true);
+  assert.ok(pgCalls.some((c) => c.sql.includes('FROM upstream_source_state WHERE scope_key = $1 FOR UPDATE')));
+
+  await pgStore.upsertMessages({
+    userId: 'pg-u1',
+    conversationId: 'pg-c1',
+    activeModelId: 'openai/gpt-oss-120b',
+    messages: [
+      {
+        clientMessageId: 'm1',
+        role: 'assistant',
+        content: 'ok',
+        status: 'COMPLETED',
+        statusLabel: 'Done',
+        modelId: 'openai/gpt-oss-120b',
+        providerId: 'sypher-cloud',
+        sourceId: null,
+        billingTier: 'UNKNOWN',
+        errorDetail: null,
+        retryable: false,
+        inputTokens: 1,
+        outputTokens: 1,
+        totalTokens: 2,
+        createdAt: pgNow,
+      },
+    ],
+    now: pgNow,
+  });
+  assert.ok(
+    pgCalls.some(
+      (c) =>
+        c.sql.includes('source_id = COALESCE(EXCLUDED.source_id, messages.source_id)') &&
+        c.sql.includes("WHEN EXCLUDED.billing_tier = 'UNKNOWN' THEN messages.billing_tier"),
+    ),
+  );
   await pgStore.close();
 });
 
@@ -600,6 +725,7 @@ test('concurrent token budget reservation blocks excess parallel streams, reconc
   // Configure tight token budget: prompt (~14 tokens) + 120 output reserve = 134 tokens per stream.
   // With guestDailyTokens = 300, at most 2 streams can be concurrently reserved (268 <= 300; 3rd needs 402 > 300).
   const srv = await startTestCloudServer({
+    billingMode: 'ALLOW_PAID',
     anthropicApiKey: 'sk-ant-reserve-test-123',
     anthropicBaseUrl: upstream.baseUrl,
     openaiApiKey: 'sk-openai-reserve-test-123',
@@ -739,6 +865,7 @@ test('concurrent token budget reservation blocks excess parallel streams, reconc
 
     // 5. Separate server instance testing timeout, cancellation, mid-stream drop without usage, and idempotent double-finalize
     const srvEdge = await startTestCloudServer({
+      billingMode: 'ALLOW_PAID',
       anthropicApiKey: 'sk-ant-edge-test-123',
       anthropicBaseUrl: upstream.baseUrl,
       openaiApiKey: 'sk-openai-edge-test-123',

@@ -3,11 +3,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
+import { mapSourceCooldownRow, mergeSourceCooldownState } from '../upstream/sourceCooldownRegistry.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const MIGRATION_001_PATH = path.resolve(__dirname, '../../migrations/001_initial_sqlite.sql');
 const MIGRATION_002_PATH = path.resolve(__dirname, '../../migrations/002_guest_abuse_controls_sqlite.sql');
 const MIGRATION_003_PATH = path.resolve(__dirname, '../../migrations/003_token_reservations_sqlite.sql');
+const MIGRATION_004_PATH = path.resolve(__dirname, '../../migrations/004_free_routing_and_cooldowns_sqlite.sql');
 
 export class SqliteStore {
   constructor(sqlitePath = ':memory:') {
@@ -55,6 +57,44 @@ export class SqliteStore {
       .prepare(
         `INSERT OR IGNORE INTO schema_migrations (version, name, applied_at)
          VALUES (3, '003_token_reservations_sqlite', ?)`,
+      )
+      .run(Date.now());
+
+    // Migration 004: preserve existing rows as UNKNOWN billing attribution (never backfill as FREE)
+    const reservationCols = this.db.prepare('PRAGMA table_info(quota_reservations)').all();
+    if (!reservationCols.some((col) => col.name === 'source_id')) {
+      this.db.exec('ALTER TABLE quota_reservations ADD COLUMN source_id TEXT;');
+    }
+    if (!reservationCols.some((col) => col.name === 'resolved_model_id')) {
+      this.db.exec('ALTER TABLE quota_reservations ADD COLUMN resolved_model_id TEXT;');
+    }
+    if (!reservationCols.some((col) => col.name === 'billing_tier')) {
+      this.db.exec(
+        "ALTER TABLE quota_reservations ADD COLUMN billing_tier TEXT NOT NULL DEFAULT 'UNKNOWN' CHECK (billing_tier IN ('FREE', 'PAID', 'UNKNOWN'));",
+      );
+    }
+    if (!reservationCols.some((col) => col.name === 'billing_mode')) {
+      this.db.exec(
+        "ALTER TABLE quota_reservations ADD COLUMN billing_mode TEXT NOT NULL DEFAULT 'UNKNOWN' CHECK (billing_mode IN ('FREE_ONLY', 'ALLOW_PAID', 'UNKNOWN'));",
+      );
+    }
+
+    const messageCols = this.db.prepare('PRAGMA table_info(messages)').all();
+    if (!messageCols.some((col) => col.name === 'source_id')) {
+      this.db.exec('ALTER TABLE messages ADD COLUMN source_id TEXT;');
+    }
+    if (!messageCols.some((col) => col.name === 'billing_tier')) {
+      this.db.exec(
+        "ALTER TABLE messages ADD COLUMN billing_tier TEXT NOT NULL DEFAULT 'UNKNOWN' CHECK (billing_tier IN ('FREE', 'PAID', 'UNKNOWN'));",
+      );
+    }
+
+    const sql004 = fs.readFileSync(MIGRATION_004_PATH, 'utf8');
+    this.db.exec(sql004);
+    this.db
+      .prepare(
+        `INSERT OR IGNORE INTO schema_migrations (version, name, applied_at)
+         VALUES (4, '004_free_routing_and_cooldowns_sqlite', ?)`,
       )
       .run(Date.now());
   }
@@ -550,14 +590,19 @@ export class SqliteStore {
       const insertStmt = this.db.prepare(
         `INSERT INTO messages (
            id, conversation_id, user_id, client_message_id, seq, role, content, status, status_label,
-           model_id, provider_id, error_detail, retryable, input_tokens, output_tokens, total_tokens, created_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           model_id, provider_id, source_id, billing_tier, error_detail, retryable, input_tokens, output_tokens, total_tokens, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(conversation_id, client_message_id) DO UPDATE SET
            content = excluded.content,
            status = excluded.status,
            status_label = excluded.status_label,
            model_id = excluded.model_id,
            provider_id = excluded.provider_id,
+           source_id = COALESCE(excluded.source_id, messages.source_id),
+           billing_tier = CASE
+             WHEN excluded.billing_tier = 'UNKNOWN' THEN messages.billing_tier
+             ELSE excluded.billing_tier
+           END,
            error_detail = excluded.error_detail,
            retryable = excluded.retryable,
            input_tokens = excluded.input_tokens,
@@ -583,6 +628,8 @@ export class SqliteStore {
           msg.statusLabel,
           msg.modelId,
           msg.providerId,
+          msg.sourceId ?? null,
+          msg.billingTier ?? 'UNKNOWN',
           msg.errorDetail,
           msg.retryable ? 1 : 0,
           msg.inputTokens,
@@ -646,8 +693,8 @@ export class SqliteStore {
       const insertStmt = this.db.prepare(
         `INSERT INTO messages (
            id, conversation_id, user_id, client_message_id, seq, role, content, status, status_label,
-           model_id, provider_id, error_detail, retryable, input_tokens, output_tokens, total_tokens, created_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           model_id, provider_id, source_id, billing_tier, error_detail, retryable, input_tokens, output_tokens, total_tokens, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(conversation_id, client_message_id) DO NOTHING`,
       );
 
@@ -665,6 +712,8 @@ export class SqliteStore {
           msg.statusLabel,
           msg.modelId,
           msg.providerId,
+          msg.sourceId ?? null,
+          msg.billingTier ?? 'UNKNOWN',
           msg.errorDetail,
           msg.retryable ? 1 : 0,
           msg.inputTokens,
@@ -720,6 +769,10 @@ export class SqliteStore {
       actualTokens: row.actual_tokens != null ? Number(row.actual_tokens) : null,
       status: row.status,
       outcomeReason: row.outcome_reason ?? null,
+      sourceId: row.source_id ?? null,
+      resolvedModelId: row.resolved_model_id ?? null,
+      billingTier: row.billing_tier ?? 'UNKNOWN',
+      billingMode: row.billing_mode ?? 'UNKNOWN',
       createdAt: Number(row.created_at),
       finalizedAt: row.finalized_at != null ? Number(row.finalized_at) : null,
     };
@@ -735,6 +788,10 @@ export class SqliteStore {
     secondaryRequestLimit = null,
     secondaryTokenLimit = null,
     reservedTokens = 0,
+    sourceId = null,
+    resolvedModelId = null,
+    billingTier = 'UNKNOWN',
+    billingMode = 'UNKNOWN',
     now = Date.now(),
   }) {
     const safeReserve = Math.max(0, Math.trunc(reservedTokens));
@@ -831,8 +888,8 @@ export class SqliteStore {
       this.db
         .prepare(
           `INSERT INTO quota_reservations
-             (id, primary_subject_key, secondary_subject_key, day_utc, reserved_requests, reserved_tokens, actual_tokens, status, outcome_reason, created_at, finalized_at)
-           VALUES (?, ?, ?, ?, 1, ?, NULL, 'RESERVED', NULL, ?, NULL)`,
+             (id, primary_subject_key, secondary_subject_key, day_utc, reserved_requests, reserved_tokens, actual_tokens, status, outcome_reason, source_id, resolved_model_id, billing_tier, billing_mode, created_at, finalized_at)
+           VALUES (?, ?, ?, ?, 1, ?, NULL, 'RESERVED', NULL, ?, ?, ?, ?, ?, NULL)`,
         )
         .run(
           reservationId,
@@ -840,6 +897,10 @@ export class SqliteStore {
           secondarySubjectKey && secondarySubjectKey !== primarySubjectKey ? secondarySubjectKey : null,
           dayUtc,
           safeReserve,
+          sourceId ?? null,
+          resolvedModelId ?? null,
+          billingTier ?? 'UNKNOWN',
+          billingMode ?? 'UNKNOWN',
           now,
         );
 
@@ -859,6 +920,9 @@ export class SqliteStore {
     actualTokens = 0,
     outcomeReason = 'COMPLETED',
     refundRequest = false,
+    sourceId = null,
+    resolvedModelId = null,
+    billingTier = null,
     now = Date.now(),
   }) {
     return this.withTransaction(() => {
@@ -909,10 +973,25 @@ export class SqliteStore {
       this.db
         .prepare(
           `UPDATE quota_reservations
-           SET status = ?, actual_tokens = ?, outcome_reason = ?, finalized_at = ?
+           SET status = ?,
+               actual_tokens = ?,
+               outcome_reason = ?,
+               source_id = COALESCE(?, source_id),
+               resolved_model_id = COALESCE(?, resolved_model_id),
+               billing_tier = COALESCE(?, billing_tier),
+               finalized_at = ?
            WHERE id = ? AND status = 'RESERVED'`,
         )
-        .run(nextStatus, committedTok, outcomeReason, now, reservationId);
+        .run(
+          nextStatus,
+          committedTok,
+          outcomeReason,
+          sourceId ?? null,
+          resolvedModelId ?? null,
+          billingTier ?? null,
+          now,
+          reservationId,
+        );
 
       return {
         finalized: true,
@@ -1047,6 +1126,95 @@ export class SqliteStore {
     });
   }
 
+  async getAllSourceCooldowns({ now = Date.now() } = {}) {
+    const rows = this.db
+      .prepare(`SELECT * FROM upstream_source_state`)
+      .all();
+    return rows.map(mapSourceCooldownRow);
+  }
+
+  async upsertSourceCooldown({
+    scopeKey,
+    sourceId,
+    modelId = null,
+    availabilityState,
+    cooldownUntilEpochMs = null,
+    cooldownReason = null,
+    dailyRequestsRemaining = null,
+    dailyWindowDayUtc = null,
+    billingBlocked = false,
+    lastHttpStatus = null,
+    updatedAt = Date.now(),
+    expectedPrevState = null,
+    ifUpdatedAtLte = null,
+  }) {
+    return this.withTransaction(() => {
+      const existingRaw = this.db
+        .prepare(`SELECT * FROM upstream_source_state WHERE scope_key = ?`)
+        .get(scopeKey);
+      const existingMapped = existingRaw ? mapSourceCooldownRow(existingRaw) : null;
+
+      const { skipWrite, row } = mergeSourceCooldownState(existingMapped, {
+        scopeKey,
+        sourceId,
+        modelId,
+        availabilityState,
+        cooldownUntilEpochMs,
+        cooldownReason,
+        dailyRequestsRemaining,
+        dailyWindowDayUtc,
+        billingBlocked,
+        lastHttpStatus,
+        updatedAt,
+        expectedPrevState,
+        ifUpdatedAtLte,
+      });
+
+      if (skipWrite || !row) {
+        return row;
+      }
+
+      this.db
+        .prepare(
+          `INSERT INTO upstream_source_state (
+             scope_key, source_id, model_id, availability_state, cooldown_until_epoch_ms,
+             cooldown_reason, daily_requests_remaining, daily_window_day_utc, billing_blocked,
+             last_http_status, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(scope_key) DO UPDATE SET
+             source_id = excluded.source_id,
+             model_id = excluded.model_id,
+             availability_state = excluded.availability_state,
+             cooldown_until_epoch_ms = excluded.cooldown_until_epoch_ms,
+             cooldown_reason = excluded.cooldown_reason,
+             daily_requests_remaining = excluded.daily_requests_remaining,
+             daily_window_day_utc = excluded.daily_window_day_utc,
+             billing_blocked = excluded.billing_blocked,
+             last_http_status = excluded.last_http_status,
+             updated_at = excluded.updated_at`,
+        )
+        .run(
+          row.scopeKey,
+          row.sourceId,
+          row.modelId ?? null,
+          row.availabilityState,
+          row.cooldownUntilEpochMs ?? null,
+          row.cooldownReason ?? null,
+          row.dailyRequestsRemaining ?? null,
+          row.dailyWindowDayUtc ?? null,
+          row.billingBlocked ? 1 : 0,
+          row.lastHttpStatus ?? null,
+          row.updatedAt,
+        );
+
+      return row;
+    });
+  }
+
+  async clearSourceCooldown({ scopeKey }) {
+    this.db.prepare(`DELETE FROM upstream_source_state WHERE scope_key = ?`).run(scopeKey);
+  }
+
   async ping() {
     try {
       const row = this.db.prepare('SELECT 1 AS ok').get();
@@ -1087,6 +1255,8 @@ function mapMessageRow(row) {
     statusLabel: row.status_label,
     modelId: row.model_id ?? null,
     providerId: row.provider_id ?? null,
+    sourceId: row.source_id ?? null,
+    billingTier: row.billing_tier ?? 'UNKNOWN',
     errorDetail: row.error_detail ?? null,
     retryable: Boolean(row.retryable),
     inputTokens: row.input_tokens != null ? Number(row.input_tokens) : null,

@@ -1,268 +1,345 @@
-import { collectKnownSecrets, sanitizeMessage } from '../security/sanitize.mjs';
+import { sanitizeMessage } from '../security/sanitize.mjs';
+import { assertDispatchEligible, BillingGuardError } from './billingGuard.mjs';
 
 export class UpstreamGatewayError extends Error {
-  constructor(code, message, httpStatus = 502, retryable = false) {
+  constructor(code, message, { status = null, retryable = false, headers = null, limitSource = null } = {}) {
     super(message);
+    this.name = 'UpstreamGatewayError';
     this.code = code;
-    this.httpStatus = httpStatus;
+    this.status = status;
     this.retryable = retryable;
+    this.headers = headers;
+    this.limitSource = limitSource;
   }
 }
 
-async function* parseSseStream(readableStream) {
-  const decoder = new TextDecoder('utf-8');
+async function* iterateSseFrames(body, abortSignal) {
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
   let buffer = '';
   let eventName = null;
   let dataLines = [];
 
-  const flush = () => {
-    if (dataLines.length === 0) {
-      eventName = null;
-      return null;
+  try {
+    while (true) {
+      if (abortSignal?.aborted) {
+        break;
+      }
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+
+      while (true) {
+        const nlIdx = buffer.indexOf('\n');
+        if (nlIdx === -1) break;
+        let line = buffer.slice(0, nlIdx);
+        buffer = buffer.slice(nlIdx + 1);
+        if (line.endsWith('\r')) {
+          line = line.slice(0, -1);
+        }
+
+        if (line === '') {
+          if (dataLines.length > 0 || eventName !== null) {
+            yield { event: eventName, data: dataLines.join('\n') };
+            eventName = null;
+            dataLines = [];
+          }
+          continue;
+        }
+        if (line.startsWith(':')) continue;
+
+        const colonIdx = line.indexOf(':');
+        const field = colonIdx === -1 ? line : line.slice(0, colonIdx);
+        let valuePart = colonIdx === -1 ? '' : line.slice(colonIdx + 1);
+        if (valuePart.startsWith(' ')) valuePart = valuePart.slice(1);
+
+        if (field === 'event') {
+          eventName = valuePart;
+        } else if (field === 'data') {
+          dataLines.push(valuePart);
+        }
+      }
     }
-    const frame = {
-      event: eventName ?? 'message',
-      data: dataLines.join('\n'),
-    };
-    eventName = null;
-    dataLines = [];
-    return frame;
-  };
 
-  for await (const chunk of readableStream) {
-    buffer += decoder.decode(chunk, { stream: true });
-    let idx;
-    while ((idx = buffer.indexOf('\n')) !== -1) {
-      let line = buffer.slice(0, idx);
-      buffer = buffer.slice(idx + 1);
-      if (line.endsWith('\r')) line = line.slice(0, -1);
-
-      if (line === '') {
-        const frame = flush();
-        if (frame) yield frame;
-        continue;
+    buffer += decoder.decode();
+    if (buffer.trim()) {
+      for (const rawLine of buffer.split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (!line || line.startsWith(':')) continue;
+        if (line.startsWith('data:')) {
+          dataLines.push(line.slice(5).trimStart());
+        }
       }
-      if (line.startsWith(':')) continue;
-      if (line.startsWith('event:')) {
-        eventName = line.slice(6).trim();
-      } else if (line.startsWith('data:')) {
-        dataLines.push(line.slice(5).trimStart());
-      }
+    }
+    if (dataLines.length > 0 || eventName !== null) {
+      yield { event: eventName, data: dataLines.join('\n') };
+    }
+  } finally {
+    try {
+      await reader.cancel();
+    } catch {
+      // Ignore reader cancel cleanup errors
     }
   }
-
-  const tail = buffer + decoder.decode();
-  if (tail.trim()) {
-    for (const rawLine of tail.split(/\r?\n/)) {
-      if (rawLine.startsWith('data:')) {
-        dataLines.push(rawLine.slice(5).trimStart());
-      }
-    }
-  }
-  const lastFrame = flush();
-  if (lastFrame) yield lastFrame;
 }
 
-function mapUpstreamStatusError(status, rawBody, knownSecrets) {
-  const cleaned = sanitizeMessage(rawBody, knownSecrets, 200);
-  if (status === 401 || status === 403) {
-    return new UpstreamGatewayError(
-      'UPSTREAM_AUTH_ERROR',
-      'Upstream AI provider rejected server gateway credentials.',
-      502,
-      false,
+async function* readSseFramesSafely(streamCtx, clientSignal, knownSecrets) {
+  try {
+    yield* iterateSseFrames(streamCtx.response.body, streamCtx.signal);
+  } catch (err) {
+    if (err instanceof UpstreamGatewayError) throw err;
+    if (clientSignal?.aborted) {
+      throw new UpstreamGatewayError('CLIENT_CANCELLED', 'Client aborted stream.', {
+        retryable: false,
+      });
+    }
+    const timedOutType = streamCtx.getTimedOutType();
+    if (timedOutType) {
+      throw new UpstreamGatewayError(timedOutType, 'Upstream stream timed out.', {
+        retryable: true,
+        headers: streamCtx.response.headers,
+      });
+    }
+    throw new UpstreamGatewayError(
+      'UPSTREAM_NETWORK_ERROR',
+      sanitizeMessage(err?.message ?? 'Upstream stream connection failed.', knownSecrets),
+      {
+        retryable: true,
+        headers: streamCtx.response.headers,
+      },
     );
   }
-  if (status === 429) {
-    return new UpstreamGatewayError(
-      'UPSTREAM_RATE_LIMITED',
-      'Upstream AI provider rate limit reached. Please retry shortly.',
-      503,
-      true,
-    );
-  }
-  if (status >= 500) {
-    return new UpstreamGatewayError(
-      'UPSTREAM_UNAVAILABLE',
-      `Upstream AI provider temporarily unavailable (HTTP ${status}).`,
-      503,
-      true,
-    );
-  }
-  return new UpstreamGatewayError(
-    'UPSTREAM_REJECTED',
-    `Upstream AI provider rejected request: ${cleaned}`,
-    502,
-    false,
-  );
 }
 
-export async function* streamUpstreamChat({
-  provider,
-  modelId,
-  messages,
-  systemDirective,
-  config,
-  abortSignal,
-}) {
-  const knownSecrets = collectKnownSecrets(config);
-  const controller = new AbortController();
-
-  const onParentAbort = () => controller.abort(abortSignal?.reason);
-  if (abortSignal) {
-    if (abortSignal.aborted) {
-      controller.abort(abortSignal.reason);
-    } else {
-      abortSignal.addEventListener('abort', onParentAbort, { once: true });
-    }
-  }
-
-  let receivedFirstByte = false;
-  const firstByteTimer = setTimeout(() => {
-    if (!receivedFirstByte) {
-      controller.abort(new UpstreamGatewayError('UPSTREAM_TIMEOUT', 'Upstream model timed out before responding.', 504, true));
-    }
-  }, config.limits.upstreamFirstByteTimeoutMs);
-
-  const streamTimer = setTimeout(() => {
-    controller.abort(new UpstreamGatewayError('UPSTREAM_TIMEOUT', 'Upstream stream exceeded maximum duration.', 504, true));
-  }, config.limits.upstreamStreamTimeoutMs);
+function mapHttpStatusToError(status, rawBody, knownSecrets, headers = null) {
+  let extracted = '';
+  let limitSource = null;
+  let parsedJson = null;
 
   try {
-    let response;
-    if (provider === 'anthropic') {
-      const cfg = config.upstream.anthropic;
-      const systemChunks = [];
-      if (systemDirective) systemChunks.push(systemDirective);
-      const filteredMessages = [];
-      for (const m of messages) {
-        if (m.role === 'system') {
-          systemChunks.push(m.content);
-        } else {
-          filteredMessages.push({
-            role: m.role === 'assistant' ? 'assistant' : 'user',
-            content: m.content,
-          });
-        }
-      }
-      const payload = {
-        model: modelId,
-        max_tokens: 4096,
-        stream: true,
-        messages: filteredMessages,
-        ...(systemChunks.length > 0 ? { system: systemChunks.join('\n\n') } : {}),
-      };
-      response = await fetch(`${cfg.baseUrl}/v1/messages`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Accept: 'text/event-stream',
-          'x-api-key': cfg.apiKey,
-          'anthropic-version': '2023-06-01',
-        },
-        body: JSON.stringify(payload),
-        redirect: 'manual',
-        signal: controller.signal,
-      });
-    } else if (provider === 'gemini') {
-      const cfg = config.upstream.gemini;
-      const systemChunks = [];
-      if (systemDirective) systemChunks.push(systemDirective);
-      const contents = [];
-      for (const m of messages) {
-        if (m.role === 'system') {
-          systemChunks.push(m.content);
-        } else {
-          contents.push({
-            role: m.role === 'assistant' ? 'model' : 'user',
-            parts: [{ text: m.content }],
-          });
-        }
-      }
-      const supportsSystemInstruction = !modelId.toLowerCase().startsWith('gemma-');
-      if (!supportsSystemInstruction && systemChunks.length > 0 && contents.length > 0) {
-        const prefix = systemChunks.join('\n\n');
-        const firstUserIdx = contents.findIndex((c) => c.role === 'user');
-        const targetIdx = firstUserIdx >= 0 ? firstUserIdx : 0;
-        const original = contents[targetIdx].parts[0].text;
-        contents[targetIdx] = {
-          ...contents[targetIdx],
-          parts: [{ text: `${prefix}\n\n${original}` }],
-        };
-      }
-      const payload = {
-        contents,
-        ...(supportsSystemInstruction && systemChunks.length > 0
-          ? { systemInstruction: { parts: [{ text: systemChunks.join('\n\n') }] } }
-          : {}),
-      };
-      response = await fetch(
-        `${cfg.baseUrl}/v1beta/models/${encodeURIComponent(modelId)}:streamGenerateContent?alt=sse`,
-        {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Accept: 'text/event-stream',
-            'x-goog-api-key': cfg.apiKey,
-          },
-          body: JSON.stringify(payload),
-          redirect: 'manual',
-          signal: controller.signal,
-        },
-      );
-    } else if (provider === 'openai') {
-      const cfg = config.upstream.openai;
-      const openAiMessages = [];
-      if (systemDirective) {
-        openAiMessages.push({ role: 'system', content: systemDirective });
-      }
-      for (const m of messages) {
-        openAiMessages.push({ role: m.role, content: m.content });
-      }
-      const payload = {
-        model: modelId,
-        stream: true,
-        stream_options: { include_usage: true },
-        messages: openAiMessages,
-      };
-      response = await fetch(`${cfg.baseUrl.replace(/\/+$/, '')}/chat/completions`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Accept: 'text/event-stream',
-          Authorization: `Bearer ${cfg.apiKey}`,
-        },
-        body: JSON.stringify(payload),
-        redirect: 'manual',
-        signal: controller.signal,
-      });
+    parsedJson = JSON.parse(rawBody);
+    extracted =
+      parsedJson?.error?.message ??
+      parsedJson?.errors?.[0]?.message ??
+      parsedJson?.message ??
+      '';
+    limitSource =
+      parsedJson?.error?.metadata?.limit_source ??
+      parsedJson?.limit_source ??
+      null;
+  } catch {
+    extracted = rawBody;
+  }
+  const clean = sanitizeMessage(extracted || `Upstream returned HTTP ${status}.`, knownSecrets);
+
+  if (status === 401 || status === 403) {
+    return new UpstreamGatewayError('UPSTREAM_AUTH_ERROR', clean, {
+      status,
+      retryable: false,
+      headers,
+      limitSource,
+    });
+  }
+  if (status === 402) {
+    return new UpstreamGatewayError('UPSTREAM_BILLING_REQUIRED', clean, {
+      status,
+      retryable: false,
+      headers,
+      limitSource,
+    });
+  }
+  if (status === 429) {
+    return new UpstreamGatewayError('UPSTREAM_RATE_LIMITED', clean, {
+      status,
+      retryable: true,
+      headers,
+      limitSource,
+    });
+  }
+  if (status >= 500) {
+    return new UpstreamGatewayError('UPSTREAM_UNAVAILABLE', clean, {
+      status,
+      retryable: true,
+      headers,
+      limitSource,
+    });
+  }
+  return new UpstreamGatewayError('UPSTREAM_REJECTED', clean, {
+    status,
+    retryable: false,
+    headers,
+    limitSource,
+  });
+}
+
+function combineSystemDirective(messages, systemDirective) {
+  const systemParts = [];
+  if (systemDirective && systemDirective.trim()) {
+    systemParts.push(systemDirective.trim());
+  }
+  const conversationMessages = [];
+  for (const msg of messages) {
+    if (msg.role === 'system') {
+      if (msg.content?.trim()) systemParts.push(msg.content.trim());
     } else {
-      throw new UpstreamGatewayError('UNSUPPORTED_PROVIDER', 'Unsupported upstream provider.', 400, false);
+      conversationMessages.push(msg);
     }
+  }
+  return {
+    systemPrompt: systemParts.length > 0 ? systemParts.join('\n\n') : null,
+    conversationMessages,
+  };
+}
 
-    receivedFirstByte = true;
-    clearTimeout(firstByteTimer);
+function buildOpenAiMessages(messages, systemDirective) {
+  const { systemPrompt, conversationMessages } = combineSystemDirective(messages, systemDirective);
+  const out = [];
+  if (systemPrompt) {
+    out.push({ role: 'system', content: systemPrompt });
+  }
+  for (const m of conversationMessages) {
+    out.push({ role: m.role, content: m.content });
+  }
+  return out;
+}
 
+async function fetchUpstreamStream({ url, headers, body, config, clientSignal, knownSecrets }) {
+  const combinedController = new AbortController();
+  let timedOutType = null;
+
+  const onClientAbort = () => combinedController.abort();
+  if (clientSignal) {
+    if (clientSignal.aborted) {
+      throw new UpstreamGatewayError('CLIENT_CANCELLED', 'Client aborted stream.', { retryable: false });
+    }
+    clientSignal.addEventListener('abort', onClientAbort, { once: true });
+  }
+
+  const firstByteTimer = setTimeout(() => {
+    timedOutType = 'UPSTREAM_TIMEOUT';
+    combinedController.abort();
+  }, config.limits.upstreamFirstByteTimeoutMs);
+
+  const totalTimer = setTimeout(() => {
+    timedOutType = 'UPSTREAM_STREAM_TIMEOUT';
+    combinedController.abort();
+  }, config.limits.upstreamStreamTimeoutMs);
+
+  let response;
+  try {
+    response = await fetch(url, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(body),
+      signal: combinedController.signal,
+      redirect: 'manual',
+    });
     if (response.status >= 300 && response.status < 400) {
-      throw new UpstreamGatewayError('UPSTREAM_REDIRECT_BLOCKED', 'Upstream redirect blocked.', 502, false);
+      clearTimeout(firstByteTimer);
+      clearTimeout(totalTimer);
+      if (clientSignal) clientSignal.removeEventListener('abort', onClientAbort);
+      throw new UpstreamGatewayError('UPSTREAM_REDIRECT_BLOCKED', 'Upstream HTTP redirect rejected.', {
+        retryable: false,
+      });
     }
-    if (!response.ok) {
-      const errBody = await response.text();
-      throw mapUpstreamStatusError(response.status, errBody, knownSecrets);
-    }
-    if (!response.body) {
-      throw new UpstreamGatewayError('MALFORMED_RESPONSE', 'Empty stream from upstream provider.', 502, true);
-    }
+  } catch (err) {
+    if (err instanceof UpstreamGatewayError) throw err;
+    clearTimeout(firstByteTimer);
+    clearTimeout(totalTimer);
+    if (clientSignal) clientSignal.removeEventListener('abort', onClientAbort);
 
-    let inputTokens = null;
-    let outputTokens = null;
-    let totalTokens = null;
-    let finishReason = 'stop';
-    let emittedAnyDelta = false;
-    let geminiBlockReason = null;
+    if (clientSignal?.aborted) {
+      throw new UpstreamGatewayError('CLIENT_CANCELLED', 'Client aborted stream.', { retryable: false });
+    }
+    if (timedOutType) {
+      throw new UpstreamGatewayError(timedOutType, 'Upstream provider timed out before responding.', {
+        retryable: true,
+      });
+    }
+    if (err?.cause?.code === 'ERR_FETCH_REDIRECT' || String(err?.message).includes('redirect')) {
+      throw new UpstreamGatewayError('UPSTREAM_REDIRECT_BLOCKED', 'Upstream HTTP redirect rejected.', {
+        retryable: false,
+      });
+    }
+    throw new UpstreamGatewayError(
+      'UPSTREAM_NETWORK_ERROR',
+      sanitizeMessage(err?.message ?? 'Upstream connection failed.', knownSecrets),
+      { retryable: true },
+    );
+  }
 
-    for await (const frame of parseSseStream(response.body)) {
-      if (frame.data === '[DONE]') break;
+  clearTimeout(firstByteTimer);
+
+  if (!response.ok) {
+    clearTimeout(totalTimer);
+    if (clientSignal) clientSignal.removeEventListener('abort', onClientAbort);
+    const errBody = await response.text().catch(() => '');
+    throw mapHttpStatusToError(response.status, errBody, knownSecrets, response.headers);
+  }
+
+  if (!response.body) {
+    clearTimeout(totalTimer);
+    if (clientSignal) clientSignal.removeEventListener('abort', onClientAbort);
+    throw new UpstreamGatewayError('UPSTREAM_EMPTY_BODY', 'Upstream returned an empty stream body.', {
+      retryable: true,
+      headers: response.headers,
+    });
+  }
+
+  return {
+    response,
+    cleanup() {
+      clearTimeout(totalTimer);
+      if (clientSignal) clientSignal.removeEventListener('abort', onClientAbort);
+    },
+    getTimedOutType: () => timedOutType,
+    signal: combinedController.signal,
+  };
+}
+
+async function streamAnthropicChat({ cfg, modelId, messages, systemDirective, config, clientSignal, knownSecrets, onReady, onDelta }) {
+  const { systemPrompt, conversationMessages } = combineSystemDirective(messages, systemDirective);
+  const body = {
+    model: modelId,
+    max_tokens: 4096,
+    stream: true,
+    messages: conversationMessages.map((m) => ({
+      role: m.role === 'assistant' ? 'assistant' : 'user',
+      content: m.content,
+    })),
+  };
+  if (systemPrompt) {
+    body.system = systemPrompt;
+  }
+
+  const streamCtx = await fetchUpstreamStream({
+    url: `${cfg.baseUrl}/v1/messages`,
+    headers: {
+      'Content-Type': 'application/json',
+      'x-api-key': cfg.apiKey,
+      'anthropic-version': '2023-06-01',
+    },
+    body,
+    config,
+    clientSignal,
+    knownSecrets,
+  });
+
+  let inputTokens = null;
+  let outputTokens = null;
+  let finishReason = null;
+  let readyNotified = false;
+
+  const ensureReady = () => {
+    if (!readyNotified) {
+      readyNotified = true;
+      onReady?.(streamCtx.response.headers);
+    }
+  };
+
+  try {
+    for await (const frame of readSseFramesSafely(streamCtx, clientSignal, knownSecrets)) {
+      if (!frame.data || frame.data === '[DONE]') continue;
       let parsed;
       try {
         parsed = JSON.parse(frame.data);
@@ -270,132 +347,472 @@ export async function* streamUpstreamChat({
         continue;
       }
 
-      if (provider === 'anthropic') {
-        if (parsed?.type === 'error' || frame.event === 'error') {
-          const msg = sanitizeMessage(parsed?.error?.message ?? 'Upstream error.', knownSecrets);
-          throw new UpstreamGatewayError('UPSTREAM_STREAM_ERROR', msg, 502, true);
-        }
-        if (parsed?.type === 'message_start' && parsed?.message?.usage) {
-          const u = parsed.message.usage;
-          const baseIn = Number.isFinite(u.input_tokens) ? u.input_tokens : 0;
-          const cacheCreate = Number.isFinite(u.cache_creation_input_tokens) ? u.cache_creation_input_tokens : 0;
+      const type = parsed?.type ?? frame.event;
+      if (type === 'message_start') {
+        ensureReady();
+        const u = parsed?.message?.usage;
+        if (u) {
+          const base = Number.isFinite(u.input_tokens) ? u.input_tokens : 0;
+          const cacheCreate = Number.isFinite(u.cache_creation_input_tokens)
+            ? u.cache_creation_input_tokens
+            : 0;
           const cacheRead = Number.isFinite(u.cache_read_input_tokens) ? u.cache_read_input_tokens : 0;
-          if (Number.isFinite(u.input_tokens) || cacheCreate > 0 || cacheRead > 0) {
-            inputTokens = baseIn + cacheCreate + cacheRead;
-          }
-        } else if (parsed?.type === 'content_block_delta' && typeof parsed?.delta?.text === 'string') {
-          emittedAnyDelta = true;
-          yield { type: 'delta', text: parsed.delta.text };
-        } else if (parsed?.type === 'message_delta') {
-          if (typeof parsed?.delta?.stop_reason === 'string') {
-            finishReason = parsed.delta.stop_reason;
-          }
-          if (Number.isFinite(parsed?.usage?.output_tokens)) {
-            outputTokens = parsed.usage.output_tokens;
+          if (
+            Number.isFinite(u.input_tokens) ||
+            Number.isFinite(u.cache_creation_input_tokens) ||
+            Number.isFinite(u.cache_read_input_tokens)
+          ) {
+            inputTokens = base + cacheCreate + cacheRead;
           }
         }
-      } else if (provider === 'gemini') {
-        if (parsed?.error) {
-          const msg = sanitizeMessage(parsed.error.message ?? 'Upstream error.', knownSecrets);
-          throw new UpstreamGatewayError('UPSTREAM_STREAM_ERROR', msg, 502, true);
+      } else if (type === 'content_block_delta') {
+        const text = parsed?.delta?.text;
+        if (typeof text === 'string' && text.length > 0) {
+          ensureReady();
+          onDelta(text);
         }
-        if (typeof parsed?.promptFeedback?.blockReason === 'string' && parsed.promptFeedback.blockReason) {
-          geminiBlockReason = parsed.promptFeedback.blockReason;
-        }
-        const candidates = Array.isArray(parsed?.candidates) ? parsed.candidates : [];
-        const first = candidates[0];
-        const parts = Array.isArray(first?.content?.parts) ? first.content.parts : [];
-        for (const part of parts) {
-          if (typeof part?.text === 'string' && part.text.length > 0) {
-            emittedAnyDelta = true;
-            yield { type: 'delta', text: part.text };
-          }
-        }
-        if (typeof first?.finishReason === 'string') {
-          finishReason = first.finishReason.toLowerCase();
-          if ((finishReason === 'safety' || finishReason === 'recitation' || finishReason === 'prohibited_content') && !emittedAnyDelta) {
-            geminiBlockReason = first.finishReason;
-          }
-        }
-        if (parsed?.usageMetadata) {
-          if (Number.isFinite(parsed.usageMetadata.promptTokenCount)) {
-            inputTokens = parsed.usageMetadata.promptTokenCount;
-          }
-          if (Number.isFinite(parsed.usageMetadata.candidatesTokenCount)) {
-            outputTokens = parsed.usageMetadata.candidatesTokenCount;
-          }
-          if (Number.isFinite(parsed.usageMetadata.totalTokenCount)) {
-            totalTokens = parsed.usageMetadata.totalTokenCount;
-          }
-        }
-      } else if (provider === 'openai') {
-        if (parsed?.error) {
-          const msg = sanitizeMessage(parsed.error.message ?? 'Upstream error.', knownSecrets);
-          throw new UpstreamGatewayError('UPSTREAM_STREAM_ERROR', msg, 502, true);
-        }
-        const choice = Array.isArray(parsed?.choices) ? parsed.choices[0] : null;
-        if (typeof choice?.delta?.content === 'string' && choice.delta.content.length > 0) {
-          emittedAnyDelta = true;
-          yield { type: 'delta', text: choice.delta.content };
-        }
-        if (typeof choice?.finish_reason === 'string') {
-          finishReason = choice.finish_reason;
-        }
-        if (parsed?.usage) {
-          if (Number.isFinite(parsed.usage.prompt_tokens)) inputTokens = parsed.usage.prompt_tokens;
-          if (Number.isFinite(parsed.usage.completion_tokens)) outputTokens = parsed.usage.completion_tokens;
-          if (Number.isFinite(parsed.usage.total_tokens)) totalTokens = parsed.usage.total_tokens;
-        }
+      } else if (type === 'message_delta') {
+        if (parsed?.delta?.stop_reason) finishReason = parsed.delta.stop_reason;
+        const u = parsed?.usage;
+        if (typeof u?.output_tokens === 'number') outputTokens = u.output_tokens;
+      } else if (type === 'error') {
+        const msg = parsed?.error?.message ?? 'Anthropic streaming error.';
+        throw new UpstreamGatewayError('UPSTREAM_STREAM_ERROR', sanitizeMessage(msg, knownSecrets), {
+          retryable: true,
+          headers: streamCtx.response.headers,
+        });
       }
     }
 
-    if (provider === 'gemini' && !emittedAnyDelta && geminiBlockReason) {
-      throw new UpstreamGatewayError(
-        'UPSTREAM_CONTENT_BLOCKED',
-        `Response blocked by Gemini safety policy (${geminiBlockReason}).`,
-        502,
-        false,
-      );
+    if (clientSignal?.aborted) {
+      throw new UpstreamGatewayError('CLIENT_CANCELLED', 'Client aborted stream.', { retryable: false });
+    }
+    if (streamCtx.getTimedOutType()) {
+      throw new UpstreamGatewayError(streamCtx.getTimedOutType(), 'Upstream stream timed out.', {
+        retryable: true,
+      });
     }
 
-    if (totalTokens == null && (inputTokens != null || outputTokens != null)) {
-      totalTokens = (inputTokens ?? 0) + (outputTokens ?? 0);
-    }
-
-    if (inputTokens != null || outputTokens != null || totalTokens != null) {
-      yield {
-        type: 'usage',
-        usage: { inputTokens, outputTokens, totalTokens },
-      };
-    }
-
-    yield {
-      type: 'done',
-      finishReason,
+    ensureReady();
+    return {
+      finishReason: finishReason ?? 'stop',
+      headers: streamCtx.response.headers,
       usage:
-        inputTokens != null || outputTokens != null || totalTokens != null
-          ? { inputTokens, outputTokens, totalTokens }
+        inputTokens !== null || outputTokens !== null
+          ? {
+              inputTokens,
+              outputTokens,
+              totalTokens:
+                inputTokens !== null || outputTokens !== null
+                  ? (inputTokens ?? 0) + (outputTokens ?? 0)
+                  : null,
+            }
           : null,
     };
-  } catch (err) {
-    if (err instanceof UpstreamGatewayError) throw err;
-    if (controller.signal.aborted) {
-      if (controller.signal.reason instanceof UpstreamGatewayError) {
-        throw controller.signal.reason;
-      }
-      throw new UpstreamGatewayError('CLIENT_CANCELLED', 'Request cancelled.', 499, false);
-    }
-    throw new UpstreamGatewayError(
-      'UPSTREAM_NETWORK_ERROR',
-      sanitizeMessage(err?.message ?? 'Upstream network error.', knownSecrets),
-      502,
-      true,
-    );
   } finally {
-    clearTimeout(firstByteTimer);
-    clearTimeout(streamTimer);
-    if (abortSignal) {
-      abortSignal.removeEventListener('abort', onParentAbort);
+    streamCtx.cleanup();
+  }
+}
+
+async function streamGeminiChat({ cfg, modelId, messages, systemDirective, config, clientSignal, knownSecrets, onReady, onDelta }) {
+  const { systemPrompt, conversationMessages } = combineSystemDirective(messages, systemDirective);
+  const isGemma = modelId.toLowerCase().startsWith('gemma-');
+
+  const contents = conversationMessages.map((m) => ({
+    role: m.role === 'assistant' ? 'model' : 'user',
+    parts: [{ text: m.content }],
+  }));
+
+  if (systemPrompt && isGemma) {
+    const firstUserIdx = contents.findIndex((c) => c.role === 'user');
+    if (firstUserIdx !== -1) {
+      const firstText = contents[firstUserIdx].parts[0]?.text ?? '';
+      contents[firstUserIdx] = {
+        role: 'user',
+        parts: [{ text: `${systemPrompt}\n\n${firstText}` }],
+      };
+    } else {
+      contents.unshift({ role: 'user', parts: [{ text: systemPrompt }] });
     }
   }
+
+  const body = { contents };
+  if (systemPrompt && !isGemma) {
+    body.systemInstruction = { parts: [{ text: systemPrompt }] };
+  }
+
+  const url = `${cfg.baseUrl}/v1beta/models/${encodeURIComponent(modelId)}:streamGenerateContent?alt=sse`;
+  const streamCtx = await fetchUpstreamStream({
+    url,
+    headers: {
+      'Content-Type': 'application/json',
+      'x-goog-api-key': cfg.apiKey,
+    },
+    body,
+    config,
+    clientSignal,
+    knownSecrets,
+  });
+
+  let usage = null;
+  let finishReason = null;
+  let readyNotified = false;
+
+  const ensureReady = () => {
+    if (!readyNotified) {
+      readyNotified = true;
+      onReady?.(streamCtx.response.headers);
+    }
+  };
+
+  try {
+    for await (const frame of readSseFramesSafely(streamCtx, clientSignal, knownSecrets)) {
+      if (!frame.data || frame.data === '[DONE]') continue;
+      let parsed;
+      try {
+        parsed = JSON.parse(frame.data);
+      } catch {
+        continue;
+      }
+
+      if (parsed?.error) {
+        const status = Number.isInteger(parsed.error.code) ? parsed.error.code : null;
+        if (status === 429) {
+          throw new UpstreamGatewayError(
+            'UPSTREAM_RATE_LIMITED',
+            sanitizeMessage(parsed.error.message ?? 'Gemini rate limit exceeded.', knownSecrets),
+            { status: 429, retryable: true, headers: streamCtx.response.headers },
+          );
+        }
+        throw new UpstreamGatewayError(
+          'UPSTREAM_STREAM_ERROR',
+          sanitizeMessage(parsed.error.message ?? 'Gemini stream error.', knownSecrets),
+          { status, retryable: true, headers: streamCtx.response.headers },
+        );
+      }
+
+      const candidate = parsed?.candidates?.[0];
+      if (candidate?.finishReason) {
+        finishReason = candidate.finishReason;
+      }
+      if (candidate?.finishReason === 'SAFETY' && !candidate?.content?.parts?.length) {
+        throw new UpstreamGatewayError('UPSTREAM_CONTENT_BLOCKED', 'Response blocked by Gemini safety policy.', {
+          retryable: false,
+          headers: streamCtx.response.headers,
+        });
+      }
+
+      const parts = candidate?.content?.parts;
+      if (Array.isArray(parts)) {
+        for (const part of parts) {
+          if (typeof part?.text === 'string' && part.text.length > 0) {
+            ensureReady();
+            onDelta(part.text);
+          }
+        }
+      }
+
+      const um = parsed?.usageMetadata;
+      if (um) {
+        const inputTokens = typeof um.promptTokenCount === 'number' ? um.promptTokenCount : null;
+        const outputTokens = typeof um.candidatesTokenCount === 'number' ? um.candidatesTokenCount : null;
+        const totalTokens = typeof um.totalTokenCount === 'number' ? um.totalTokenCount : null;
+        if (inputTokens !== null || outputTokens !== null || totalTokens !== null) {
+          usage = { inputTokens, outputTokens, totalTokens };
+        }
+      }
+    }
+
+    if (clientSignal?.aborted) {
+      throw new UpstreamGatewayError('CLIENT_CANCELLED', 'Client aborted stream.', { retryable: false });
+    }
+    if (streamCtx.getTimedOutType()) {
+      throw new UpstreamGatewayError(streamCtx.getTimedOutType(), 'Upstream stream timed out.', {
+        retryable: true,
+      });
+    }
+
+    ensureReady();
+    return {
+      finishReason: finishReason ?? 'stop',
+      headers: streamCtx.response.headers,
+      usage,
+    };
+  } finally {
+    streamCtx.cleanup();
+  }
+}
+
+async function streamOpenAiCompatibleChat({
+  sourceId,
+  url,
+  extraHeaders = {},
+  apiKey,
+  modelId,
+  messages,
+  systemDirective,
+  includeStreamUsage = true,
+  config,
+  clientSignal,
+  knownSecrets,
+  onReady,
+  onDelta,
+}) {
+  const body = {
+    model: modelId,
+    stream: true,
+    messages: buildOpenAiMessages(messages, systemDirective),
+  };
+  if (includeStreamUsage) {
+    body.stream_options = { include_usage: true };
+  }
+
+  const streamCtx = await fetchUpstreamStream({
+    url,
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${apiKey}`,
+      ...extraHeaders,
+    },
+    body,
+    config,
+    clientSignal,
+    knownSecrets,
+  });
+
+  let usage = null;
+  let finishReason = null;
+  let readyNotified = false;
+
+  const ensureReady = () => {
+    if (!readyNotified) {
+      readyNotified = true;
+      onReady?.(streamCtx.response.headers);
+    }
+  };
+
+  try {
+    for await (const frame of readSseFramesSafely(streamCtx, clientSignal, knownSecrets)) {
+      if (!frame.data || frame.data === '[DONE]') continue;
+      let parsed;
+      try {
+        parsed = JSON.parse(frame.data);
+      } catch {
+        continue;
+      }
+
+      if (parsed?.error) {
+        const errCode = Number.isInteger(parsed.error.code) ? parsed.error.code : null;
+        const limitSource = parsed.error.metadata?.limit_source ?? null;
+        const msg = sanitizeMessage(parsed.error.message ?? `${sourceId} stream error.`, knownSecrets);
+        if (errCode === 402) {
+          throw new UpstreamGatewayError('UPSTREAM_BILLING_REQUIRED', msg, {
+            status: 402,
+            retryable: false,
+            headers: streamCtx.response.headers,
+            limitSource,
+          });
+        }
+        if (errCode === 429) {
+          throw new UpstreamGatewayError('UPSTREAM_RATE_LIMITED', msg, {
+            status: 429,
+            retryable: true,
+            headers: streamCtx.response.headers,
+            limitSource,
+          });
+        }
+        throw new UpstreamGatewayError('UPSTREAM_STREAM_ERROR', msg, {
+          status: errCode,
+          retryable: true,
+          headers: streamCtx.response.headers,
+          limitSource,
+        });
+      }
+
+      const choice = parsed?.choices?.[0];
+      if (choice?.finish_reason) {
+        finishReason = choice.finish_reason;
+      }
+      const deltaText = choice?.delta?.content;
+      if (typeof deltaText === 'string' && deltaText.length > 0) {
+        ensureReady();
+        onDelta(deltaText);
+      }
+
+      const rawUsage = parsed?.usage ?? parsed?.x_groq?.usage;
+      if (rawUsage) {
+        const inputTokens = typeof rawUsage.prompt_tokens === 'number' ? rawUsage.prompt_tokens : null;
+        const outputTokens =
+          typeof rawUsage.completion_tokens === 'number' ? rawUsage.completion_tokens : null;
+        const totalTokens = typeof rawUsage.total_tokens === 'number' ? rawUsage.total_tokens : null;
+        if (inputTokens !== null || outputTokens !== null || totalTokens !== null) {
+          usage = { inputTokens, outputTokens, totalTokens };
+        }
+      }
+    }
+
+    if (clientSignal?.aborted) {
+      throw new UpstreamGatewayError('CLIENT_CANCELLED', 'Client aborted stream.', { retryable: false });
+    }
+    if (streamCtx.getTimedOutType()) {
+      throw new UpstreamGatewayError(streamCtx.getTimedOutType(), 'Upstream stream timed out.', {
+        retryable: true,
+      });
+    }
+
+    ensureReady();
+    return {
+      finishReason: finishReason ?? 'stop',
+      headers: streamCtx.response.headers,
+      usage,
+    };
+  } finally {
+    streamCtx.cleanup();
+  }
+}
+
+export async function streamUpstreamChat({
+  candidate,
+  provider,
+  modelId,
+  messages,
+  systemDirective,
+  config,
+  clientSignal,
+  knownSecrets,
+  onReady,
+  onDelta,
+}) {
+  const effectiveCandidate = candidate ?? {
+    id: modelId,
+    upstreamModelId: modelId,
+    sourceId: provider,
+    provider,
+  };
+
+  // Revalidate immediately before every upstream dispatch (fail closed)
+  try {
+    assertDispatchEligible(effectiveCandidate, config, {
+      plugins: null,
+      fallbackModels: null,
+    });
+  } catch (err) {
+    if (err instanceof BillingGuardError) {
+      throw new UpstreamGatewayError(err.code, err.message, { status: err.status, retryable: false });
+    }
+    throw err;
+  }
+
+  const sourceId = effectiveCandidate.sourceId;
+  const upstreamModelId = effectiveCandidate.upstreamModelId ?? effectiveCandidate.id;
+
+  if (sourceId === 'anthropic') {
+    const cfg = config.upstream.anthropic;
+    return streamAnthropicChat({
+      cfg,
+      modelId: upstreamModelId,
+      messages,
+      systemDirective,
+      config,
+      clientSignal,
+      knownSecrets,
+      onReady,
+      onDelta,
+    });
+  }
+
+  if (sourceId === 'gemini') {
+    const cfg = config.upstream.gemini;
+    return streamGeminiChat({
+      cfg,
+      modelId: upstreamModelId,
+      messages,
+      systemDirective,
+      config,
+      clientSignal,
+      knownSecrets,
+      onReady,
+      onDelta,
+    });
+  }
+
+  if (sourceId === 'openai') {
+    const cfg = config.upstream.openai;
+    return streamOpenAiCompatibleChat({
+      sourceId,
+      url: `${cfg.baseUrl}/chat/completions`,
+      apiKey: cfg.apiKey,
+      modelId: upstreamModelId,
+      messages,
+      systemDirective,
+      includeStreamUsage: true,
+      config,
+      clientSignal,
+      knownSecrets,
+      onReady,
+      onDelta,
+    });
+  }
+
+  if (sourceId === 'openrouter') {
+    const cfg = config.upstream.openrouter;
+    return streamOpenAiCompatibleChat({
+      sourceId,
+      url: `${cfg.baseUrl}/chat/completions`,
+      extraHeaders: {
+        'HTTP-Referer': cfg.appUrl ?? 'https://sypherlabs.local',
+        'X-Title': cfg.appTitle ?? 'Sypher Labs',
+      },
+      apiKey: cfg.apiKey,
+      modelId: upstreamModelId,
+      messages,
+      systemDirective,
+      includeStreamUsage: true,
+      config,
+      clientSignal,
+      knownSecrets,
+      onReady,
+      onDelta,
+    });
+  }
+
+  if (sourceId === 'groq') {
+    const cfg = config.upstream.groq;
+    return streamOpenAiCompatibleChat({
+      sourceId,
+      url: `${cfg.baseUrl}/chat/completions`,
+      apiKey: cfg.apiKey,
+      modelId: upstreamModelId,
+      messages,
+      systemDirective,
+      includeStreamUsage: true,
+      config,
+      clientSignal,
+      knownSecrets,
+      onReady,
+      onDelta,
+    });
+  }
+
+  if (sourceId === 'cloudflare') {
+    const cfg = config.upstream.cloudflare;
+    return streamOpenAiCompatibleChat({
+      sourceId,
+      url: `${cfg.baseUrl}/accounts/${encodeURIComponent(cfg.accountId)}/ai/v1/chat/completions`,
+      apiKey: cfg.apiToken,
+      modelId: upstreamModelId,
+      messages,
+      systemDirective,
+      includeStreamUsage: false,
+      config,
+      clientSignal,
+      knownSecrets,
+      onReady,
+      onDelta,
+    });
+  }
+
+  throw new UpstreamGatewayError('UNKNOWN_PROVIDER', `Unsupported provider '${sourceId}'.`, {
+    retryable: false,
+  });
 }

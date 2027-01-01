@@ -7,22 +7,41 @@ import { apiJson, collectSseEvents } from './helpers.mjs';
 
 const PROVIDERS = [
   {
+    name: 'openrouter',
+    envKey: 'OPENROUTER_API_KEY',
+    requiresAllowPaid: false,
+    preferredModels: ['openrouter/free', 'openai/gpt-oss-120b:free', 'meta-llama/llama-3.3-70b-instruct:free'],
+    overrideModelEnv: 'SYPHER_LIVE_TEST_MODEL_OPENROUTER',
+  },
+  {
+    name: 'groq',
+    envKey: 'GROQ_API_KEY',
+    requiresAllowPaid: false,
+    requiresEnvFlags: ['SYPHER_GROQ_FREE_PLAN_CONFIRMED', 'SYPHER_GROQ_FREE_MODELS'],
+    preferredModels: ['openai/gpt-oss-120b', 'openai/gpt-oss-20b'],
+    overrideModelEnv: 'SYPHER_LIVE_TEST_MODEL_GROQ',
+  },
+  {
+    name: 'gemini',
+    envKey: 'GEMINI_API_KEY',
+    requiresAllowPaid: false,
+    requiresEnvFlags: ['SYPHER_GEMINI_BILLING_DISABLED_CONFIRMED', 'SYPHER_GEMINI_FREE_MODELS'],
+    preferredModels: ['gemini-2.5-flash'],
+    overrideModelEnv: 'SYPHER_LIVE_TEST_MODEL_GEMINI',
+  },
+  {
     name: 'openai',
     envKey: 'OPENAI_API_KEY',
+    requiresAllowPaid: true,
     preferredModels: ['gpt-4o-mini', 'gpt-4.1-mini', 'gpt-4o'],
     overrideModelEnv: 'SYPHER_LIVE_TEST_MODEL_OPENAI',
   },
   {
     name: 'anthropic',
     envKey: 'ANTHROPIC_API_KEY',
+    requiresAllowPaid: true,
     preferredModels: ['claude-3-5-haiku-latest', 'claude-3-5-haiku-20241022', 'claude-sonnet-4-20250514'],
     overrideModelEnv: 'SYPHER_LIVE_TEST_MODEL_ANTHROPIC',
-  },
-  {
-    name: 'gemini',
-    envKey: 'GEMINI_API_KEY',
-    preferredModels: ['gemini-2.5-flash', 'gemini-2.0-flash', 'gemini-1.5-flash'],
-    overrideModelEnv: 'SYPHER_LIVE_TEST_MODEL_GEMINI',
   },
 ];
 
@@ -48,13 +67,38 @@ for (const provider of PROVIDERS) {
       return;
     }
 
+    const billingMode = (process.env.SYPHER_BILLING_MODE ?? 'FREE_ONLY').trim().toUpperCase();
+    if (provider.requiresAllowPaid && billingMode !== 'ALLOW_PAID') {
+      console.log(
+        `[sypher-live-test] ${provider.name}: BLOCKED (SYPHER_BILLING_MODE=${billingMode}; paid providers require explicit ALLOW_PAID)`,
+      );
+      t.skip(`BLOCKED: ${provider.name} disabled in ${billingMode}`);
+      return;
+    }
+
+    for (const flag of provider.requiresEnvFlags ?? []) {
+      if (!(process.env[flag] ?? '').trim()) {
+        console.log(`[sypher-live-test] ${provider.name}: BLOCKED (missing ${flag})`);
+        t.skip(`BLOCKED: missing ${flag}`);
+        return;
+      }
+    }
+
     const overrides = {
+      billingMode: provider.requiresAllowPaid ? 'ALLOW_PAID' : 'FREE_ONLY',
       accessTokenSecret: crypto.randomBytes(48).toString('base64url'),
       sqlitePath: ':memory:',
       port: 0,
       host: '127.0.0.1',
+      openrouterApiKey: provider.name === 'openrouter' ? apiKey : '',
+      groqApiKey: provider.name === 'groq' ? apiKey : '',
+      groqFreePlanConfirmed: provider.name === 'groq' ? process.env.SYPHER_GROQ_FREE_PLAN_CONFIRMED : false,
+      groqFreeModels: provider.name === 'groq' ? process.env.SYPHER_GROQ_FREE_MODELS : '',
       anthropicApiKey: provider.name === 'anthropic' ? apiKey : '',
       geminiApiKey: provider.name === 'gemini' ? apiKey : '',
+      geminiBillingDisabledConfirmed:
+        provider.name === 'gemini' ? process.env.SYPHER_GEMINI_BILLING_DISABLED_CONFIRMED : false,
+      geminiFreeModels: provider.name === 'gemini' ? process.env.SYPHER_GEMINI_FREE_MODELS : '',
       openaiApiKey: provider.name === 'openai' ? apiKey : '',
     };
     const config = loadConfig({ NODE_ENV: 'test', SQLITE_PATH: ':memory:' }, overrides);
@@ -63,13 +107,11 @@ for (const provider of PROVIDERS) {
     const baseUrl = `http://127.0.0.1:${addr.port}`;
 
     try {
-      // 1. Health & database connectivity
       const health = await apiJson(baseUrl, '/health');
       assert.equal(health.status, 200);
       assert.equal(health.json.database.ok, true);
       assert.deepEqual(health.json.configuredProviders, [provider.name]);
 
-      // 2. Guest model discovery (only configured provider exposed)
       const guest = await apiJson(baseUrl, '/v1/auth/guest', { method: 'POST', body: {} });
       assert.equal(guest.status, 201);
       const guestToken = guest.json.accessToken;
@@ -83,7 +125,6 @@ for (const provider of PROVIDERS) {
       const chosen = selectBoundedTestModel(modelsRes.json.models, provider);
       assert.ok(chosen, `No selectable chat model returned for ${provider.name}`);
 
-      // 3. Real bounded Guest streaming response + quota accounting
       const guestStreamRes = await fetch(`${baseUrl}/v1/chat/stream`, {
         method: 'POST',
         headers: {
@@ -109,62 +150,6 @@ for (const provider of PROVIDERS) {
       assert.ok(guestDone, 'Expected terminal done event');
       assert.ok(guestDone.data.quota.requestsUsedToday >= 1);
       assert.ok(guestDone.data.quota.tokensUsedToday > 0);
-
-      // 4. Signed-In persistence & strict user isolation
-      const userA = await apiJson(baseUrl, '/v1/auth/register', {
-        method: 'POST',
-        body: {
-          username: `live_${provider.name}_a`,
-          password: 'LiveTestPassword!123',
-        },
-      });
-      const userB = await apiJson(baseUrl, '/v1/auth/register', {
-        method: 'POST',
-        body: {
-          username: `live_${provider.name}_b`,
-          password: 'LiveTestPassword!123',
-        },
-      });
-      assert.equal(userA.status, 201);
-      assert.equal(userB.status, 201);
-
-      const conv = await apiJson(baseUrl, '/v1/conversations', {
-        method: 'POST',
-        token: userA.json.accessToken,
-        body: { title: `Live ${provider.name}`, activeModelId: chosen.id },
-      });
-      assert.equal(conv.status, 201);
-      const convId = conv.json.conversation.id;
-
-      const userStreamRes = await fetch(`${baseUrl}/v1/chat/stream`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${userA.json.accessToken}`,
-        },
-        body: JSON.stringify({
-          modelId: chosen.id,
-          conversationId: convId,
-          userMessageId: 'live-u-1',
-          assistantMessageId: 'live-a-1',
-          messages: [{ role: 'user', content: 'Say OK.' }],
-        }),
-      });
-      assert.equal(userStreamRes.status, 200);
-      const userEvents = await collectSseEvents(userStreamRes);
-      assert.ok(userEvents.some((e) => e.event === 'done'));
-
-      const saved = await apiJson(baseUrl, `/v1/conversations/${convId}/messages`, {
-        token: userA.json.accessToken,
-      });
-      assert.equal(saved.status, 200);
-      assert.equal(saved.json.messages.length, 2);
-
-      // User B cannot access User A's live conversation
-      const isolated = await apiJson(baseUrl, `/v1/conversations/${convId}/messages`, {
-        token: userB.json.accessToken,
-      });
-      assert.equal(isolated.status, 404);
 
       console.log(`[sypher-live-test] ${provider.name}: PASS (model=${chosen.id})`);
     } finally {

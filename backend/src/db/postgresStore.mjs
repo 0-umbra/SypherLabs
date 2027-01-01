@@ -3,11 +3,13 @@ import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { mapSourceCooldownRow, mergeSourceCooldownState } from '../upstream/sourceCooldownRegistry.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const MIGRATION_001_PATH = path.resolve(__dirname, '../../migrations/001_initial_postgres.sql');
 const MIGRATION_002_PATH = path.resolve(__dirname, '../../migrations/002_guest_abuse_controls_postgres.sql');
 const MIGRATION_003_PATH = path.resolve(__dirname, '../../migrations/003_token_reservations_postgres.sql');
+const MIGRATION_004_PATH = path.resolve(__dirname, '../../migrations/004_free_routing_and_cooldowns_postgres.sql');
 
 function isPrivateOrInternalPostgresHost(hostname) {
   const host = hostname.toLowerCase();
@@ -151,6 +153,15 @@ export class PostgresStore {
       await client.query(
         `INSERT INTO schema_migrations (version, name, applied_at)
          VALUES (3, '003_token_reservations_postgres', $1)
+         ON CONFLICT (version) DO NOTHING`,
+        [Date.now()],
+      );
+
+      const sql004 = fs.readFileSync(MIGRATION_004_PATH, 'utf8');
+      await client.query(sql004);
+      await client.query(
+        `INSERT INTO schema_migrations (version, name, applied_at)
+         VALUES (4, '004_free_routing_and_cooldowns_postgres', $1)
          ON CONFLICT (version) DO NOTHING`,
         [Date.now()],
       );
@@ -636,14 +647,19 @@ export class PostgresStore {
         await client.query(
           `INSERT INTO messages (
              id, conversation_id, user_id, client_message_id, seq, role, content, status, status_label,
-             model_id, provider_id, error_detail, retryable, input_tokens, output_tokens, total_tokens, created_at
-           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
+             model_id, provider_id, source_id, billing_tier, error_detail, retryable, input_tokens, output_tokens, total_tokens, created_at
+           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
            ON CONFLICT(conversation_id, client_message_id) DO UPDATE SET
              content = EXCLUDED.content,
              status = EXCLUDED.status,
              status_label = EXCLUDED.status_label,
              model_id = EXCLUDED.model_id,
              provider_id = EXCLUDED.provider_id,
+             source_id = COALESCE(EXCLUDED.source_id, messages.source_id),
+             billing_tier = CASE
+               WHEN EXCLUDED.billing_tier = 'UNKNOWN' THEN messages.billing_tier
+               ELSE EXCLUDED.billing_tier
+             END,
              error_detail = EXCLUDED.error_detail,
              retryable = EXCLUDED.retryable,
              input_tokens = EXCLUDED.input_tokens,
@@ -661,6 +677,8 @@ export class PostgresStore {
             msg.statusLabel,
             msg.modelId,
             msg.providerId,
+            msg.sourceId ?? null,
+            msg.billingTier ?? 'UNKNOWN',
             msg.errorDetail,
             Boolean(msg.retryable),
             msg.inputTokens,
@@ -720,8 +738,8 @@ export class PostgresStore {
         await client.query(
           `INSERT INTO messages (
              id, conversation_id, user_id, client_message_id, seq, role, content, status, status_label,
-             model_id, provider_id, error_detail, retryable, input_tokens, output_tokens, total_tokens, created_at
-           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
+             model_id, provider_id, source_id, billing_tier, error_detail, retryable, input_tokens, output_tokens, total_tokens, created_at
+           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
            ON CONFLICT(conversation_id, client_message_id) DO NOTHING`,
           [
             crypto.randomUUID(),
@@ -735,6 +753,8 @@ export class PostgresStore {
             msg.statusLabel,
             msg.modelId,
             msg.providerId,
+            msg.sourceId ?? null,
+            msg.billingTier ?? 'UNKNOWN',
             msg.errorDetail,
             Boolean(msg.retryable),
             msg.inputTokens,
@@ -790,6 +810,10 @@ export class PostgresStore {
       actualTokens: row.actual_tokens != null ? Number(row.actual_tokens) : null,
       status: row.status,
       outcomeReason: row.outcome_reason ?? null,
+      sourceId: row.source_id ?? null,
+      resolvedModelId: row.resolved_model_id ?? null,
+      billingTier: row.billing_tier ?? 'UNKNOWN',
+      billingMode: row.billing_mode ?? 'UNKNOWN',
       createdAt: Number(row.created_at),
       finalizedAt: row.finalized_at != null ? Number(row.finalized_at) : null,
     };
@@ -805,6 +829,10 @@ export class PostgresStore {
     secondaryRequestLimit = null,
     secondaryTokenLimit = null,
     reservedTokens = 0,
+    sourceId = null,
+    resolvedModelId = null,
+    billingTier = 'UNKNOWN',
+    billingMode = 'UNKNOWN',
     now = Date.now(),
   }) {
     const safeReserve = Math.max(0, Math.trunc(reservedTokens));
@@ -898,14 +926,18 @@ export class PostgresStore {
 
       await client.query(
         `INSERT INTO quota_reservations
-           (id, primary_subject_key, secondary_subject_key, day_utc, reserved_requests, reserved_tokens, actual_tokens, status, outcome_reason, created_at, finalized_at)
-         VALUES ($1, $2, $3, $4, 1, $5, NULL, 'RESERVED', NULL, $6, NULL)`,
+           (id, primary_subject_key, secondary_subject_key, day_utc, reserved_requests, reserved_tokens, actual_tokens, status, outcome_reason, source_id, resolved_model_id, billing_tier, billing_mode, created_at, finalized_at)
+         VALUES ($1, $2, $3, $4, 1, $5, NULL, 'RESERVED', NULL, $6, $7, $8, $9, $10, NULL)`,
         [
           reservationId,
           primarySubjectKey,
           secondarySubjectKey && secondarySubjectKey !== primarySubjectKey ? secondarySubjectKey : null,
           dayUtc,
           safeReserve,
+          sourceId ?? null,
+          resolvedModelId ?? null,
+          billingTier ?? 'UNKNOWN',
+          billingMode ?? 'UNKNOWN',
           now,
         ],
       );
@@ -926,6 +958,9 @@ export class PostgresStore {
     actualTokens = 0,
     outcomeReason = 'COMPLETED',
     refundRequest = false,
+    sourceId = null,
+    resolvedModelId = null,
+    billingTier = null,
     now = Date.now(),
   }) {
     return this.withTransaction(async (client) => {
@@ -990,9 +1025,24 @@ export class PostgresStore {
 
       await client.query(
         `UPDATE quota_reservations
-         SET status = $1, actual_tokens = $2, outcome_reason = $3, finalized_at = $4
-         WHERE id = $5 AND status = 'RESERVED'`,
-        [nextStatus, committedTok, outcomeReason, now, reservationId],
+         SET status = $1,
+             actual_tokens = $2,
+             outcome_reason = $3,
+             source_id = COALESCE($4, source_id),
+             resolved_model_id = COALESCE($5, resolved_model_id),
+             billing_tier = COALESCE($6, billing_tier),
+             finalized_at = $7
+         WHERE id = $8 AND status = 'RESERVED'`,
+        [
+          nextStatus,
+          committedTok,
+          outcomeReason,
+          sourceId ?? null,
+          resolvedModelId ?? null,
+          billingTier ?? null,
+          now,
+          reservationId,
+        ],
       );
 
       return {
@@ -1133,6 +1183,95 @@ export class PostgresStore {
     });
   }
 
+  async getAllSourceCooldowns({ now = Date.now() } = {}) {
+    const pool = await this.ensurePool();
+    const res = await pool.query(`SELECT * FROM upstream_source_state`);
+    return res.rows.map(mapSourceCooldownRow);
+  }
+
+  async upsertSourceCooldown({
+    scopeKey,
+    sourceId,
+    modelId = null,
+    availabilityState,
+    cooldownUntilEpochMs = null,
+    cooldownReason = null,
+    dailyRequestsRemaining = null,
+    dailyWindowDayUtc = null,
+    billingBlocked = false,
+    lastHttpStatus = null,
+    updatedAt = Date.now(),
+    expectedPrevState = null,
+    ifUpdatedAtLte = null,
+  }) {
+    return this.withTransaction(async (client) => {
+      const existingRes = await client.query(
+        `SELECT * FROM upstream_source_state WHERE scope_key = $1 FOR UPDATE`,
+        [scopeKey],
+      );
+      const existingMapped = existingRes.rows[0] ? mapSourceCooldownRow(existingRes.rows[0]) : null;
+
+      const { skipWrite, row } = mergeSourceCooldownState(existingMapped, {
+        scopeKey,
+        sourceId,
+        modelId,
+        availabilityState,
+        cooldownUntilEpochMs,
+        cooldownReason,
+        dailyRequestsRemaining,
+        dailyWindowDayUtc,
+        billingBlocked,
+        lastHttpStatus,
+        updatedAt,
+        expectedPrevState,
+        ifUpdatedAtLte,
+      });
+
+      if (skipWrite || !row) {
+        return row;
+      }
+
+      await client.query(
+        `INSERT INTO upstream_source_state (
+           scope_key, source_id, model_id, availability_state, cooldown_until_epoch_ms,
+           cooldown_reason, daily_requests_remaining, daily_window_day_utc, billing_blocked,
+           last_http_status, updated_at
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+         ON CONFLICT(scope_key) DO UPDATE SET
+           source_id = EXCLUDED.source_id,
+           model_id = EXCLUDED.model_id,
+           availability_state = EXCLUDED.availability_state,
+           cooldown_until_epoch_ms = EXCLUDED.cooldown_until_epoch_ms,
+           cooldown_reason = EXCLUDED.cooldown_reason,
+           daily_requests_remaining = EXCLUDED.daily_requests_remaining,
+           daily_window_day_utc = EXCLUDED.daily_window_day_utc,
+           billing_blocked = EXCLUDED.billing_blocked,
+           last_http_status = EXCLUDED.last_http_status,
+           updated_at = EXCLUDED.updated_at`,
+        [
+          row.scopeKey,
+          row.sourceId,
+          row.modelId ?? null,
+          row.availabilityState,
+          row.cooldownUntilEpochMs ?? null,
+          row.cooldownReason ?? null,
+          row.dailyRequestsRemaining ?? null,
+          row.dailyWindowDayUtc ?? null,
+          Boolean(row.billingBlocked),
+          row.lastHttpStatus ?? null,
+          row.updatedAt,
+        ],
+      );
+
+      return row;
+    });
+  }
+
+  async clearSourceCooldown({ scopeKey }) {
+    const pool = await this.ensurePool();
+    await pool.query(`DELETE FROM upstream_source_state WHERE scope_key = $1`, [scopeKey]);
+  }
+
   async close() {
     if (this.pool) {
       await this.pool.end();
@@ -1167,6 +1306,8 @@ function mapMessageRow(row) {
     statusLabel: row.status_label,
     modelId: row.model_id ?? null,
     providerId: row.provider_id ?? null,
+    sourceId: row.source_id ?? null,
+    billingTier: row.billing_tier ?? 'UNKNOWN',
     errorDetail: row.error_detail ?? null,
     retryable: Boolean(row.retryable),
     inputTokens: row.input_tokens != null ? Number(row.input_tokens) : null,
