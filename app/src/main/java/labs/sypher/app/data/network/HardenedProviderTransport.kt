@@ -63,7 +63,7 @@ internal class HardenedProviderTransport(
         if (profile.kind == ProviderKind.LOCAL_INFERENCE) {
             return EndpointPrep.Blocked(
                 GatewayFailure.UnsupportedProvider(
-                    "On-device local:// inference is scheduled for a future release and cannot execute network probes.",
+                    "On-device local:// inference runs directly via MediaPipe Tasks GenAI and bypasses HTTP transport.",
                 ),
             )
         }

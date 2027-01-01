@@ -285,7 +285,7 @@ enum class ProviderKind(
     LOCAL_INFERENCE(
         displayName = "On-Device Runtime",
         shortLabel = "On-Device",
-        description = "Optional local model execution on device hardware (Planned).",
+        description = "Private offline model execution on device hardware via MediaPipe Tasks GenAI (.task).",
         defaultEndpointExample = "local://on-device",
     ),
 }

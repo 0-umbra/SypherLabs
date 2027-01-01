@@ -3,6 +3,8 @@ package labs.sypher.app.ui.navigation
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -443,9 +445,17 @@ private fun SypherNavHost(
                         credentialVault = container.credentialVault,
                         preferencesRepository = container.preferencesRepository,
                         oauthCoordinator = container.pollinationsOAuthCoordinator,
+                        localModelRepository = container.localModelRepository,
                     )
                 },
             )
+            val localFilePicker = rememberLauncherForActivityResult(
+                contract = ActivityResultContracts.OpenDocument(),
+            ) { uri ->
+                if (uri != null) {
+                    viewModel.importLocalTaskUri(uri)
+                }
+            }
             val uiState by viewModel.uiState.collectAsStateWithLifecycle()
             ConnectionsScreen(
                 uiState = uiState,
@@ -474,6 +484,18 @@ private fun SypherNavHost(
                 },
                 onCancelOAuth = viewModel::cancelOAuth,
                 onDismissOAuthNotice = viewModel::dismissOAuthState,
+                onDownloadLocalModel = viewModel::downloadCuratedLocalModel,
+                onCancelLocalDownload = viewModel::cancelLocalDownload,
+                onImportLocalTask = {
+                    localFilePicker.launch(arrayOf("application/octet-stream", "*/*"))
+                },
+                onDeleteLocalModel = viewModel::deleteInstalledLocalModel,
+                onSelectLocalRuntimeBackend = viewModel::setLocalRuntimeBackend,
+                onUseLocalModelInChat = { modelId ->
+                    viewModel.useInstalledLocalModelInChat(modelId) {
+                        onNavigate(SypherDestination.Chat)
+                    }
+                },
             )
         }
 
@@ -487,6 +509,7 @@ private fun SypherNavHost(
                         credentialVault = container.credentialVault,
                         resetWorkspaceAction = container::resetAllWorkspaceData,
                         sypherCloudRepository = container.sypherCloudRepository,
+                        localModelRepository = container.localModelRepository,
                     )
                 },
             )
@@ -506,6 +529,7 @@ private fun SypherNavHost(
                 onDismissStatusNotice = viewModel::clearStatusNotice,
                 onOpenAccountAccess = { onOpenAccountModal(false) },
                 onSelectDefaultBillingMode = viewModel::setDefaultBillingMode,
+                onSelectLocalRuntimeBackend = viewModel::setLocalRuntimeBackend,
             )
         }
     }

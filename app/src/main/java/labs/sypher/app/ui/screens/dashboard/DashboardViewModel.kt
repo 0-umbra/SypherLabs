@@ -63,6 +63,12 @@ class DashboardViewModel(
             phase = "v0.5.0",
             title = "Sypher Cloud & Account Persistence",
             summary = "Managed server-side AI gateway, session auth (Guest & Signed-In), cross-device saved chats, and BYOK coexistence.",
+            statusLabel = "Done",
+        ),
+        RoadmapMilestone(
+            phase = "v0.5.0+",
+            title = "On-Device Local AI (MediaPipe Tasks GenAI)",
+            summary = "Offline .task model catalog, verified SHA-256 resumable downloads, custom .task import, and CPU/GPU on-device streaming.",
             statusLabel = "Active",
         ),
     )

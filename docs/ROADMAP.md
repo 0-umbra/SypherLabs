@@ -52,8 +52,22 @@ Sypher Labs is built incrementally around real, verified capabilities rather tha
 
 ---
 
-## Phase 6 — Agent Execution, Workflows & Optional On-Device Inference *(Planned)*
+## Phase 6 — Agent Execution & Workflows *(Planned)*
 
 - [ ] **Agent Execution Engine:** Multi-step workflow pipelines executing saved `AgentBlueprint` definitions
 - [ ] **Tool Calling & Confirmation:** User-approved tool invocations with audit logs
-- [ ] **Optional On-Device Inference:** Pluggable `local://` runtime supporting local models with offline execution controls
+
+---
+
+## Phase 7 — Free AI Provider Presets, Billing Guard & OAuth Device Flow *(Completed)*
+
+- [x] **Free-Only Billing Policy (`FreeBillingPolicy`):** Strict enforcement across BYOK discovery, probes, and chat dispatch preventing surprise paid usage in `FREE_ONLY` mode
+- [x] **Zero-Cost Presets & Pollinations RFC 8628 Device Flow:** Keystore-sealed OAuth PKCE/Device Flow integration and verified free provider presets (`OpenRouter Free`, `Groq`, `Google Gemini Free`, `Ollama Loopback`, `Pollinations BYOP`)
+
+---
+
+## Phase 8 — On-Device Local AI Inference (`MediaPipe Tasks GenAI`) *(Completed)*
+
+- [x] **Real Offline `.task` Execution (`LocalInferenceGateway` + `MediaPipeLocalInferenceEngine`):** Resident single-model `LlmInference` with `Mutex` concurrency serialization, per-turn `LlmInferenceSession`, context-window prompt trimming (`CHAT_ML`/`GEMMA`/`LLAMA3`/`RAW`), cooperative cancellation, UTF-8 full-text reconciliation, `onTrimMemory` cleanup, and `AUTO`/`CPU`/`GPU` delegate routing with automatic CPU fallback
+- [x] **Verified Catalog & Custom `.task` Import (`DefaultLocalModelRepository` + `LocalModelDownloader`):** Curated Apache-2.0 `.task` catalog (`SmolLM 135M`, `Qwen 2.5 0.5B`, `Qwen 2.5 1.5B`) with HTTPS-only SSRF-guarded `Range` resumption, `StatFs` storage checks, exact SHA-256 verification, and Android `OpenDocument` `.task` import
+- [x] **End-to-End Integration & UI Controls:** Non-destructive `v6 -> v7` `WorkspaceDataMigrator`, automatic `LOCAL_INFERENCE` connection synchronization, **Connections** download/import/runtime controls, **Discover** `On-Device` filtering, and **Settings** accelerator settings

@@ -12,4 +12,11 @@ class SypherApplication : Application() {
         super.onCreate()
         container = DefaultAppContainer(this)
     }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (::container.isInitialized) {
+            container.onTrimMemory(level)
+        }
+    }
 }

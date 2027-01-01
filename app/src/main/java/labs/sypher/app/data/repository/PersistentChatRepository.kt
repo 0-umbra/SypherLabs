@@ -557,7 +557,9 @@ class PersistentChatRepository(
                         }
                         is GatewayStreamEvent.Completed -> {
                             event.usage?.let { latestUsage = mergeUsage(latestUsage, it) }
-                            val finalContent = buffer.toString()
+                            val finalContent = event.finalText
+                                ?.takeIf { it.isNotEmpty() && it.length <= maxAssistantBufferChars }
+                                ?: buffer.toString()
                             val resolvedBillingTier = if (event.billingTier != BillingTier.UNKNOWN) {
                                 event.billingTier
                             } else {

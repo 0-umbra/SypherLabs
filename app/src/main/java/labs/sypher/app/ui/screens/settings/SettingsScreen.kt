@@ -40,6 +40,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import labs.sypher.app.domain.model.BillingMode
 import labs.sypher.app.domain.model.CloudAuthState
+import labs.sypher.app.domain.model.CuratedLocalModels
+import labs.sypher.app.domain.model.LocalRuntimeBackend
 import labs.sypher.app.domain.model.ThemeMode
 import labs.sypher.app.ui.components.NoticeBanner
 import labs.sypher.app.ui.components.OutlinedMonoButton
@@ -67,6 +69,7 @@ fun SettingsScreen(
     modifier: Modifier = Modifier,
     onOpenAccountAccess: () -> Unit = {},
     onSelectDefaultBillingMode: (BillingMode) -> Unit = {},
+    onSelectLocalRuntimeBackend: (LocalRuntimeBackend) -> Unit = {},
 ) {
     val tokens = LocalSypherTokens.current
     val spacing = LocalSypherSpacing.current
@@ -141,6 +144,88 @@ fun SettingsScreen(
                         icon = Icons.Outlined.AccountCircle,
                         modifier = Modifier.fillMaxWidth(),
                     )
+                }
+            }
+        }
+
+        if (uiState.hasLocalModelRuntime) {
+            item {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    SectionHeader(
+                        title = "On-Device Runtime",
+                        trailing = "${uiState.localModelCount} .task",
+                    )
+                    SypherCard {
+                        InfoRow(
+                            label = "Installed Bundles",
+                            value = "${uiState.localModelCount} (${CuratedLocalModels.formatByteCount(uiState.localModelsDiskBytes)})",
+                            mono = true,
+                        )
+                        HorizontalDivider(
+                            modifier = Modifier.padding(vertical = 10.dp),
+                            thickness = 1.dp,
+                            color = tokens.hairline,
+                        )
+                        Text(
+                            text = "Execution Accelerator",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = tokens.primaryText,
+                        )
+                        Spacer(modifier = Modifier.height(6.dp))
+                        LocalRuntimeBackend.entries.forEachIndexed { idx, backend ->
+                            val selected = uiState.localRuntimeBackend == backend
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .selectable(
+                                        selected = selected,
+                                        role = Role.RadioButton,
+                                        onClick = { onSelectLocalRuntimeBackend(backend) },
+                                    )
+                                    .padding(vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(20.dp)
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .background(if (selected) tokens.invertedBg else tokens.insetSurface)
+                                        .border(
+                                            width = 1.dp,
+                                            color = if (selected) tokens.invertedBg else tokens.hairline,
+                                            shape = RoundedCornerShape(999.dp),
+                                        ),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    if (selected) {
+                                        Icon(
+                                            imageVector = Icons.Outlined.Check,
+                                            contentDescription = null,
+                                            tint = tokens.invertedFg,
+                                            modifier = Modifier.size(12.dp),
+                                        )
+                                    }
+                                }
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = backend.label,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = tokens.primaryText,
+                                    )
+                                    Text(
+                                        text = backend.description,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = tokens.secondaryText,
+                                    )
+                                }
+                            }
+                            if (idx < LocalRuntimeBackend.entries.lastIndex) {
+                                HorizontalDivider(thickness = 1.dp, color = tokens.hairline)
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -378,15 +463,13 @@ fun SettingsScreen(
             containerColor = tokens.cardSurface,
             titleContentColor = tokens.primaryText,
             textContentColor = tokens.secondaryText,
-            title = { Text("Sypher Labs v${uiState.appVersionName} · Phase 5") },
+            title = { Text("Sypher Labs v${uiState.appVersionName} · Phase 8") },
             text = {
                 Text(
-                    "Sypher Labs provides Sypher Cloud — a managed server-side AI gateway with Guest " +
-                        "Mode (temporary session-scoped chats) and Signed-In accounts (user-isolated saved " +
-                        "conversations, cross-device sync, rename/delete, and safe guest-to-account transfer), " +
-                        "while keeping native BYOK Claude, Gemini, and OpenAI-compatible gateways fully operational.\n\n" +
-                        "Provider keys remain strictly server-side; the Android app stores short-lived access " +
-                        "and refresh credentials sealed inside Android Keystore.",
+                    "Sypher Labs provides private on-device local AI execution via MediaPipe Tasks GenAI " +
+                        "(.task catalog downloads with SHA-256 verification and custom .task bundle import), " +
+                        "Sypher Cloud managed sessions (Guest and Signed-In cross-device sync), and native BYOK " +
+                        "Claude, Gemini, and OpenAI-compatible gateways with Keystore AES-256 sealing.",
                 )
             },
             confirmButton = {

@@ -9,6 +9,7 @@ import androidx.lifecycle.ViewModelProvider
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import labs.sypher.app.data.cloud.CloudSessionVault
 import labs.sypher.app.data.cloud.DataStoreCloudSessionMetadataStore
@@ -16,6 +17,10 @@ import labs.sypher.app.data.cloud.SypherCloudApiClient
 import labs.sypher.app.data.gateway.AndroidKeystoreCredentialVault
 import labs.sypher.app.data.gateway.DataStoreEncryptedCredentialStore
 import labs.sypher.app.data.gateway.Phase2ProviderGatewayRegistry
+import labs.sypher.app.data.local.DataStoreLocalModelStore
+import labs.sypher.app.data.local.DefaultLocalModelRepository
+import labs.sypher.app.data.local.LocalModelDownloader
+import labs.sypher.app.data.local.MediaPipeLocalInferenceEngine
 import labs.sypher.app.data.oauth.DataStoreOAuthPendingStore
 import labs.sypher.app.data.oauth.PollinationsOAuthCoordinator
 import labs.sypher.app.data.preferences.DataStorePreferencesRepository
@@ -31,10 +36,16 @@ import labs.sypher.app.data.repository.PersistentChatRepository
 import labs.sypher.app.data.repository.SypherWorkspaceCoordinator
 import labs.sypher.app.domain.gateway.CredentialVault
 import labs.sypher.app.domain.gateway.ProviderGatewayRegistry
+import labs.sypher.app.domain.local.LocalInferenceEngine
+import labs.sypher.app.domain.model.AuthScheme
 import labs.sypher.app.domain.model.BillingMode
+import labs.sypher.app.domain.model.ProviderConnectionDraft
+import labs.sypher.app.domain.model.ProviderKind
 import labs.sypher.app.domain.repository.AgentRepository
 import labs.sypher.app.domain.repository.ChatRepository
+import labs.sypher.app.domain.repository.ConnectionMutationResult
 import labs.sypher.app.domain.repository.ConnectionRepository
+import labs.sypher.app.domain.repository.LocalModelRepository
 import labs.sypher.app.domain.repository.ModelCatalogRepository
 import labs.sypher.app.domain.repository.PreferencesRepository
 import labs.sypher.app.domain.repository.SypherCloudRepository
@@ -52,11 +63,15 @@ interface AppContainer {
     val gatewayRegistry: ProviderGatewayRegistry
     val credentialVault: CredentialVault
     val connectionRepository: ConnectionRepository
+    val localInferenceEngine: LocalInferenceEngine
+    val localModelRepository: LocalModelRepository
     val pollinationsOAuthCoordinator: PollinationsOAuthCoordinator
     val sypherCloudRepository: SypherCloudRepository
     val modelCatalogRepository: ModelCatalogRepository
     val chatRepository: ChatRepository
     val agentRepository: AgentRepository
+
+    fun onTrimMemory(level: Int) = Unit
 
     suspend fun resetAllWorkspaceData()
 }
@@ -75,8 +90,24 @@ class DefaultAppContainer(context: Context) : AppContainer {
             encryptedStore = DataStoreEncryptedCredentialStore(vaultDataStore),
         )
 
+    private val mediaPipeEngine = MediaPipeLocalInferenceEngine(appContext)
+    override val localInferenceEngine: LocalInferenceEngine = mediaPipeEngine
+
+    override val localModelRepository: LocalModelRepository =
+        DefaultLocalModelRepository(
+            context = appContext,
+            store = DataStoreLocalModelStore(dataStore),
+            downloader = LocalModelDownloader(),
+            inferenceEngine = localInferenceEngine,
+            repositoryScope = containerScope,
+        )
+
     override val gatewayRegistry: ProviderGatewayRegistry =
-        Phase2ProviderGatewayRegistry(credentialVault = credentialVault)
+        Phase2ProviderGatewayRegistry(
+            credentialVault = credentialVault,
+            localModelRepository = localModelRepository,
+            localInferenceEngine = localInferenceEngine,
+        )
 
     override val connectionRepository: ConnectionRepository =
         FoundationConnectionRepository(
@@ -97,6 +128,57 @@ class DefaultAppContainer(context: Context) : AppContainer {
         containerScope.launch {
             runCatching { WorkspaceDataMigrator.migrateIfNeeded(dataStore) }
             runCatching { pollinationsOAuthCoordinator.resumePendingIfActive() }
+        }
+
+        containerScope.launch {
+            var previousInstalledIds: Set<String>? = null
+            localModelRepository.installedModels.collect { installed ->
+                val currentIds = installed.map { it.id }.toSet()
+                val changed = previousInstalledIds != null && previousInstalledIds != currentIds
+                val firstLoadWithModels = previousInstalledIds == null && currentIds.isNotEmpty()
+                previousInstalledIds = currentIds
+
+                if (!changed && !firstLoadWithModels) return@collect
+
+                runCatching {
+                    val allConns = connectionRepository.connections.first()
+                    val existingLocal = allConns.firstOrNull { it.kind == ProviderKind.LOCAL_INFERENCE }
+                    if (existingLocal != null) {
+                        val needsProbe = changed ||
+                            !existingLocal.isVerified ||
+                            existingLocal.discoveredModels.map { it.id }.toSet() != currentIds
+                        if (needsProbe) {
+                            connectionRepository.probeConnection(existingLocal.id)
+                            val prefs = preferencesRepository.preferences.first()
+                            if (prefs.activeConnectionId == existingLocal.id &&
+                                prefs.activeModelId != null &&
+                                prefs.activeModelId !in currentIds
+                            ) {
+                                val fallbackModelId = installed.firstOrNull()?.id
+                                if (fallbackModelId != null) {
+                                    preferencesRepository.setActiveSelection(existingLocal.id, fallbackModelId)
+                                } else {
+                                    preferencesRepository.setActiveSelection(null, null)
+                                }
+                            }
+                        }
+                    } else if (changed && currentIds.isNotEmpty()) {
+                        val saved = connectionRepository.saveConnection(
+                            draft = ProviderConnectionDraft(
+                                displayName = "On-Device Local AI",
+                                kind = ProviderKind.LOCAL_INFERENCE,
+                                baseUrl = ProviderKind.LOCAL_INFERENCE.defaultEndpointExample,
+                                authScheme = AuthScheme.NONE_LOCAL,
+                                billingMode = BillingMode.FREE_ONLY,
+                                notes = "Private offline execution via MediaPipe Tasks GenAI ($0.00 offline).",
+                            ),
+                        )
+                        if (saved is ConnectionMutationResult.Saved) {
+                            connectionRepository.probeConnection(saved.profile.id)
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -136,12 +218,17 @@ class DefaultAppContainer(context: Context) : AppContainer {
     override val agentRepository: AgentRepository =
         FoundationAgentRepository(DataStoreAgentBlueprintStore(dataStore))
 
+    override fun onTrimMemory(level: Int) {
+        mediaPipeEngine.onTrimMemory(level)
+    }
+
     override suspend fun resetAllWorkspaceData() {
         pollinationsOAuthCoordinator.cancelAuthorization()
         sypherCloudRepository.signOut()
         accountChatCacheStore.clearAll()
         byokChatRepository.clearSession()
         connectionRepository.clearAll()
+        localModelRepository.clearAll()
         agentRepository.clearAll()
         preferencesRepository.setActiveSelection(connectionId = null, modelId = null)
         preferencesRepository.setCloudEndpointOverride(null)

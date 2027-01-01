@@ -59,6 +59,7 @@ sealed interface GatewayStreamEvent {
         val billingTier: BillingTier = BillingTier.UNKNOWN,
         val upstreamModelId: String? = null,
         val fallbackUsed: Boolean = false,
+        val finalText: String? = null,
     ) : GatewayStreamEvent
 
     data class Failed(val failure: GatewayFailure) : GatewayStreamEvent

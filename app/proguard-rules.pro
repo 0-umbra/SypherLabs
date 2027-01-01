@@ -18,3 +18,9 @@
 # OkHttp
 -dontwarn okhttp3.**
 -dontwarn okio.**
+
+# MediaPipe Tasks GenAI (JNI & model runner classes)
+-keep class com.google.mediapipe.tasks.genai.llminference.** { *; }
+-keep class com.google.mediapipe.tasks.core.** { *; }
+-keep class com.google.mediapipe.framework.** { *; }
+-dontwarn com.google.mediapipe.**

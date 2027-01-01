@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -21,14 +22,21 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.ChatBubbleOutline
 import androidx.compose.material.icons.outlined.CheckCircle
+import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.Edit
+import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.Hub
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.KeyOff
 import androidx.compose.material.icons.outlined.Lock
+import androidx.compose.material.icons.outlined.Memory
 import androidx.compose.material.icons.outlined.NetworkCheck
+import androidx.compose.material.icons.outlined.Pause
+import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material.icons.outlined.VisibilityOff
 import androidx.compose.material.icons.outlined.VpnKey
@@ -40,6 +48,7 @@ import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -69,8 +78,15 @@ import labs.sypher.app.domain.model.BillingMode
 import labs.sypher.app.domain.model.BillingTier
 import labs.sypher.app.domain.model.ConnectionStatus
 import labs.sypher.app.domain.model.CredentialStorageState
+import labs.sypher.app.domain.model.CuratedLocalModelSpec
+import labs.sypher.app.domain.model.CuratedLocalModels
 import labs.sypher.app.domain.model.FreeProviderPreset
 import labs.sypher.app.domain.model.GatewayProbeResult
+import labs.sypher.app.domain.model.LocalDownloadStatus
+import labs.sypher.app.domain.model.LocalInstalledModel
+import labs.sypher.app.domain.model.LocalModelSourceType
+import labs.sypher.app.domain.model.LocalModelTransferState
+import labs.sypher.app.domain.model.LocalRuntimeBackend
 import labs.sypher.app.domain.model.ProviderConnectionProfile
 import labs.sypher.app.domain.model.ProviderDescriptor
 import labs.sypher.app.domain.model.ProviderKind
@@ -109,6 +125,12 @@ fun ConnectionsScreen(
     onOpenVerificationUrl: (String) -> Unit = {},
     onCancelOAuth: () -> Unit = {},
     onDismissOAuthNotice: () -> Unit = {},
+    onDownloadLocalModel: (CuratedLocalModelSpec) -> Unit = {},
+    onCancelLocalDownload: (String, Boolean) -> Unit = { _, _ -> },
+    onImportLocalTask: () -> Unit = {},
+    onDeleteLocalModel: (String) -> Unit = {},
+    onSelectLocalRuntimeBackend: (LocalRuntimeBackend) -> Unit = {},
+    onUseLocalModelInChat: (String) -> Unit = {},
 ) {
     val tokens = LocalSypherTokens.current
     val spacing = LocalSypherSpacing.current
@@ -287,6 +309,10 @@ fun ConnectionsScreen(
                             text = "Custom Base URL",
                             onClick = { onNewConnection(ProviderKind.CUSTOM_BASE_URL) },
                         )
+                        OutlinedMonoButton(
+                            text = "On-Device (.task)",
+                            onClick = { onNewConnection(ProviderKind.LOCAL_INFERENCE) },
+                        )
                     }
                 }
             }
@@ -344,6 +370,18 @@ fun ConnectionsScreen(
                     },
                 )
             }
+        }
+
+        if (uiState.localModels.isAvailable) {
+            onDeviceModelsItems(
+                state = uiState.localModels,
+                onDownloadModel = onDownloadLocalModel,
+                onCancelDownload = onCancelLocalDownload,
+                onImportTask = onImportLocalTask,
+                onDeleteModel = onDeleteLocalModel,
+                onSelectBackend = onSelectLocalRuntimeBackend,
+                onUseInChat = onUseLocalModelInChat,
+            )
         }
 
         if (uiState.showTechnicalDetails) {
@@ -675,6 +713,415 @@ private fun ConnectionProfileCard(
                     )
                 }
             }
+        }
+    }
+}
+
+private fun LazyListScope.onDeviceModelsItems(
+    state: LocalModelsUiState,
+    onDownloadModel: (CuratedLocalModelSpec) -> Unit,
+    onCancelDownload: (String, Boolean) -> Unit,
+    onImportTask: () -> Unit,
+    onDeleteModel: (String) -> Unit,
+    onSelectBackend: (LocalRuntimeBackend) -> Unit,
+    onUseInChat: (String) -> Unit,
+) {
+    val hw = state.hardwareProfile
+    val installedById = state.installedModels.associateBy { it.id }
+    val customModels = state.installedModels.filter { it.sourceType == LocalModelSourceType.CUSTOM_IMPORT }
+
+    item(key = "local-runtime-header") {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            SectionHeader(
+                title = "On-Device Models (.task)",
+                trailing = "${state.installedModels.size} ready",
+                modifier = Modifier.weight(1f),
+            )
+            Spacer(modifier = Modifier.padding(horizontal = 6.dp))
+            OutlinedMonoButton(
+                text = "Import .task",
+                onClick = onImportTask,
+                icon = Icons.Outlined.FolderOpen,
+            )
+        }
+    }
+
+    item(key = "local-runtime-hardware") {
+        val tokens = LocalSypherTokens.current
+        SypherCard {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.Memory,
+                        contentDescription = null,
+                        tint = tokens.primaryText,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Text(
+                        text = "MediaPipe Tasks GenAI Runtime",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = tokens.primaryText,
+                    )
+                }
+                StatusPill(
+                    text = if (hw.isAbiSupportedForMediaPipe) "Offline Ready" else "Unsupported ABI",
+                    leadingDot = false,
+                )
+            }
+
+            Spacer(modifier = Modifier.height(6.dp))
+            val hwSummary = buildString {
+                append("ABI: ")
+                append(hw.supportedAbis.firstOrNull() ?: "unknown")
+                if (hw.totalRamMb > 0L) {
+                    append(" · ")
+                    append(hw.totalRamMb)
+                    append(" MB RAM")
+                }
+                if (hw.availableDiskBytes > 0L) {
+                    append(" · ")
+                    append(CuratedLocalModels.formatByteCount(hw.availableDiskBytes))
+                    append(" free")
+                }
+            }
+            Text(
+                text = hwSummary,
+                style = MonoCodeStyle,
+                color = tokens.secondaryText,
+            )
+
+            if (!hw.isAbiSupportedForMediaPipe && hw.supportedAbis.isNotEmpty()) {
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = "Local inference requires arm64-v8a, armeabi-v7a, or x86_64 CPU ABI.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = tokens.primaryText,
+                )
+            }
+
+            Spacer(modifier = Modifier.height(8.dp))
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                LocalRuntimeBackend.entries.forEach { backend ->
+                    val selected = state.runtimeBackend == backend
+                    FilterChip(
+                        selected = selected,
+                        onClick = { onSelectBackend(backend) },
+                        label = { Text(backend.name, style = MaterialTheme.typography.labelMedium) },
+                        shape = RoundedCornerShape(999.dp),
+                        border = BorderStroke(1.dp, if (selected) tokens.invertedBg else tokens.hairline),
+                        colors = FilterChipDefaults.filterChipColors(
+                            containerColor = tokens.insetSurface,
+                            labelColor = tokens.secondaryText,
+                            selectedContainerColor = tokens.invertedBg,
+                            selectedLabelColor = tokens.invertedFg,
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    items(
+        items = state.curatedCatalog,
+        key = { "local-curated-${it.id}" },
+    ) { spec ->
+        CuratedLocalModelCard(
+            spec = spec,
+            installed = installedById[spec.id],
+            transfer = state.transferStates[spec.id],
+            deviceTotalRamMb = hw.totalRamMb,
+            onDownload = { onDownloadModel(spec) },
+            onPause = { onCancelDownload(spec.id, false) },
+            onDiscardPartial = { onCancelDownload(spec.id, true) },
+            onDelete = { onDeleteModel(spec.id) },
+            onUseInChat = { onUseInChat(spec.id) },
+        )
+    }
+
+    items(
+        items = customModels,
+        key = { "local-custom-${it.id}" },
+    ) { custom ->
+        CustomLocalModelCard(
+            model = custom,
+            onDelete = { onDeleteModel(custom.id) },
+            onUseInChat = { onUseInChat(custom.id) },
+        )
+    }
+}
+
+@Composable
+private fun CuratedLocalModelCard(
+    spec: CuratedLocalModelSpec,
+    installed: LocalInstalledModel?,
+    transfer: LocalModelTransferState?,
+    deviceTotalRamMb: Long,
+    onDownload: () -> Unit,
+    onPause: () -> Unit,
+    onDiscardPartial: () -> Unit,
+    onDelete: () -> Unit,
+    onUseInChat: () -> Unit,
+) {
+    val tokens = LocalSypherTokens.current
+    val lowRamWarning = deviceTotalRamMb in 1L until spec.recommendedMinDeviceRamMb.toLong()
+
+    SypherCard {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.Top,
+        ) {
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Text(
+                    text = spec.displayName,
+                    style = MaterialTheme.typography.titleMedium,
+                    color = tokens.primaryText,
+                )
+                Text(
+                    text = "${spec.parameterCountLabel} · ${spec.quantizationLabel} · ${spec.licenseLabel}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = tokens.secondaryText,
+                )
+            }
+            StatusPill(
+                text = when {
+                    installed != null -> "Ready offline"
+                    transfer?.status == LocalDownloadStatus.VERIFYING -> "Verifying"
+                    transfer?.status == LocalDownloadStatus.DOWNLOADING -> "Downloading"
+                    transfer?.status == LocalDownloadStatus.CANCELLED -> "Paused"
+                    transfer?.status == LocalDownloadStatus.FAILED -> "Retry"
+                    else -> CuratedLocalModels.formatByteCount(spec.sizeBytes)
+                },
+                inverted = installed != null,
+                leadingDot = installed != null,
+            )
+        }
+
+        Spacer(modifier = Modifier.height(6.dp))
+        Text(
+            text = spec.summary,
+            style = MaterialTheme.typography.bodySmall,
+            color = tokens.secondaryText,
+        )
+
+        Spacer(modifier = Modifier.height(8.dp))
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            StatusPill(text = CuratedLocalModels.formatByteCount(spec.sizeBytes), leadingDot = false)
+            StatusPill(text = "${spec.contextLengthTokens} ctx", leadingDot = false)
+            StatusPill(text = "~${spec.estimatedRamMb} MB RAM", leadingDot = false)
+            StatusPill(text = if (spec.supportsGpu) "CPU / GPU" else "CPU", leadingDot = false)
+        }
+
+        if (lowRamWarning) {
+            Spacer(modifier = Modifier.height(8.dp))
+            SypherInsetPanel {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.WarningAmber,
+                        contentDescription = null,
+                        tint = tokens.primaryText,
+                        modifier = Modifier.size(15.dp),
+                    )
+                    Text(
+                        text = "Recommended ${spec.recommendedMinDeviceRamMb} MB+ RAM (device reports $deviceTotalRamMb MB). Consider SmolLM 135M.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = tokens.primaryText,
+                    )
+                }
+            }
+        }
+
+        if (installed == null && transfer != null &&
+            (transfer.status == LocalDownloadStatus.DOWNLOADING ||
+                transfer.status == LocalDownloadStatus.VERIFYING ||
+                transfer.status == LocalDownloadStatus.CANCELLED ||
+                transfer.status == LocalDownloadStatus.FAILED)
+        ) {
+            Spacer(modifier = Modifier.height(10.dp))
+            if (transfer.status == LocalDownloadStatus.DOWNLOADING) {
+                val fraction = transfer.progressFraction
+                if (fraction != null) {
+                    LinearProgressIndicator(
+                        progress = { fraction },
+                        modifier = Modifier.fillMaxWidth(),
+                        color = tokens.primaryText,
+                        trackColor = tokens.hairline,
+                    )
+                } else {
+                    LinearProgressIndicator(
+                        modifier = Modifier.fillMaxWidth(),
+                        color = tokens.primaryText,
+                        trackColor = tokens.hairline,
+                    )
+                }
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = "${CuratedLocalModels.formatByteCount(transfer.bytesDownloaded)} / ${CuratedLocalModels.formatByteCount(transfer.totalBytes)}",
+                    style = MonoCodeStyle,
+                    color = tokens.secondaryText,
+                )
+            } else if (transfer.status == LocalDownloadStatus.VERIFYING) {
+                LinearProgressIndicator(
+                    modifier = Modifier.fillMaxWidth(),
+                    color = tokens.primaryText,
+                    trackColor = tokens.hairline,
+                )
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = "Verifying SHA-256 digest...",
+                    style = MonoCodeStyle,
+                    color = tokens.secondaryText,
+                )
+            } else if (transfer.status == LocalDownloadStatus.FAILED && !transfer.errorMessage.isNullOrBlank()) {
+                SypherInsetPanel {
+                    Text(
+                        text = transfer.errorMessage,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = tokens.primaryText,
+                    )
+                }
+            } else if (transfer.status == LocalDownloadStatus.CANCELLED && transfer.canResume) {
+                Text(
+                    text = "Paused at ${CuratedLocalModels.formatByteCount(transfer.bytesDownloaded)} / ${CuratedLocalModels.formatByteCount(transfer.totalBytes)}",
+                    style = MonoCodeStyle,
+                    color = tokens.secondaryText,
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(10.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            when {
+                installed != null -> {
+                    PrimaryMonoButton(
+                        text = "Use in Chat",
+                        onClick = onUseInChat,
+                        icon = Icons.Outlined.ChatBubbleOutline,
+                        modifier = Modifier.weight(1f),
+                    )
+                    OutlinedMonoButton(
+                        text = "Remove",
+                        onClick = onDelete,
+                        icon = Icons.Outlined.DeleteOutline,
+                    )
+                }
+                transfer?.status == LocalDownloadStatus.DOWNLOADING ||
+                    transfer?.status == LocalDownloadStatus.VERIFYING -> {
+                    OutlinedMonoButton(
+                        text = "Pause",
+                        onClick = onPause,
+                        icon = Icons.Outlined.Pause,
+                        modifier = Modifier.weight(1f),
+                    )
+                    OutlinedMonoButton(
+                        text = "Discard",
+                        onClick = onDiscardPartial,
+                        icon = Icons.Outlined.Close,
+                    )
+                }
+                transfer?.canResume == true -> {
+                    PrimaryMonoButton(
+                        text = "Resume",
+                        onClick = onDownload,
+                        icon = Icons.Outlined.PlayArrow,
+                        modifier = Modifier.weight(1f),
+                    )
+                    OutlinedMonoButton(
+                        text = "Discard",
+                        onClick = onDiscardPartial,
+                        icon = Icons.Outlined.Close,
+                    )
+                }
+                else -> {
+                    PrimaryMonoButton(
+                        text = if (transfer?.status == LocalDownloadStatus.FAILED) "Retry Download" else "Download",
+                        onClick = onDownload,
+                        icon = Icons.Outlined.Download,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CustomLocalModelCard(
+    model: LocalInstalledModel,
+    onDelete: () -> Unit,
+    onUseInChat: () -> Unit,
+) {
+    val tokens = LocalSypherTokens.current
+    SypherCard {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.Top,
+        ) {
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Text(
+                    text = model.displayName,
+                    style = MaterialTheme.typography.titleMedium,
+                    color = tokens.primaryText,
+                )
+                Text(
+                    text = "${model.filename} · ${CuratedLocalModels.formatByteCount(model.sizeBytes)} · ${model.promptFormat.label}",
+                    style = MonoCodeStyle,
+                    color = tokens.secondaryText,
+                )
+            }
+            StatusPill(text = "Ready offline", inverted = true, leadingDot = true)
+        }
+        Spacer(modifier = Modifier.height(10.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            PrimaryMonoButton(
+                text = "Use in Chat",
+                onClick = onUseInChat,
+                icon = Icons.Outlined.ChatBubbleOutline,
+                modifier = Modifier.weight(1f),
+            )
+            OutlinedMonoButton(
+                text = "Remove",
+                onClick = onDelete,
+                icon = Icons.Outlined.DeleteOutline,
+            )
         }
     }
 }

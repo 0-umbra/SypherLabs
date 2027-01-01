@@ -1,5 +1,6 @@
 package labs.sypher.app.ui.screens.connections
 
+import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -23,9 +24,15 @@ import labs.sypher.app.domain.model.BillingConfidence
 import labs.sypher.app.domain.model.BillingMode
 import labs.sypher.app.domain.model.BillingTier
 import labs.sypher.app.domain.model.CredentialStorageState
+import labs.sypher.app.domain.model.CuratedLocalModelSpec
+import labs.sypher.app.domain.model.DeviceHardwareProfile
 import labs.sypher.app.domain.model.FreeProviderPreset
 import labs.sypher.app.domain.model.FreeProviderPresets
 import labs.sypher.app.domain.model.GatewayProbeResult
+import labs.sypher.app.domain.model.LocalInstalledModel
+import labs.sypher.app.domain.model.LocalModelTransferState
+import labs.sypher.app.domain.model.LocalPromptFormat
+import labs.sypher.app.domain.model.LocalRuntimeBackend
 import labs.sypher.app.domain.model.OAuthConnectionMetadata
 import labs.sypher.app.domain.model.ProviderConnectionDraft
 import labs.sypher.app.domain.model.ProviderConnectionProfile
@@ -33,6 +40,7 @@ import labs.sypher.app.domain.model.ProviderDescriptor
 import labs.sypher.app.domain.model.ProviderKind
 import labs.sypher.app.domain.repository.ConnectionMutationResult
 import labs.sypher.app.domain.repository.ConnectionRepository
+import labs.sypher.app.domain.repository.LocalModelRepository
 import labs.sypher.app.domain.repository.PreferencesRepository
 
 data class ConnectionEditorState(
@@ -55,6 +63,15 @@ data class ConnectionEditorState(
     val oauthClientIdInput: String = "",
 )
 
+data class LocalModelsUiState(
+    val isAvailable: Boolean = false,
+    val curatedCatalog: List<CuratedLocalModelSpec> = emptyList(),
+    val installedModels: List<LocalInstalledModel> = emptyList(),
+    val transferStates: Map<String, LocalModelTransferState> = emptyMap(),
+    val hardwareProfile: DeviceHardwareProfile = DeviceHardwareProfile(),
+    val runtimeBackend: LocalRuntimeBackend = LocalRuntimeBackend.AUTO,
+)
+
 data class ConnectionsUiState(
     val connections: List<ProviderConnectionProfile> = emptyList(),
     val descriptors: List<ProviderDescriptor> = emptyList(),
@@ -69,6 +86,7 @@ data class ConnectionsUiState(
     val statusNotice: String? = null,
     val freePresets: List<FreeProviderPreset> = FreeProviderPresets.ALL,
     val oauthState: OAuthAuthorizationState = OAuthAuthorizationState.Idle,
+    val localModels: LocalModelsUiState = LocalModelsUiState(),
 )
 
 class ConnectionsViewModel(
@@ -77,6 +95,7 @@ class ConnectionsViewModel(
     credentialVault: CredentialVault,
     private val preferencesRepository: PreferencesRepository,
     private val oauthCoordinator: PollinationsOAuthCoordinator? = null,
+    private val localModelRepository: LocalModelRepository? = null,
 ) : ViewModel() {
 
     private val descriptors = gatewayRegistry.listDescriptors()
@@ -104,27 +123,54 @@ class ConnectionsViewModel(
         ModalAndOAuthState(editor, deleteTarget, notice, oauth)
     }
 
-    val uiState: StateFlow<ConnectionsUiState> = combine(
+    private val localModelsFlow = if (localModelRepository == null) {
+        flowOf(LocalModelsUiState())
+    } else {
+        combine(
+            localModelRepository.installedModels,
+            localModelRepository.transferStates,
+            localModelRepository.runtimeBackend,
+        ) { installed, transfers, backend ->
+            LocalModelsUiState(
+                isAvailable = true,
+                curatedCatalog = localModelRepository.curatedCatalog,
+                installedModels = installed,
+                transferStates = transfers,
+                hardwareProfile = localModelRepository.hardwareProfile(),
+                runtimeBackend = backend,
+            )
+        }
+    }
+
+    private val baseConnectionsFlow = combine(
         connectionRepository.connections,
         preferencesRepository.preferences,
         probingIds,
         probeResults,
+    ) { connections, prefs, probing, results ->
+        BaseConnectionSnapshot(connections, prefs, probing, results)
+    }
+
+    val uiState: StateFlow<ConnectionsUiState> = combine(
+        baseConnectionsFlow,
         modalState,
-    ) { connections, prefs, probing, results, modals ->
+        localModelsFlow,
+    ) { base, modals, localModels ->
         ConnectionsUiState(
-            connections = connections,
+            connections = base.connections,
             descriptors = descriptors,
             vaultPosture = vaultPosture,
-            activeConnectionId = prefs.activeConnectionId,
-            activeModelId = prefs.activeModelId,
-            showTechnicalDetails = prefs.showTechnicalDetails,
-            probingIds = probing,
-            probeResults = results,
+            activeConnectionId = base.prefs.activeConnectionId,
+            activeModelId = base.prefs.activeModelId,
+            showTechnicalDetails = base.prefs.showTechnicalDetails,
+            probingIds = base.probingIds,
+            probeResults = base.probeResults,
             editor = modals.editor,
             pendingDelete = modals.deleteTarget,
             statusNotice = modals.notice,
             freePresets = FreeProviderPresets.ALL,
             oauthState = modals.oauth,
+            localModels = localModels,
         )
     }.stateIn(
         scope = viewModelScope,
@@ -535,6 +581,95 @@ class ConnectionsViewModel(
     fun dismissNotice() {
         statusNotice.value = null
     }
+
+    fun downloadCuratedLocalModel(spec: CuratedLocalModelSpec) {
+        val repo = localModelRepository ?: return
+        repo.startDownload(spec)
+    }
+
+    fun cancelLocalDownload(modelId: String, discardPartial: Boolean = false) {
+        localModelRepository?.cancelDownload(modelId, discardPartial)
+    }
+
+    fun importLocalTaskUri(
+        uri: Uri,
+        displayNameOverride: String? = null,
+        promptFormat: LocalPromptFormat? = null,
+    ) {
+        val repo = localModelRepository ?: return
+        viewModelScope.launch {
+            val result = repo.importLocalTaskFile(uri, displayNameOverride, promptFormat)
+            result.onSuccess { imported ->
+                statusNotice.value = "Imported local model \"${imported.displayName}\" (${imported.promptFormat.label} template)."
+            }.onFailure { err ->
+                statusNotice.value = err.message ?: "Failed to import .task file."
+            }
+        }
+    }
+
+    fun deleteInstalledLocalModel(modelId: String) {
+        val repo = localModelRepository ?: return
+        viewModelScope.launch {
+            repo.deleteInstalledModel(modelId)
+            statusNotice.value = "Removed on-device model from local storage."
+        }
+    }
+
+    fun setLocalRuntimeBackend(backend: LocalRuntimeBackend) {
+        val repo = localModelRepository ?: return
+        viewModelScope.launch {
+            repo.setRuntimeBackend(backend)
+        }
+    }
+
+    fun useInstalledLocalModelInChat(
+        modelId: String,
+        onReadyToChat: () -> Unit,
+    ) {
+        viewModelScope.launch {
+            val existing = connectionRepository.connections.first()
+                .firstOrNull { it.kind == ProviderKind.LOCAL_INFERENCE }
+            val targetId = if (existing != null) {
+                if (!existing.isVerified || existing.discoveredModels.none { it.id == modelId }) {
+                    connectionRepository.probeConnection(existing.id)
+                }
+                existing.id
+            } else {
+                val created = connectionRepository.saveConnection(
+                    draft = ProviderConnectionDraft(
+                        displayName = "On-Device Local AI",
+                        kind = ProviderKind.LOCAL_INFERENCE,
+                        baseUrl = ProviderKind.LOCAL_INFERENCE.defaultEndpointExample,
+                        authScheme = AuthScheme.NONE_LOCAL,
+                        billingMode = BillingMode.FREE_ONLY,
+                        notes = "Private offline execution via MediaPipe Tasks GenAI ($0.00 offline).",
+                    ),
+                )
+                if (created is ConnectionMutationResult.Saved) {
+                    connectionRepository.probeConnection(created.profile.id)
+                    created.profile.id
+                } else {
+                    null
+                }
+            }
+            if (targetId != null) {
+                preferencesRepository.setActiveSelection(
+                    connectionId = targetId,
+                    modelId = modelId,
+                )
+                onReadyToChat()
+            } else {
+                statusNotice.value = "Unable to activate local inference connection."
+            }
+        }
+    }
+
+    private data class BaseConnectionSnapshot(
+        val connections: List<ProviderConnectionProfile>,
+        val prefs: labs.sypher.app.domain.model.UserPreferences,
+        val probingIds: Set<String>,
+        val probeResults: Map<String, GatewayProbeResult>,
+    )
 
     private data class ModalAndOAuthState(
         val editor: ConnectionEditorState?,

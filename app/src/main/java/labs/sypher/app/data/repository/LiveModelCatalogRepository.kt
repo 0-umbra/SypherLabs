@@ -16,7 +16,6 @@ import labs.sypher.app.domain.model.GatewayFailure
 import labs.sypher.app.domain.model.GatewayProbeResult
 import labs.sypher.app.domain.model.ModelCatalogState
 import labs.sypher.app.domain.model.ModelDescriptor
-import labs.sypher.app.domain.model.ProviderKind
 import labs.sypher.app.domain.repository.ConnectionRepository
 import labs.sypher.app.domain.repository.ModelCatalogRepository
 
@@ -86,9 +85,9 @@ class LiveModelCatalogRepository(
 
             val reason = when {
                 cloudState is CloudCatalogState.Unconfigured && connections.isEmpty() ->
-                    "No Sypher Cloud endpoint is configured in this build and no BYOK provider connections exist yet. Configure a Sypher Cloud URL in Account/Settings or add a BYOK API key in Connections."
+                    "No Sypher Cloud endpoint is configured and no BYOK or On-Device models are verified yet. Download a local .task model in Connections or add a BYOK API key."
                 connections.isNotEmpty() ->
-                    "You have ${connections.size} BYOK connection(s) saved, but none are verified yet. Run Test Connection in Connections to fetch live models."
+                    "You have ${connections.size} connection(s) saved, but none are verified yet. Run Test Connection or install a local model in Connections."
                 else ->
                     "No verified models available right now."
             }
@@ -164,7 +163,6 @@ class LiveModelCatalogRepository(
         try {
             refreshCloudAction?.invoke()
             val current = connectionRepository.connections.first()
-                .filter { it.kind != ProviderKind.LOCAL_INFERENCE }
             current.forEach { profile ->
                 connectionRepository.probeConnection(profile.id)
             }
