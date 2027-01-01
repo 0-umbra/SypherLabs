@@ -51,8 +51,8 @@ class SettingsViewModel(
     agentRepository: AgentRepository,
     credentialVault: CredentialVault,
     private val sypherCloudRepository: SypherCloudRepository? = null,
-    private val resetWorkspaceAction: suspend () -> Unit,
     private val localModelRepository: LocalModelRepository? = null,
+    private val resetWorkspaceAction: suspend () -> Unit,
 ) : ViewModel() {
 
     private val vaultPosture = credentialVault.posture()

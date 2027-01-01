@@ -10,11 +10,14 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import labs.sypher.app.data.gateway.AndroidKeystoreCredentialVault
 import labs.sypher.app.data.gateway.InMemoryEncryptedCredentialStore
 import labs.sypher.app.data.gateway.KeyMaterialProvider
@@ -365,26 +368,37 @@ class Phase8LocalInferenceUiAndE2ETest {
         val chatVm = ChatViewModel(chatRepo, connRepo, prefs)
 
         var readyCallbackInvoked = false
-        connectionsVm.useInstalledLocalModelInChat(installed.id) {
-            readyCallbackInvoked = true
+        val collectJob = launch(start = CoroutineStart.UNDISPATCHED) {
+            chatVm.uiState.collect {}
         }
+        try {
+            connectionsVm.useInstalledLocalModelInChat(installed.id) {
+                readyCallbackInvoked = true
+            }
 
-        val readyCatalog = discoverVm.uiState.first { state ->
-            val ready = state.catalogState as? ModelCatalogState.Ready
-            ready != null && ready.models.any { it.id == installed.id }
-        }.catalogState as ModelCatalogState.Ready
+            val readyCatalog = withTimeout(10_000) {
+                discoverVm.uiState.first { state ->
+                    val ready = state.catalogState as? ModelCatalogState.Ready
+                    ready != null && ready.models.any { it.id == installed.id }
+                }.catalogState as ModelCatalogState.Ready
+            }
 
-        assertTrue(readyCallbackInvoked)
-        assertEquals(DiscoveryCategory.ON_DEVICE, readyCatalog.models.single().category)
+            assertTrue(readyCallbackInvoked)
+            assertEquals(DiscoveryCategory.ON_DEVICE, readyCatalog.models.single().category)
 
-        chatVm.onComposerTextChange("Run offline test")
-        chatVm.sendPrompt()
+            chatVm.onComposerTextChange("Run offline test")
+            chatVm.sendPrompt()
 
-        val completedState = chatVm.uiState.first { state ->
-            state.messages.any { it.role == ChatRole.ASSISTANT && it.status == ChatMessageStatus.COMPLETED }
+            val completedState = withTimeout(10_000) {
+                chatVm.uiState.first { state ->
+                    state.messages.any { it.role == ChatRole.ASSISTANT && it.status == ChatMessageStatus.COMPLETED }
+                }
+            }
+            val assistantMsg = completedState.messages.last()
+            assertEquals("Offline reply.", assistantMsg.content)
+            assertEquals(installed.id, assistantMsg.modelId)
+        } finally {
+            collectJob.cancel()
         }
-        val assistantMsg = completedState.messages.last()
-        assertEquals("Offline reply.", assistantMsg.content)
-        assertEquals(installed.id, assistantMsg.modelId)
     }
 }
