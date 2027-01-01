@@ -169,7 +169,7 @@ private data class PersistedModelRecord(
     val availabilityState: String? = null,
     val cooldownUntilEpochMs: Long? = null,
     val dailyRemainingHint: Int? = null,
-    val supportsTextOutput: Boolean = true,
+    val supportsTextOutput: Boolean? = null,
 )
 
 class DataStoreConnectionProfileStore(
