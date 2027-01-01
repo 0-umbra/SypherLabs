@@ -187,7 +187,7 @@ class LocalInferenceGateway(
                 if (integrity.isFailure) {
                     emit(
                         GatewayStreamEvent.Failed(
-                            GatewayFailure.InvalidConfiguration(
+                            GatewayFailure.SecurityBlocked(
                                 integrity.exceptionOrNull()?.message
                                     ?: "Local model \"${installedModel.displayName}\" failed integrity verification.",
                             ),

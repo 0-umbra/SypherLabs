@@ -179,7 +179,7 @@ class LiteRtLmLocalInferenceEngine(
         if (latestMessage == null || latestMessage.content.isBlank()) {
             trySend(
                 LocalInferenceEngineEvent.Failed(
-                    GatewayFailure.InvalidConfiguration("Cannot run on-device inference with an empty prompt."),
+                    GatewayFailure.UnsupportedProvider("Cannot run on-device inference with an empty prompt."),
                 ),
             )
             close()
@@ -405,10 +405,7 @@ class LiteRtLmLocalInferenceEngine(
             model = model,
             verifySha256 = verifySha256BeforeLoad,
         ).getOrElse { err ->
-            throw IllegalStateException(
-                err.message ?: "Local model \"${model.filename}\" failed integrity verification.",
-                err,
-            )
+            throw err
         }
 
         val resolvedBackend = resolveBackend(model, requestedBackend, hardware)
@@ -528,6 +525,7 @@ class LiteRtLmLocalInferenceEngine(
     private fun mapThrowableToFailure(error: Throwable): GatewayFailure {
         val msg = error.message?.takeIf { it.isNotBlank() } ?: error::class.java.simpleName
         return when {
+            error is LocalModelIntegrityException -> GatewayFailure.SecurityBlocked(msg)
             error is UnsupportedLocalRuntimeException -> GatewayFailure.UnsupportedProvider(msg)
             msg.contains("UnsatisfiedLinkError", ignoreCase = true) ||
                 msg.contains("native", ignoreCase = true) && msg.contains("library", ignoreCase = true) ||
@@ -538,10 +536,11 @@ class LiteRtLmLocalInferenceEngine(
             error is OutOfMemoryError ||
                 msg.contains("OutOfMemory", ignoreCase = true) ||
                 msg.contains("oom", ignoreCase = true) ->
-                GatewayFailure.InvalidConfiguration(
-                    "On-device model ran out of available RAM. Close background apps or switch to Qwen3 0.6B (INT4).",
+                GatewayFailure.Http(
+                    httpStatus = 507,
+                    userMessage = "On-device model ran out of available RAM. Close background apps or switch to Qwen3 0.6B (INT4).",
                 )
-            else -> GatewayFailure.Unknown("On-device LiteRT-LM execution failed: $msg")
+            else -> GatewayFailure.UnsupportedProvider("On-device LiteRT-LM execution failed: $msg")
         }
     }
 

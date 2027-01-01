@@ -353,7 +353,7 @@ class LocalInferenceGatewayAndRepositoryTest {
             profile,
             GatewayChatRequest("r1", tamperedModel.id, listOf(GatewayChatMessage(GatewayMessageRole.USER, "hi"))),
         ).toList().single() as GatewayStreamEvent.Failed
-        assertTrue(tamperedStream.failure is GatewayFailure.InvalidConfiguration)
+        assertTrue(tamperedStream.failure is GatewayFailure.SecurityBlocked)
         assertTrue(tamperedStream.failure.userMessage.contains("SHA-256"))
 
         // Spoofed paid model blocked by FREE_ONLY policy

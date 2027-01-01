@@ -224,6 +224,6 @@ class LiteRtLmRuntimeSmokeTest {
         ).toList()
         assertEquals(1, streamEvents.size)
         val failed = streamEvents.single() as LocalInferenceEngineEvent.Failed
-        assertTrue(failed.failure is GatewayFailure.InvalidConfiguration)
+        assertTrue(failed.failure is GatewayFailure.SecurityBlocked)
     }
 }

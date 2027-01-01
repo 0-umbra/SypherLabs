@@ -13,6 +13,11 @@ sealed interface LocalModelFormatCheck {
     data class Invalid(val userMessage: String) : LocalModelFormatCheck
 }
 
+class LocalModelIntegrityException(
+    message: String,
+    cause: Throwable? = null,
+) : IllegalStateException(message, cause)
+
 /**
  * Validates LiteRT-LM `.litertlm` binary headers and cryptographic SHA-256 digests before a model
  * is stored, advertised by probe/catalog, or passed to native JNI `Engine`.
@@ -110,7 +115,7 @@ object LocalModelIntegrity {
         val file = File(model.filePath)
         if (!file.isFile || file.length() <= LITERTLM_MAGIC.size.toLong()) {
             return Result.failure(
-                IllegalStateException(
+                LocalModelIntegrityException(
                     "Local model file \"${model.filename}\" is missing or empty. Re-download or re-import it in Connections.",
                 ),
             )
@@ -118,7 +123,7 @@ object LocalModelIntegrity {
 
         if (model.sizeBytes <= 0L || file.length() != model.sizeBytes) {
             return Result.failure(
-                IllegalStateException(
+                LocalModelIntegrityException(
                     "Local model file \"${model.filename}\" failed size verification (expected ${model.sizeBytes} bytes, found ${file.length()} bytes).",
                 ),
             )
@@ -126,26 +131,26 @@ object LocalModelIntegrity {
 
         val formatCheck = verifyFileFormat(file)
         if (formatCheck is LocalModelFormatCheck.Invalid) {
-            return Result.failure(IllegalStateException(formatCheck.userMessage))
+            return Result.failure(LocalModelIntegrityException(formatCheck.userMessage))
         }
 
         val expectedHash = model.sha256.trim().lowercase(Locale.ROOT)
         if (!isValidSha256Hex(expectedHash)) {
             return Result.failure(
-                IllegalStateException("Local model \"${model.displayName}\" lacks a valid SHA-256 digest."),
+                LocalModelIntegrityException("Local model \"${model.displayName}\" lacks a valid SHA-256 digest."),
             )
         }
 
         if (model.sourceType == LocalModelSourceType.CURATED_DOWNLOAD) {
             val spec = CuratedLocalModels.findById(model.id)
                 ?: return Result.failure(
-                    IllegalStateException(
+                    LocalModelIntegrityException(
                         "Catalog model \"${model.displayName}\" (${model.id}) is no longer in the verified .litertlm catalog.",
                     ),
                 )
             if (model.sizeBytes != spec.sizeBytes || !expectedHash.equals(spec.sha256, ignoreCase = true)) {
                 return Result.failure(
-                    IllegalStateException(
+                    LocalModelIntegrityException(
                         "Catalog metadata mismatch for \"${model.displayName}\". Re-download the verified .litertlm bundle.",
                     ),
                 )
@@ -155,12 +160,15 @@ object LocalModelIntegrity {
         if (verifySha256) {
             val actualHash = runCatching { LocalModelDownloader.computeSha256Hex(file) }.getOrElse { err ->
                 return Result.failure(
-                    IllegalStateException("Unable to compute SHA-256 for \"${model.filename}\": ${err.message}"),
+                    LocalModelIntegrityException(
+                        "Unable to compute SHA-256 for \"${model.filename}\": ${err.message}",
+                        err,
+                    ),
                 )
             }
             if (!actualHash.equals(expectedHash, ignoreCase = true)) {
                 return Result.failure(
-                    IllegalStateException(
+                    LocalModelIntegrityException(
                         "SHA-256 integrity verification failed for \"${model.filename}\". Remove and re-download or re-import the model.",
                     ),
                 )
