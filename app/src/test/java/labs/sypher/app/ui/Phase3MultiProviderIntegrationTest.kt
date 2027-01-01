@@ -9,6 +9,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -27,10 +28,21 @@ import labs.sypher.app.data.repository.LiveModelCatalogRepository
 import labs.sypher.app.data.repository.PersistentChatRepository
 import labs.sypher.app.domain.model.ActiveChatSelection
 import labs.sypher.app.domain.model.AuthScheme
+import labs.sypher.app.domain.model.BillingConfidence
 import labs.sypher.app.domain.model.BillingMode
+import labs.sypher.app.domain.model.BillingTier
 import labs.sypher.app.domain.model.ChatDispatchResult
 import labs.sypher.app.domain.model.ChatMessageStatus
+import labs.sypher.app.domain.model.DiscoveryCategory
+import labs.sypher.app.domain.model.GatewayChatMessage
+import labs.sypher.app.domain.model.GatewayChatRequest
+import labs.sypher.app.domain.model.GatewayChatResponse
+import labs.sypher.app.domain.model.GatewayFailure
+import labs.sypher.app.domain.model.GatewayMessageRole
+import labs.sypher.app.domain.model.GatewayProbeResult
+import labs.sypher.app.domain.model.GatewayStreamEvent
 import labs.sypher.app.domain.model.ModelCatalogState
+import labs.sypher.app.domain.model.ModelDescriptor
 import labs.sypher.app.domain.model.OnboardingStepId
 import labs.sypher.app.domain.model.ProviderConnectionDraft
 import labs.sypher.app.domain.model.ProviderKind
@@ -462,5 +474,62 @@ class Phase3MultiProviderIntegrationTest {
         } finally {
             collectJob.cancel()
         }
+    }
+
+    @Test
+    fun `local inference gateway preserves deferred probe behavior while enforcing free_only dispatch checks`() = runBlocking {
+        val localSave = connectionRepo.saveConnection(
+            draft = ProviderConnectionDraft(
+                displayName = "On-Device Local",
+                kind = ProviderKind.LOCAL_INFERENCE,
+                baseUrl = "local://on-device",
+                authScheme = AuthScheme.NONE_LOCAL,
+                billingMode = BillingMode.FREE_ONLY,
+            ),
+            apiKey = null,
+        ) as ConnectionMutationResult.Saved
+
+        val probeResult = connectionRepo.probeConnection(localSave.profile.id)
+        assertTrue(probeResult is GatewayProbeResult.GatewayUnavailable)
+
+        val localGateway = registry.gatewayFor(ProviderKind.LOCAL_INFERENCE)
+        val paidOrUnknownReq = GatewayChatRequest(
+            requestId = "req-local-paid",
+            modelId = "gemma-paid",
+            messages = listOf(GatewayChatMessage(GatewayMessageRole.USER, "Hello")),
+        )
+        val withPaidModel = localSave.profile.copy(
+            discoveredModels = listOf(
+                ModelDescriptor(
+                    id = "gemma-paid",
+                    displayName = "Gemma Paid",
+                    sourceConnectionId = localSave.profile.id,
+                    category = DiscoveryCategory.ON_DEVICE,
+                    billingTier = BillingTier.PAID,
+                    billingConfidence = BillingConfidence.PAID_ALLOWED,
+                ),
+                ModelDescriptor(
+                    id = "gemma-safe",
+                    displayName = "Gemma Safe",
+                    sourceConnectionId = localSave.profile.id,
+                    category = DiscoveryCategory.ON_DEVICE,
+                    billingTier = BillingTier.FREE,
+                    billingConfidence = BillingConfidence.OPERATOR_ASSERTED_FREE,
+                ),
+            ),
+        )
+
+        val blockedStream = localGateway.streamCompletion(withPaidModel, paidOrUnknownReq).toList().single() as GatewayStreamEvent.Failed
+        assertTrue(blockedStream.failure is GatewayFailure.Http)
+        assertEquals(403, (blockedStream.failure as GatewayFailure.Http).httpStatus)
+
+        val blockedSend = localGateway.sendCompletion(withPaidModel, paidOrUnknownReq) as GatewayChatResponse.Failed
+        assertTrue(blockedSend.failure is GatewayFailure.Http)
+        assertEquals(403, (blockedSend.failure as GatewayFailure.Http).httpStatus)
+
+        val safeReq = paidOrUnknownReq.copy(requestId = "req-local-safe", modelId = "gemma-safe")
+        val safeStream = localGateway.streamCompletion(withPaidModel, safeReq).toList().single() as GatewayStreamEvent.Failed
+        assertTrue(safeStream.failure is GatewayFailure.UnsupportedProvider)
+        assertTrue(localGateway.sendCompletion(withPaidModel, safeReq) is GatewayChatResponse.Unavailable)
     }
 }

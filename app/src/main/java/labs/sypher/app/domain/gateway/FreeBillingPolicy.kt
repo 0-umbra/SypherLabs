@@ -5,6 +5,7 @@ import labs.sypher.app.domain.model.AvailabilityState
 import labs.sypher.app.domain.model.BillingConfidence
 import labs.sypher.app.domain.model.BillingMode
 import labs.sypher.app.domain.model.BillingTier
+import labs.sypher.app.domain.model.DiscoveryCategory
 import labs.sypher.app.domain.model.EndpointClassification
 import labs.sypher.app.domain.model.FreeProviderPresetId
 import labs.sypher.app.domain.model.GatewayFailure
@@ -41,6 +42,7 @@ data class ModelBillingEvaluation(
 object FreeBillingPolicy {
 
     private val KNOWN_FREE_ONLY_SOURCES = setOf("openrouter", "groq", "gemini")
+    private val LOCAL_SOURCE_IDS = setOf("local", "on-device", "local-inference", "on_device", "local_inference")
     private val SAFE_MODEL_ID_REGEX = Regex("^[A-Za-z0-9._:@/-]{1,160}$")
     private val STRICT_ZERO_DECIMAL_REGEX = Regex("^0(?:\\.0+)?$")
     private val PAID_MODIFIERS = listOf(":online", ":nitro", ":floor", ":extended", ":thinking")
@@ -95,7 +97,10 @@ object FreeBillingPolicy {
     }
 
     fun resolveSourceId(profile: ProviderConnectionProfile): String? {
-        val host = extractHostLower(profile.baseUrl)
+        val parsedUri = runCatching { URI(profile.baseUrl.trim()) }.getOrNull()
+        val scheme = parsedUri?.scheme?.lowercase().orEmpty()
+        val host = parsedUri?.host?.lowercase()?.trimEnd('.').orEmpty()
+        val isHttpScheme = scheme == "http" || scheme == "https"
         // Always attribute known paid/excluded hosts regardless of presetId.
         when {
             host == "api.anthropic.com" -> return "anthropic"
@@ -108,19 +113,25 @@ object FreeBillingPolicy {
             return when (preset) {
                 FreeProviderPresetId.POLLINATIONS_BYOP -> "pollinations"
                 FreeProviderPresetId.OPENROUTER_FREE ->
-                    if (host == "openrouter.ai" || host.endsWith(".openrouter.ai") || EndpointValidator.isLoopbackHost(host)) {
+                    if (isHttpScheme &&
+                        (host == "openrouter.ai" || host.endsWith(".openrouter.ai") || EndpointValidator.isLoopbackHost(host))
+                    ) {
                         "openrouter"
                     } else {
                         null
                     }
                 FreeProviderPresetId.GROQ_FREE ->
-                    if (host == "api.groq.com" || host.endsWith(".groq.com") || EndpointValidator.isLoopbackHost(host)) {
+                    if (isHttpScheme &&
+                        (host == "api.groq.com" || host.endsWith(".groq.com") || EndpointValidator.isLoopbackHost(host))
+                    ) {
                         "groq"
                     } else {
                         null
                     }
                 FreeProviderPresetId.GEMINI_FREE ->
-                    if (host == "generativelanguage.googleapis.com" || EndpointValidator.isLoopbackHost(host)) {
+                    if (isHttpScheme &&
+                        (host == "generativelanguage.googleapis.com" || EndpointValidator.isLoopbackHost(host))
+                    ) {
                         "gemini"
                     } else {
                         null
@@ -128,9 +139,9 @@ object FreeBillingPolicy {
             }
         }
         return when {
-            host == "openrouter.ai" || host.endsWith(".openrouter.ai") -> "openrouter"
-            host == "api.groq.com" || host.endsWith(".groq.com") -> "groq"
-            host == "generativelanguage.googleapis.com" -> "gemini"
+            isHttpScheme && (host == "openrouter.ai" || host.endsWith(".openrouter.ai")) -> "openrouter"
+            isHttpScheme && (host == "api.groq.com" || host.endsWith(".groq.com")) -> "groq"
+            isHttpScheme && host == "generativelanguage.googleapis.com" -> "gemini"
             else -> null
         }
     }
@@ -160,7 +171,10 @@ object FreeBillingPolicy {
         val endpointClass = EndpointValidator.classifyEndpoint(scheme = scheme, rawHost = host)
         val isSupportedSelfHostedOrLocal = when (profile.kind) {
             ProviderKind.LOCAL_INFERENCE ->
-                endpointClass == EndpointClassification.LOCAL_ON_DEVICE
+                endpointClass == EndpointClassification.LOCAL_ON_DEVICE &&
+                    parsedUri.rawUserInfo == null &&
+                    parsedUri.rawQuery == null &&
+                    parsedUri.rawFragment == null
             ProviderKind.SELF_HOSTED ->
                 (scheme == "http" || scheme == "https") &&
                     !EndpointValidator.isDisallowedSpecialHost(host) &&
@@ -460,22 +474,48 @@ object FreeBillingPolicy {
             }
 
             BillingProviderClassification.SELF_HOSTED_OR_LOCAL -> {
-                if (profile.kind == ProviderKind.LOCAL_INFERENCE) {
-                    return null
+                val isLocalInference = profile.kind == ProviderKind.LOCAL_INFERENCE
+                if (isLocalInference &&
+                    (profile.availabilityState == AvailabilityState.BILLING_BLOCKED ||
+                        profile.billingTier == BillingTier.PAID ||
+                        profile.billingTier == BillingTier.BLOCKED ||
+                        profile.billingConfidence == BillingConfidence.PAID_ALLOWED ||
+                        profile.billingConfidence == BillingConfidence.USER_AUTHORIZED_BYOP)
+                ) {
+                    return GatewayFailure.Http(
+                        httpStatus = 403,
+                        providerCode = "BILLING_MODE_FREE_ONLY_BLOCKED",
+                        userMessage = "Local inference connection \"${profile.displayName}\" (${profile.billingTier.label}, ${profile.billingConfidence.label}) is blocked under FREE_ONLY mode.",
+                    )
                 }
                 if (profile.discoveredModels.isEmpty()) {
                     return GatewayFailure.Http(
                         httpStatus = 403,
                         providerCode = "BILLING_MODE_FREE_ONLY_BLOCKED",
-                        userMessage = "Connection \"${profile.displayName}\" has no eligible models discovered under FREE_ONLY mode. Run Test Connection first.",
+                        userMessage = if (isLocalInference) {
+                            "Local inference connection \"${profile.displayName}\" has no verified local model metadata for \"$trimmedModel\" under FREE_ONLY mode."
+                        } else {
+                            "Connection \"${profile.displayName}\" has no eligible models discovered under FREE_ONLY mode. Run Test Connection first."
+                        },
                     )
                 }
                 val discovered: ModelDescriptor = profile.discoveredModels.firstOrNull { it.id == trimmedModel }
                     ?: return GatewayFailure.Http(
                         httpStatus = 403,
                         providerCode = "BILLING_MODE_FREE_ONLY_BLOCKED",
-                        userMessage = "Model \"$trimmedModel\" is not in the eligible catalog for \"${profile.displayName}\" under FREE_ONLY mode.",
+                        userMessage = if (isLocalInference) {
+                            "Model \"$trimmedModel\" has no verified local model metadata in \"${profile.displayName}\" under FREE_ONLY mode."
+                        } else {
+                            "Model \"$trimmedModel\" is not in the eligible catalog for \"${profile.displayName}\" under FREE_ONLY mode."
+                        },
                     )
+                if (isLocalInference && !isGenuinelyLocalModel(discovered)) {
+                    return GatewayFailure.Http(
+                        httpStatus = 403,
+                        providerCode = "BILLING_MODE_FREE_ONLY_BLOCKED",
+                        userMessage = "Model \"$trimmedModel\" carries remote or managed-cloud metadata and cannot be dispatched as local inference under FREE_ONLY mode.",
+                    )
+                }
                 if (discovered.supportsTextOutput == false) {
                     return GatewayFailure.Http(
                         httpStatus = 403,
@@ -745,6 +785,15 @@ object FreeBillingPolicy {
         return false
     }
 
-    private fun extractHostLower(rawUrl: String): String =
-        runCatching { URI(rawUrl.trim()).host?.lowercase().orEmpty() }.getOrDefault("")
+    private fun isGenuinelyLocalModel(model: ModelDescriptor): Boolean {
+        if (model.isManagedCloud) return false
+        if (!model.cloudProviderName.isNullOrBlank()) return false
+        if (model.category == DiscoveryCategory.SYPHER_CLOUD) return false
+        if (model.sourceConnectionId == ModelDescriptor.SYPHER_CLOUD_CONNECTION_ID) return false
+        val cleanSourceId = model.sourceId?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+        if (cleanSourceId != null && cleanSourceId !in LOCAL_SOURCE_IDS) {
+            return false
+        }
+        return true
+    }
 }

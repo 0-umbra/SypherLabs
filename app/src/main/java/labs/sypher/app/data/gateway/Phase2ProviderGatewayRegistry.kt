@@ -5,6 +5,7 @@ import kotlinx.coroutines.flow.flowOf
 import labs.sypher.app.data.network.GatewayResponseLimits
 import labs.sypher.app.data.network.ProviderHttpClientFactory
 import labs.sypher.app.domain.gateway.CredentialVault
+import labs.sypher.app.domain.gateway.FreeBillingPolicy
 import labs.sypher.app.domain.gateway.ProviderGateway
 import labs.sypher.app.domain.gateway.ProviderGatewayRegistry
 import labs.sypher.app.domain.model.DiscoveryCategory
@@ -158,20 +159,30 @@ class Phase2ProviderGatewayRegistry(
         override fun streamCompletion(
             profile: ProviderConnectionProfile,
             request: GatewayChatRequest,
-        ): Flow<GatewayStreamEvent> = flowOf(
-            GatewayStreamEvent.Failed(
-                GatewayFailure.UnsupportedProvider(
-                    "On-device local:// inference is not implemented in v0.5.0 (scheduled for a future release).",
+        ): Flow<GatewayStreamEvent> {
+            FreeBillingPolicy.assertDispatchEligible(profile, request.modelId, clock())?.let { failure ->
+                return flowOf(GatewayStreamEvent.Failed(failure))
+            }
+            return flowOf(
+                GatewayStreamEvent.Failed(
+                    GatewayFailure.UnsupportedProvider(
+                        "On-device local:// inference is not implemented in v0.5.0 (scheduled for a future release).",
+                    ),
                 ),
-            ),
-        )
+            )
+        }
 
         override suspend fun sendCompletion(
             profile: ProviderConnectionProfile,
             request: GatewayChatRequest,
-        ): GatewayChatResponse = GatewayChatResponse.Unavailable(
-            "On-device local:// inference arrives in a future release.",
-        )
+        ): GatewayChatResponse {
+            FreeBillingPolicy.assertDispatchEligible(profile, request.modelId, clock())?.let { failure ->
+                return GatewayChatResponse.Failed(failure)
+            }
+            return GatewayChatResponse.Unavailable(
+                "On-device local:// inference arrives in a future release.",
+            )
+        }
     }
 
     private val gatewaysByKind: Map<ProviderKind, ProviderGateway> = mapOf(

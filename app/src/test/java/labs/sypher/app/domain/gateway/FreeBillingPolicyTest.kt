@@ -1,11 +1,13 @@
 package labs.sypher.app.domain.gateway
 
 import labs.sypher.app.domain.model.AuthScheme
+import labs.sypher.app.domain.model.AvailabilityState
 import labs.sypher.app.domain.model.BillingConfidence
 import labs.sypher.app.domain.model.BillingMode
 import labs.sypher.app.domain.model.BillingTier
 import labs.sypher.app.domain.model.ConnectionStatus
 import labs.sypher.app.domain.model.CredentialStorageState
+import labs.sypher.app.domain.model.DiscoveryCategory
 import labs.sypher.app.domain.model.FreeProviderPresetId
 import labs.sypher.app.domain.model.GatewayFailure
 import labs.sypher.app.domain.model.ModelDescriptor
@@ -537,16 +539,268 @@ class FreeBillingPolicyTest {
             assertNull(FreeBillingPolicy.assertDispatchEligible(unknownMode, "llama3.2:latest", nowEpochMs = 1_500L))
         }
 
-        val onDevice = profile(
+        val onDeviceSafe = profile(
             id = "local-on-device",
             kind = ProviderKind.LOCAL_INFERENCE,
             baseUrl = "local://on-device",
             authScheme = AuthScheme.NONE_LOCAL,
             presetId = null,
             billingMode = BillingMode.FREE_ONLY,
+            discoveredModels = listOf(
+                ModelDescriptor(
+                    id = "gemma-local",
+                    displayName = "Gemma Local",
+                    sourceConnectionId = "local-on-device",
+                    category = DiscoveryCategory.ON_DEVICE,
+                    sourceId = null,
+                    billingTier = BillingTier.FREE,
+                    billingConfidence = BillingConfidence.OPERATOR_ASSERTED_FREE,
+                    availabilityState = AvailabilityState.AVAILABLE,
+                ),
+            ),
         )
-        assertEquals(BillingProviderClassification.SELF_HOSTED_OR_LOCAL, FreeBillingPolicy.classifyProvider(onDevice))
-        assertNull(FreeBillingPolicy.assertProbeAllowed(onDevice, nowEpochMs = 1_500L))
-        assertNull(FreeBillingPolicy.assertDispatchEligible(onDevice, "gemma-local", nowEpochMs = 1_500L))
+        assertEquals(BillingProviderClassification.SELF_HOSTED_OR_LOCAL, FreeBillingPolicy.classifyProvider(onDeviceSafe))
+        assertNull(FreeBillingPolicy.assertProbeAllowed(onDeviceSafe, nowEpochMs = 1_500L))
+        assertNull(FreeBillingPolicy.assertDispatchEligible(onDeviceSafe, "gemma-local", nowEpochMs = 1_500L))
+    }
+
+    @Test
+    fun `local_inference enforces selected model billing validation in free_only without requiring remote id or probe`() {
+        fun localProfile(
+            billingMode: BillingMode = BillingMode.FREE_ONLY,
+            status: ConnectionStatus = ConnectionStatus.GATEWAY_PENDING,
+            profileBillingTier: BillingTier = BillingTier.UNKNOWN,
+            profileBillingConfidence: BillingConfidence = BillingConfidence.UNKNOWN,
+            profileAvailability: AvailabilityState = AvailabilityState.UNKNOWN,
+            models: List<ModelDescriptor> = emptyList(),
+        ) = profile(
+            id = "local-1",
+            kind = ProviderKind.LOCAL_INFERENCE,
+            baseUrl = "local://on-device",
+            authScheme = AuthScheme.NONE_LOCAL,
+            presetId = null,
+            billingMode = billingMode,
+            discoveredModels = models,
+        ).copy(
+            status = status,
+            lastProbeInfo = null,
+            billingTier = profileBillingTier,
+            billingConfidence = profileBillingConfidence,
+            availabilityState = profileAvailability,
+        )
+
+        fun assertBlocked(profile: ProviderConnectionProfile, modelId: String, label: String) {
+            val err = FreeBillingPolicy.assertDispatchEligible(profile, modelId, nowEpochMs = 1_500L)
+            assertTrue("Expected Http 403 block for $label, got $err", err is GatewayFailure.Http)
+            val httpErr = err as GatewayFailure.Http
+            assertEquals("Expected 403 for $label", 403, httpErr.httpStatus)
+            assertEquals("Expected BILLING_MODE_FREE_ONLY_BLOCKED for $label", "BILLING_MODE_FREE_ONLY_BLOCKED", httpErr.providerCode)
+            assertFalse("Error message for $label must not instruct remote Test Connection probe", httpErr.userMessage.contains("Test Connection"))
+        }
+
+        // 1. Local model marked PAID -> blocked in FREE_ONLY
+        val paidLocal = localProfile(
+            models = listOf(
+                ModelDescriptor(
+                    id = "gemma-paid",
+                    displayName = "Gemma Paid",
+                    sourceConnectionId = "local-1",
+                    category = DiscoveryCategory.ON_DEVICE,
+                    billingTier = BillingTier.PAID,
+                    billingConfidence = BillingConfidence.PAID_ALLOWED,
+                ),
+            ),
+        )
+        assertBlocked(paidLocal, "gemma-paid", "PAID model")
+
+        // 2. Local models marked MIXED or BLOCKED (including BILLING_BLOCKED availability) -> blocked in FREE_ONLY
+        val mixedAndBlocked = localProfile(
+            models = listOf(
+                ModelDescriptor(
+                    id = "gemma-mixed",
+                    displayName = "Gemma Mixed",
+                    sourceConnectionId = "local-1",
+                    category = DiscoveryCategory.ON_DEVICE,
+                    billingTier = BillingTier.MIXED,
+                    billingConfidence = BillingConfidence.OPERATOR_ASSERTED_FREE,
+                ),
+                ModelDescriptor(
+                    id = "gemma-blocked-tier",
+                    displayName = "Gemma Blocked",
+                    sourceConnectionId = "local-1",
+                    category = DiscoveryCategory.ON_DEVICE,
+                    billingTier = BillingTier.BLOCKED,
+                    billingConfidence = BillingConfidence.OPERATOR_ASSERTED_FREE,
+                ),
+                ModelDescriptor(
+                    id = "gemma-blocked-avail",
+                    displayName = "Gemma Avail Blocked",
+                    sourceConnectionId = "local-1",
+                    category = DiscoveryCategory.ON_DEVICE,
+                    billingTier = BillingTier.FREE,
+                    billingConfidence = BillingConfidence.OPERATOR_ASSERTED_FREE,
+                    availabilityState = AvailabilityState.BILLING_BLOCKED,
+                ),
+            ),
+        )
+        assertBlocked(mixedAndBlocked, "gemma-mixed", "MIXED tier")
+        assertBlocked(mixedAndBlocked, "gemma-blocked-tier", "BLOCKED tier")
+        assertBlocked(mixedAndBlocked, "gemma-blocked-avail", "BILLING_BLOCKED availability")
+
+        // 3. Local models with UNKNOWN or unsafe billing metadata -> blocked in FREE_ONLY
+        val unknownMetadata = localProfile(
+            models = listOf(
+                ModelDescriptor(
+                    id = "gemma-unknown-both",
+                    displayName = "Gemma Unknown",
+                    sourceConnectionId = "local-1",
+                    category = DiscoveryCategory.ON_DEVICE,
+                    billingTier = BillingTier.UNKNOWN,
+                    billingConfidence = BillingConfidence.UNKNOWN,
+                ),
+                ModelDescriptor(
+                    id = "gemma-unknown-conf",
+                    displayName = "Gemma Unknown Conf",
+                    sourceConnectionId = "local-1",
+                    category = DiscoveryCategory.ON_DEVICE,
+                    billingTier = BillingTier.FREE,
+                    billingConfidence = BillingConfidence.UNKNOWN,
+                ),
+                ModelDescriptor(
+                    id = "gemma-byop-conf",
+                    displayName = "Gemma BYOP Conf",
+                    sourceConnectionId = "local-1",
+                    category = DiscoveryCategory.ON_DEVICE,
+                    billingTier = BillingTier.FREE,
+                    billingConfidence = BillingConfidence.USER_AUTHORIZED_BYOP,
+                ),
+                ModelDescriptor(
+                    id = "gemma-paid-conf",
+                    displayName = "Gemma Paid Conf",
+                    sourceConnectionId = "local-1",
+                    category = DiscoveryCategory.ON_DEVICE,
+                    billingTier = BillingTier.FREE,
+                    billingConfidence = BillingConfidence.PAID_ALLOWED,
+                ),
+            ),
+        )
+        assertBlocked(unknownMetadata, "gemma-unknown-both", "UNKNOWN tier and confidence")
+        assertBlocked(unknownMetadata, "gemma-unknown-conf", "UNKNOWN confidence")
+        assertBlocked(unknownMetadata, "gemma-byop-conf", "USER_AUTHORIZED_BYOP confidence")
+        assertBlocked(unknownMetadata, "gemma-paid-conf", "PAID_ALLOWED confidence")
+        assertBlocked(localProfile(models = emptyList()), "gemma-missing", "empty discoveredModels")
+        assertBlocked(
+            localProfile(
+                profileBillingTier = BillingTier.FREE,
+                profileBillingConfidence = BillingConfidence.OPERATOR_ASSERTED_FREE,
+                models = emptyList(),
+            ),
+            "gemma-uncataloged",
+            "uncataloged model even with free profile tier",
+        )
+
+        // Disguised cloud / remote models under LOCAL_INFERENCE -> blocked in FREE_ONLY
+        val disguisedRemote = localProfile(
+            models = listOf(
+                ModelDescriptor(
+                    id = "fake-local-cloud",
+                    displayName = "Cloud Disguised",
+                    sourceConnectionId = "local-1",
+                    isManagedCloud = true,
+                    billingTier = BillingTier.FREE,
+                    billingConfidence = BillingConfidence.VERIFIED_ZERO_PRICE,
+                ),
+                ModelDescriptor(
+                    id = "fake-local-remote-src",
+                    displayName = "Remote Source Disguised",
+                    sourceConnectionId = "local-1",
+                    sourceId = "openai",
+                    billingTier = BillingTier.FREE,
+                    billingConfidence = BillingConfidence.VERIFIED_ZERO_PRICE,
+                ),
+                ModelDescriptor(
+                    id = "fake-local-cloud-provider",
+                    displayName = "Cloud Provider Disguised",
+                    sourceConnectionId = "local-1",
+                    cloudProviderName = "OpenRouter",
+                    billingTier = BillingTier.FREE,
+                    billingConfidence = BillingConfidence.VERIFIED_ZERO_PRICE,
+                ),
+            ),
+        )
+        assertBlocked(disguisedRemote, "fake-local-cloud", "managed cloud flag")
+        assertBlocked(disguisedRemote, "fake-local-remote-src", "remote sourceId")
+        assertBlocked(disguisedRemote, "fake-local-cloud-provider", "cloudProviderName")
+
+        // Paid-only / non-zero pricing evaluation on LOCAL_INFERENCE fails closed in FREE_ONLY
+        val baseLocal = localProfile()
+        assertFalse(
+            FreeBillingPolicy.evaluateOpenAiCompatibleModel(
+                profile = baseLocal,
+                modelId = "local-paid-eval",
+                pricingFields = mapOf("prompt" to "0.001", "completion" to "0"),
+                outputModalities = listOf("text"),
+                paidOnly = false,
+                active = true,
+            ).eligible,
+        )
+        assertFalse(
+            FreeBillingPolicy.evaluateOpenAiCompatibleModel(
+                profile = baseLocal,
+                modelId = "local-paid-only-flag",
+                pricingFields = mapOf("prompt" to "0", "completion" to "0"),
+                outputModalities = listOf("text"),
+                paidOnly = true,
+                active = true,
+            ).eligible,
+        )
+
+        // 4. Local models with explicitly safe local metadata (no remote sourceId, no remote catalog probe) -> permitted!
+        val safeCatalog = localProfile(
+            status = ConnectionStatus.GATEWAY_PENDING,
+            profileBillingTier = BillingTier.MIXED, // Mixed connection must still permit safe FREE local model
+            models = listOf(
+                ModelDescriptor(
+                    id = "gemma-2b-q4",
+                    displayName = "Gemma 2B Q4",
+                    sourceConnectionId = "local-1",
+                    category = DiscoveryCategory.ON_DEVICE,
+                    sourceId = null,
+                    billingTier = BillingTier.FREE,
+                    billingConfidence = BillingConfidence.OPERATOR_ASSERTED_FREE,
+                    availabilityState = AvailabilityState.AVAILABLE,
+                ),
+                ModelDescriptor(
+                    id = "phi-4-gguf",
+                    displayName = "Phi-4 GGUF",
+                    sourceConnectionId = "local-1",
+                    category = DiscoveryCategory.ON_DEVICE,
+                    sourceId = "local",
+                    billingTier = BillingTier.FREE,
+                    billingConfidence = BillingConfidence.VERIFIED_ZERO_PRICE,
+                    availabilityState = AvailabilityState.UNKNOWN,
+                ),
+                ModelDescriptor(
+                    id = "paid-addon-local",
+                    displayName = "Paid Addon",
+                    sourceConnectionId = "local-1",
+                    billingTier = BillingTier.PAID,
+                    billingConfidence = BillingConfidence.PAID_ALLOWED,
+                ),
+            ),
+        )
+        assertNull(FreeBillingPolicy.assertProbeAllowed(safeCatalog, nowEpochMs = 1_500L))
+        assertNull(FreeBillingPolicy.assertDispatchEligible(safeCatalog, "gemma-2b-q4", nowEpochMs = 1_500L))
+        assertNull(FreeBillingPolicy.assertDispatchEligible(safeCatalog, "phi-4-gguf", nowEpochMs = 1_500L))
+        assertBlocked(safeCatalog, "paid-addon-local", "paid model alongside safe local models")
+        assertBlocked(safeCatalog, "not-in-catalog", "unlisted model ID")
+
+        // 5. Existing local inference functionality remains available under ALLOW_PAID and UNKNOWN
+        val allowPaidLocal = paidLocal.copy(billingMode = BillingMode.ALLOW_PAID)
+        val unknownModeLocal = localProfile(billingMode = BillingMode.UNKNOWN, models = emptyList())
+        assertNull(FreeBillingPolicy.assertProbeAllowed(allowPaidLocal, nowEpochMs = 1_500L))
+        assertNull(FreeBillingPolicy.assertDispatchEligible(allowPaidLocal, "gemma-paid", nowEpochMs = 1_500L))
+        assertNull(FreeBillingPolicy.assertProbeAllowed(unknownModeLocal, nowEpochMs = 1_500L))
+        assertNull(FreeBillingPolicy.assertDispatchEligible(unknownModeLocal, "gemma-local", nowEpochMs = 1_500L))
     }
 }
