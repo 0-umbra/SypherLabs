@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+exec > >(tee emulator-runner.log) 2>&1
 
 MODEL_PATH="${SMOKE_MODEL_PATH:?SMOKE_MODEL_PATH must be set}"
 if [ ! -f "$MODEL_PATH" ]; then

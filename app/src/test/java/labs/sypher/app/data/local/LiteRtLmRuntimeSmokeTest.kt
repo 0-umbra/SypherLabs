@@ -139,7 +139,7 @@ class LiteRtLmRuntimeSmokeTest {
             )
             assertTrue(
                 "Expected positive output token count in Completed event, got $completed",
-                completed.outputTokens > 0,
+                (completed.outputTokens ?: 0) > 0,
             )
         } finally {
             engine.unloadModel()

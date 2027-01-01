@@ -200,7 +200,7 @@ class LiteRtLmAndroidSmokeTest {
                 "Expected streamed token deltas alongside non-blank Completed.fullText, got events=$events",
                 deltas.isNotEmpty(),
             )
-            assertTrue("Expected positive outputTokens, got $completed", completed.outputTokens > 0)
+            assertTrue("Expected positive outputTokens, got $completed", (completed.outputTokens ?: 0) > 0)
         } finally {
             engine.unloadModel()
         }
