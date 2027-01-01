@@ -337,6 +337,14 @@ class ChatViewModel(
         sypherCloudRepository?.dismissGuestBanner()
     }
 
+    fun dismissAuthNotice() {
+        sypherCloudRepository?.dismissAuthNotice()
+    }
+
+    fun dismissConversationError() {
+        sypherCloudRepository?.dismissConversationError()
+    }
+
     fun retryCloudCatalog() {
         viewModelScope.launch {
             sypherCloudRepository?.refreshModels(force = true)

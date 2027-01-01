@@ -25,6 +25,7 @@ import labs.sypher.app.domain.model.BillingMode
 import labs.sypher.app.domain.model.BillingTier
 import labs.sypher.app.domain.model.ChatDispatchResult
 import labs.sypher.app.domain.model.ChatMessageStatus
+import labs.sypher.app.domain.model.ChatRole
 import labs.sypher.app.domain.model.CloudAuthResult
 import labs.sypher.app.domain.model.CloudAuthState
 import labs.sypher.app.domain.model.CloudCatalogState
@@ -783,5 +784,127 @@ class SypherWorkspaceCoordinatorTest {
             apiKey = "sk_live_pollinations_token".toCharArray(),
         )
         assertTrue(freeOnlyPollSave is ConnectionMutationResult.ValidationError)
+    }
+
+    @Test
+    fun `Phase 9 empty cloud done fails closed retries in place surfaces sync error and surfaces session expiry`() = runBlocking {
+        var streamPhase = "empty"
+        var upsertStatus = 500
+        var sessionShouldExpire = false
+        val capturedAssistantIds = CopyOnWriteArrayList<String>()
+
+        cloudServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val path = request.path.orEmpty()
+                return when {
+                    path == "/v1/auth/guest" -> MockResponse().setResponseCode(201).setBody(
+                        """{"mode":"guest","sessionId":"g-p9","guestId":"g-p9","accessToken":"gt-p9","accessExpiresAtEpochMs":9999999999999,"refreshToken":"rt-p9","refreshExpiresAtEpochMs":9999999999999}""",
+                    )
+                    path == "/v1/auth/login" -> MockResponse().setResponseCode(200).setBody(
+                        """{"mode":"user","sessionId":"s-p9","user":{"id":"u-p9","username":"alice"},"accessToken":"at-p9","accessExpiresAtEpochMs":9999999999999,"refreshToken":"rt-p9-user","refreshExpiresAtEpochMs":9999999999999}""",
+                    )
+                    path == "/v1/auth/refresh" -> MockResponse().setResponseCode(401).setBody(
+                        """{"error":{"code":"REFRESH_REVOKED","message":"Session revoked."}}""",
+                    )
+                    path.startsWith("/v1/models") -> MockResponse().setResponseCode(200).setBody(
+                        """{"status":"ok","configuredProviders":["openrouter"],"models":[{"id":"qwen/qwen3:free","provider":"openrouter","sourceId":"openrouter","billingTier":"free"}]}""",
+                    )
+                    path == "/v1/conversations" && request.method == "POST" -> MockResponse().setResponseCode(201).setBody(
+                        """{"conversation":{"id":"conv-p9","userId":"u-p9","title":"Empty test","activeModelId":"qwen/qwen3:free","messageCount":0,"createdAtEpochMs":1,"updatedAtEpochMs":1}}""",
+                    )
+                    path.startsWith("/v1/conversations?") -> MockResponse().setResponseCode(200).setBody(
+                        """{"conversations":[{"id":"conv-p9","userId":"u-p9","title":"Empty test","activeModelId":"qwen/qwen3:free","messageCount":2,"createdAtEpochMs":1,"updatedAtEpochMs":2}],"hasMore":false}""",
+                    )
+                    path == "/v1/conversations/conv-p9/messages" && request.method == "POST" -> {
+                        if (upsertStatus != 200) {
+                            MockResponse().setResponseCode(upsertStatus).setBody(
+                                """{"error":{"code":"SYNC_ERR","message":"Cloud database temporarily unavailable."}}""",
+                            )
+                        } else {
+                            MockResponse().setResponseCode(200).setBody("""{"messages":[]}""")
+                        }
+                    }
+                    path == "/v1/chat/stream" -> {
+                        if (sessionShouldExpire) {
+                            return MockResponse().setResponseCode(401).setBody(
+                                """{"error":{"code":"TOKEN_EXPIRED","message":"Expired"}}""",
+                            )
+                        }
+                        val reqBody = request.body.readUtf8()
+                        Regex(""""assistantMessageId":"([^"]+)"""").find(reqBody)?.groupValues?.getOrNull(1)?.let {
+                            capturedAssistantIds.add(it)
+                        }
+                        when (streamPhase) {
+                            "empty" -> MockResponse()
+                                .setResponseCode(200)
+                                .addHeader("Content-Type", "text/event-stream")
+                                .setBody(
+                                    "event: start\ndata: {\"requestId\":\"r-empty\"}\n\n" +
+                                        "event: done\ndata: {\"finishReason\":\"stop\"}\n\n",
+                                )
+                            else -> MockResponse()
+                                .setResponseCode(200)
+                                .addHeader("Content-Type", "text/event-stream")
+                                .setBody(
+                                    "event: start\ndata: {\"requestId\":\"r-ok\"}\n\n" +
+                                        "event: delta\ndata: {\"text\":\"Recovered reply\"}\n\n" +
+                                        "event: done\ndata: {\"finishReason\":\"stop\"}\n\n",
+                                )
+                        }
+                    }
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        val coordinator = createCoordinator()
+        withTimeout(10_000) {
+            coordinator.activeSelection.first { it is ActiveChatSelection.CloudReady }
+        }
+
+        // Sign in as Alice cleanly
+        val signInRes = coordinator.signIn("alice", "password123")
+        assertTrue(signInRes is CloudAuthResult.Success)
+        assertTrue(coordinator.authState.value is CloudAuthState.SignedIn)
+
+        // 1. Upstream completes [done] with 0 deltas -> MUST fail closed as retryable Empty Response & surface sync failure!
+        val dispatch1 = coordinator.sendMessage("Trigger empty response")
+        assertTrue(dispatch1 is ChatDispatchResult.Started)
+        withTimeout(10_000) {
+            while (coordinator.isStreaming.first()) delay(20)
+            coordinator.messages.first { it.size == 2 && it.last().status == ChatMessageStatus.FAILED }
+        }
+        val emptyErrMsg = coordinator.messages.first().last()
+        assertEquals(ChatRole.ERROR, emptyErrMsg.role)
+        assertTrue(emptyErrMsg.retryable)
+        assertTrue(emptyErrMsg.statusLabel.contains("Empty Response"))
+        assertTrue(coordinator.conversationError.value?.contains("cloud sync failed", ignoreCase = true) == true)
+
+        // 2. Retrying in-place MUST reuse the exact same assistantId & clear conversationError once sync succeeds!
+        streamPhase = "ok"
+        upsertStatus = 200
+        val retryDispatch = coordinator.retryLastTurn()
+        assertTrue(retryDispatch is ChatDispatchResult.Started)
+        withTimeout(10_000) {
+            while (coordinator.isStreaming.first()) delay(20)
+            coordinator.messages.first { it.size == 2 && it.last().status == ChatMessageStatus.COMPLETED }
+        }
+        assertEquals(2, capturedAssistantIds.size)
+        assertEquals(capturedAssistantIds[0], capturedAssistantIds[1])
+        assertEquals("Recovered reply", coordinator.messages.first().last().content)
+        assertNull(coordinator.conversationError.value)
+
+        // 3. Session expiration mid-turn downgrades safely without leaking private history AND surfaces statusNotice + error!
+        sessionShouldExpire = true
+        coordinator.sendMessage("Turn after token revoked")
+        withTimeout(10_000) {
+            while (coordinator.isStreaming.first()) delay(20)
+            coordinator.authState.first { it is CloudAuthState.Guest && it.statusNotice != null }
+        }
+        val degradedAuth = coordinator.authState.value as CloudAuthState.Guest
+        assertTrue(degradedAuth.statusNotice!!.contains("expired", ignoreCase = true))
+        val visibleGuestMsgs = coordinator.messages.first()
+        assertFalse(visibleGuestMsgs.any { it.content == "Recovered reply" })
+        assertTrue(visibleGuestMsgs.any { it.role == ChatRole.ERROR && it.statusLabel.contains("Session Expired") })
     }
 }

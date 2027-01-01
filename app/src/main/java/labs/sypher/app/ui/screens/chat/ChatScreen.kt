@@ -107,6 +107,8 @@ fun ChatScreen(
     onDeleteConversation: (String) -> Unit = {},
     onOpenAccountAccess: () -> Unit = {},
     onDismissGuestBanner: () -> Unit = {},
+    onDismissAuthNotice: () -> Unit = {},
+    onDismissConversationError: () -> Unit = {},
     onRetryCloudCatalog: () -> Unit = {},
 ) {
     val tokens = LocalSypherTokens.current
@@ -317,6 +319,42 @@ fun ChatScreen(
                 }
             }
             HorizontalDivider(thickness = 1.dp, color = tokens.hairline)
+        }
+
+        val statusNotice = auth.statusNotice
+        val showStatusNoticeBanner = statusNotice != null && (
+            uiState.cloudCatalogState !is CloudCatalogState.Error ||
+                uiState.messages.isNotEmpty() ||
+                statusNotice.contains("expired", ignoreCase = true)
+            )
+        if (showStatusNoticeBanner && statusNotice != null) {
+            NoticeBanner(
+                icon = Icons.Outlined.ErrorOutline,
+                title = "Sypher Cloud Session Notice",
+                message = statusNotice,
+                modifier = Modifier.padding(horizontal = spacing.screenHorizontal, vertical = 8.dp),
+                actionLabel = if (auth is CloudAuthState.Guest) "Sign In" else "Dismiss",
+                onAction = {
+                    onDismissAuthNotice()
+                    if (auth is CloudAuthState.Guest) {
+                        onOpenAccountAccess()
+                    }
+                },
+                strongBorder = true,
+            )
+        }
+
+        val convError = uiState.conversationError
+        if (convError != null) {
+            NoticeBanner(
+                icon = Icons.Outlined.CloudOff,
+                title = "Cloud Sync Notice",
+                message = convError,
+                modifier = Modifier.padding(horizontal = spacing.screenHorizontal, vertical = 8.dp),
+                actionLabel = "Dismiss",
+                onAction = onDismissConversationError,
+                strongBorder = true,
+            )
         }
 
         // Conversation canvas

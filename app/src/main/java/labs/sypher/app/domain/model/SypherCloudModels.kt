@@ -26,13 +26,15 @@ data class CloudSourceStatus(
 )
 
 sealed interface CloudAuthState {
+    val statusNotice: String?
+
     data class Guest(
         val sessionId: String? = null,
         val guestId: String? = null,
         val isSessionActive: Boolean = false,
         val isEndpointConfigured: Boolean = false,
         val quota: CloudQuotaStatus? = null,
-        val statusNotice: String? = null,
+        override val statusNotice: String? = null,
     ) : CloudAuthState
 
     data class SignedIn(
@@ -40,7 +42,7 @@ sealed interface CloudAuthState {
         val username: String,
         val sessionId: String,
         val quota: CloudQuotaStatus? = null,
-        val statusNotice: String? = null,
+        override val statusNotice: String? = null,
     ) : CloudAuthState
 }
 

@@ -42,6 +42,7 @@ import labs.sypher.app.domain.model.DiscoveryCategory
 import labs.sypher.app.domain.model.GatewayCapabilities
 import labs.sypher.app.domain.model.GatewayChatMessage
 import labs.sypher.app.domain.model.GatewayChatRequest
+import labs.sypher.app.domain.model.GatewayChatResponse
 import labs.sypher.app.domain.model.GatewayFailure
 import labs.sypher.app.domain.model.GatewayMessageRole
 import labs.sypher.app.domain.model.GatewayProbeResult
@@ -580,6 +581,117 @@ class LocalInferenceGatewayAndRepositoryTest {
             assertFalse(dlRepo.transferStates.value.containsKey(spec.id))
         } finally {
             slowServer.shutdown()
+        }
+    }
+
+    @Test
+    fun `Phase 9 empty local completion fails closed in gateway sendCompletion and PersistentChatRepository`() = runBlocking {
+        val modelFile = File(tempFolder.root, "empty_test.litertlm")
+        val (size, sha) = writeValidLiteRtLm(modelFile)
+        val installed = LocalInstalledModel(
+            id = "empty-local",
+            displayName = "Empty Local Model",
+            filename = modelFile.name,
+            filePath = modelFile.absolutePath,
+            sizeBytes = size,
+            sha256 = sha,
+            contextLengthTokens = 2048,
+            estimatedRamMb = 2048,
+            supportsGpu = false,
+            promptFormat = LocalPromptFormat.CHAT_ML,
+            sourceType = LocalModelSourceType.CUSTOM_IMPORT,
+            licenseLabel = "Custom .litertlm (Unverified)",
+            installedAtEpochMs = 1L,
+            trustState = LocalModelTrustState.UNVERIFIED_CUSTOM_IMPORT,
+        )
+        val localRepo = InMemoryLocalModelRepository(
+            initialModels = listOf(installed),
+            initialBackend = LocalRuntimeBackend.CPU,
+        )
+        val emptyEngine = FakeLocalInferenceEngine(
+            streamedDeltas = emptyList(),
+            completedText = "",
+        )
+        val gateway = LocalInferenceGateway(localDescriptor, localRepo, emptyEngine)
+        val profile = ProviderConnectionProfile(
+            id = "local-empty",
+            displayName = "On-Device Local",
+            kind = ProviderKind.LOCAL_INFERENCE,
+            baseUrl = "local://on-device",
+            authScheme = AuthScheme.NONE_LOCAL,
+            credentialState = labs.sypher.app.domain.model.CredentialStorageState.NOT_REQUIRED,
+            status = labs.sypher.app.domain.model.ConnectionStatus.VERIFIED,
+            notes = "",
+            createdAtEpochMs = 1L,
+            billingMode = BillingMode.FREE_ONLY,
+        )
+
+        val probeResult = gateway.probeConnection(profile) as GatewayProbeResult.Verified
+        val probedProfile = profile.copy(discoveredModels = probeResult.models)
+        val directResp = gateway.sendCompletion(
+            probedProfile,
+            GatewayChatRequest(
+                requestId = "req-empty-local",
+                modelId = installed.id,
+                messages = listOf(GatewayChatMessage(GatewayMessageRole.USER, "Hello")),
+            ),
+        )
+        assertTrue("Expected Failed, got $directResp", directResp is GatewayChatResponse.Failed)
+        assertTrue(
+            "Expected MalformedResponse, got ${(directResp as GatewayChatResponse.Failed).failure}",
+            directResp.failure is GatewayFailure.MalformedResponse,
+        )
+
+        val dsScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val ds: DataStore<Preferences> = PreferenceDataStoreFactory.create(
+                scope = dsScope,
+                produceFile = { tempFolder.newFile("conn_empty.preferences_pb") },
+            )
+            val vault = AndroidKeystoreCredentialVault(FakeKeyProvider(), InMemoryEncryptedCredentialStore())
+            val registry = Phase2ProviderGatewayRegistry(
+                credentialVault = vault,
+                localModelRepository = localRepo,
+                localInferenceEngine = emptyEngine,
+            )
+            val connectionRepo = FoundationConnectionRepository(
+                store = DataStoreConnectionProfileStore(ds),
+                gatewayRegistry = registry,
+                credentialVault = vault,
+            )
+            val saved = connectionRepo.saveConnection(
+                draft = ProviderConnectionDraft(
+                    displayName = "On-Device Local",
+                    kind = ProviderKind.LOCAL_INFERENCE,
+                    baseUrl = "local://on-device",
+                    authScheme = AuthScheme.NONE_LOCAL,
+                    billingMode = BillingMode.FREE_ONLY,
+                ),
+            ) as ConnectionMutationResult.Saved
+            connectionRepo.probeConnection(saved.profile.id)
+
+            val prefs = InMemPrefs(
+                UserPreferences(
+                    activeConnectionId = saved.profile.id,
+                    activeModelId = installed.id,
+                ),
+            )
+            val chatRepo = PersistentChatRepository(
+                historyStore = InMemoryChatHistoryStore(),
+                connectionRepository = connectionRepo,
+                preferencesRepository = prefs,
+                gatewayRegistry = registry,
+            )
+            chatRepo.sendMessage("Hi local")
+            val msgs = chatRepo.messages.first { list ->
+                list.any { it.status == ChatMessageStatus.FAILED }
+            }
+            val failed = msgs.last()
+            assertEquals(ChatRole.ERROR, failed.role)
+            assertTrue(failed.retryable)
+            assertTrue(failed.statusLabel.contains("Empty Response"))
+        } finally {
+            dsScope.cancel()
         }
     }
 }

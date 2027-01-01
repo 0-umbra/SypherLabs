@@ -4,11 +4,11 @@ Self-contained Node.js 22+ managed AI gateway, session authentication service, q
 
 ## What It Implements
 
-- **Server-Side Managed AI Gateway** (`src/upstream/providerCatalog.mjs`, `src/upstream/providerRouter.mjs`):
-  - Holds `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, and `OPENAI_API_KEY` strictly server-side (`process.env`).
-  - Probes only configured upstream providers (`/v1/models`, `/v1beta/models`, `/models`), filters out non-chat models (embeddings, image/audio/realtime/TTS/Veo/moderation), and optionally restricts models via `SYPHER_CLOUD_ALLOWED_MODELS`.
-  - If no upstream provider keys are configured, `/v1/models` honestly returns `models: []` with `status: "no_upstream_providers_configured"` rather than fabricating models.
-  - Streams unified SSE frames (`start`, `delta`, `usage`, `done`, `error`) over `POST /v1/chat/stream` (including Anthropic cache token accounting, Gemini safety block error surfacing, and system+turn validation) and propagates client disconnect cancellation immediately to the upstream HTTP request via `AbortController`.
+- **Server-Side Managed AI Gateway** (`src/upstream/providerCatalog.mjs`, `src/upstream/providerRouter.mjs`, `src/upstream/billingGuard.mjs`, `src/upstream/sourceCooldownRegistry.mjs`):
+  - Holds provider credentials strictly server-side (`process.env`), defaulting to `SYPHER_BILLING_MODE=FREE_ONLY` (fail-closed zero-price verification for OpenRouter `:free`/`openrouter/free`, operator-confirmed allowlists for Groq, Google Gemini, and Cloudflare Workers AI, and automatic blocking of paid `OPENAI_API_KEY`/`ANTHROPIC_API_KEY` routes unless `SYPHER_BILLING_MODE=ALLOW_PAID`).
+  - Probes only configured and billing-eligible upstream providers, filters out non-chat models (embeddings, image/audio/realtime/TTS/Veo/moderation), and optionally restricts models via `SYPHER_CLOUD_ALLOWED_MODELS`.
+  - If no upstream provider keys (or eligible `FREE_ONLY` sources) are configured, `/v1/models` honestly returns `models: []` with `status: "no_upstream_providers_configured"` rather than fabricating models.
+  - Streams unified SSE frames (`start`, `delta`, `usage`, `done`, `error`) over `POST /v1/chat/stream` with pre-output failover across verified free fallback chains (`SYPHER_FREE_FALLBACK_GROUPS`), DB-backed monotonic source/model cooldowns, fail-closed `UPSTREAM_EMPTY_RESPONSE` handling if an upstream returns zero text deltas, and immediate `AbortController` cancellation propagation on client disconnect.
 - **Operational Readiness & HTTP Hardening** (`src/routes/health.mjs`, `src/httpHelpers.mjs`, `src/server.mjs`, `src/db/postgresStore.mjs`):
   - `GET /health` executes a live `store.ping()` database check (`200 ok` when healthy, `503 degraded` when unreachable).
   - Strict default-deny CORS (`SYPHER_CORS_ALLOWED_ORIGINS`), `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'`, `Cross-Origin-Resource-Policy: same-site`, and production `Strict-Transport-Security`.
@@ -22,7 +22,7 @@ Self-contained Node.js 22+ managed AI gateway, session authentication service, q
   - Cursor-paginated `GET /v1/conversations` and `GET /v1/conversations/:id/messages`.
   - Strict `WHERE id = ? AND user_id = ?` authorization using the verified JWT `sub` claim.
   - Idempotent `POST /v1/conversations/import` (`import_batch_id` + `client_message_id` uniqueness) for safe guest-to-account conversation transfer without duplicate messages.
-  - Versioned SQL migrations (`001_initial_*`, `002_guest_abuse_controls_*`, `003_token_reservations_*`) supporting both PostgreSQL (`DATABASE_URL` with optional `pg` dependency) and built-in SQLite (`SQLITE_PATH`, default `./data/sypher-cloud.sqlite`).
+  - Versioned SQL migrations (`001_initial_*`, `002_guest_abuse_controls_*`, `003_token_reservations_*`, `004_source_cooldowns_*`) supporting both PostgreSQL (`DATABASE_URL` with optional `pg` dependency) and built-in SQLite (`SQLITE_PATH`, default `./data/sypher-cloud.sqlite`).
 - **Rate Limits, Quotas & Guest Abuse Protection** (`src/security/`, `src/db/`):
   - **Privacy-preserving server-side network signal**: `getClientIp()` resolves peer IP using right-indexed `SYPHER_TRUST_PROXY` / `SYPHER_TRUST_PROXY_HOPS` validation (`net.isIP`, preventing forged left-hand `X-Forwarded-For` prefixes) and normalizes IPv4-mapped IPv6 and ephemeral IPv6 addresses to `/64` prefixes. It is hashed with a keyed HMAC-SHA256 (`SYPHER_ABUSE_HMAC_SECRET` or a subkey derived from `SYPHER_ACCESS_TOKEN_SECRET`); raw IPs are never written to the database. `clientInstallId` is treated purely as unverified optional metadata and never relied on for device identity or quota enforcement.
   - **Persistent atomic guest session issuance limits** (`guest_issuance_ledger`): atomically caps hourly (`SYPHER_GUEST_ISSUANCE_HOURLY_LIMIT`, default `5`) and daily (`SYPHER_GUEST_ISSUANCE_DAILY_LIMIT`, default `10`) guest session creation per network signal inside SQLite (`BEGIN IMMEDIATE`) and PostgreSQL (`SELECT ... FOR UPDATE` in deterministic ascending window order) transactions so concurrent requests and restarts cannot bypass caps.
@@ -63,7 +63,7 @@ cd backend
 npm test           # SQLite unit, integration, and concurrency tests
 npm run security-check
 # Bounded real-provider verification (reports BLOCKED per provider if API key is missing):
-OPENAI_API_KEY=... ANTHROPIC_API_KEY=... GEMINI_API_KEY=... npm run test:live
+OPENROUTER_API_KEY=... GROQ_API_KEY=... GEMINI_API_KEY=... OPENAI_API_KEY=... ANTHROPIC_API_KEY=... npm run test:live
 # With a live temporary PostgreSQL database & `npm install` (for `pg`):
 DATABASE_URL=postgresql://user:pass@127.0.0.1:5432/sypher_test npm run migrate
 DATABASE_URL=postgresql://user:pass@127.0.0.1:5432/sypher_test npm run test:postgres
@@ -78,8 +78,9 @@ See [`docs/DEPLOYMENT.md`](../docs/DEPLOYMENT.md) for the complete deployment & 
    - `NODE_ENV=production`
    - `SYPHER_ACCESS_TOKEN_SECRET`: minimum 32 random characters (`node -e "console.log(require('crypto').randomBytes(48).toString('base64url'))"`).
    - `SYPHER_ABUSE_HMAC_SECRET`: minimum 32 random characters for network HMAC hashing.
-   - Upstream keys for the providers you want enabled: `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, and/or `OPENAI_API_KEY`.
-   - Optional: `SYPHER_CLOUD_ALLOWED_MODELS` to pin specific model IDs and `SYPHER_CORS_ALLOWED_ORIGINS` if browser origins require CORS.
+   - Upstream keys & free-tier confirmations:
+     - Default `SYPHER_BILLING_MODE=FREE_ONLY` enables `OPENROUTER_API_KEY` (`:free` / `openrouter/free` zero-price models), `GROQ_API_KEY` (requires `SYPHER_GROQ_FREE_PLAN_CONFIRMED=true` + `SYPHER_GROQ_FREE_MODELS`), `GEMINI_API_KEY` (requires `SYPHER_GEMINI_BILLING_DISABLED_CONFIRMED=true` + `SYPHER_GEMINI_FREE_MODELS`), and Cloudflare Workers AI (`CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN`, `SYPHER_CLOUDFLARE_FREE_PLAN_CONFIRMED=true`, `SYPHER_CLOUDFLARE_OVERAGE_PROTECTED=true`, `SYPHER_CLOUDFLARE_FREE_MODELS`), while blocking paid `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` routes unless `SYPHER_BILLING_MODE=ALLOW_PAID` is explicitly set.
+   - Optional: `SYPHER_CLOUD_ALLOWED_MODELS` to pin specific model IDs, `SYPHER_FREE_FALLBACK_GROUPS` for cross-source failover chains, and `SYPHER_CORS_ALLOWED_ORIGINS` if browser origins require CORS.
 3. **Host Options**:
    - **Render**: Use `backend/render.yaml` (Blueprint for Web Service + PostgreSQL).
    - **Container / Fly.io / Cloud Run**: Build and run `backend/Dockerfile` with `PORT=8787`, non-root `node` user, and `SYPHER_TRUST_PROXY=true` behind TLS termination.

@@ -960,3 +960,96 @@ test('mid-stream stream timeout and pre-delta TCP socket drop classify into cool
     await upstream.close();
   }
 });
+
+test('Phase 9: zero-delta upstream SSE completion triggers failover and fails closed with UPSTREAM_EMPTY_RESPONSE', async () => {
+  const upstream = await startMockUpstreamServer();
+  const srv = await startTestCloudServer({
+    sqlitePath: ':memory:',
+    openrouterApiKey: 'sk-or-v1-empty-check-123',
+    openrouterBaseUrl: `${upstream.baseUrl}/openrouter/api/v1`,
+    groqApiKey: 'gsk_empty_check_123',
+    groqBaseUrl: `${upstream.baseUrl}/groq/openai/v1`,
+    groqFreePlanConfirmed: true,
+    groqFreeModels: 'openai/gpt-oss-120b',
+    freeFallbackGroups: 'openrouter::openai/gpt-oss-120b:free|groq::openai/gpt-oss-120b',
+    guestRpm: 100,
+    guestDailyTokens: 5000,
+  });
+
+  try {
+    const guest = await apiJson(srv.baseUrl, '/v1/auth/guest', { method: 'POST', body: {} });
+    const token = guest.json.accessToken;
+
+    // 1. OpenRouter completes [DONE] with zero deltas -> fails over automatically to Groq
+    upstream.state.nextOpenRouterBehavior = { emptyStreamDone: true };
+    const failoverRes = await fetch(`${srv.baseUrl}/v1/chat/stream`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({
+        modelId: 'openai/gpt-oss-120b:free',
+        messages: [{ role: 'user', content: 'empty primary triggers fallback' }],
+      }),
+    });
+    assert.equal(failoverRes.status, 200);
+    const failoverEvents = await collectSseEvents(failoverRes);
+    const failoverDone = failoverEvents.find((e) => e.event === 'done');
+    assert.ok(failoverDone, 'Expected failover completion after empty primary stream');
+    assert.equal(failoverDone.data.sourceId, 'groq');
+    assert.equal(failoverDone.data.fallbackUsed, true);
+    assert.equal(
+      srv.app.cooldownRegistry.getCandidateStatus({
+        sourceId: 'openrouter',
+        upstreamModelId: 'openai/gpt-oss-120b:free',
+      }).cooldownReason,
+      'UPSTREAM_EMPTY_RESPONSE',
+    );
+
+    // 2. When allowFallback=false and OpenRouter returns zero deltas, server emits UPSTREAM_EMPTY_RESPONSE,
+    //    charges 0 tokens, and never inserts a phantom empty COMPLETED assistant row.
+    await srv.app.store.clearSourceCooldown({ scopeKey: 'model:openrouter::openai/gpt-oss-120b:free' });
+    await srv.app.cooldownRegistry.loadFromStore();
+
+    const reg = await apiJson(srv.baseUrl, '/v1/auth/register', {
+      method: 'POST',
+      body: { username: 'empty_guard_user', password: 'StrongPassword!99' },
+    });
+    const userTok = reg.json.accessToken;
+    const conv = await apiJson(srv.baseUrl, '/v1/conversations', {
+      method: 'POST',
+      token: userTok,
+      body: { title: 'Empty Check' },
+    });
+    const convId = conv.json.conversation.id;
+
+    const tokensBefore = (await apiJson(srv.baseUrl, '/v1/models', { token: userTok })).json.quota.tokensUsedToday;
+    upstream.state.nextOpenRouterBehavior = { emptyStreamDone: true };
+    const emptyNoFallbackRes = await fetch(`${srv.baseUrl}/v1/chat/stream`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${userTok}` },
+      body: JSON.stringify({
+        modelId: 'openai/gpt-oss-120b:free',
+        allowFallback: false,
+        conversationId: convId,
+        userMessageId: 'u-empty-1',
+        assistantMessageId: 'a-empty-1',
+        messages: [{ role: 'user', content: 'should error on empty stream' }],
+      }),
+    });
+    assert.equal(emptyNoFallbackRes.status, 200);
+    const emptyEvents = await collectSseEvents(emptyNoFallbackRes);
+    const errEvent = emptyEvents.find((e) => e.event === 'error');
+    assert.ok(errEvent, 'Expected error event on zero-delta completion');
+    assert.equal(errEvent.data.code, 'UPSTREAM_EMPTY_RESPONSE');
+    assert.equal(errEvent.data.retryable, true);
+    assert.equal(emptyEvents.some((e) => e.event === 'done'), false);
+
+    const tokensAfter = (await apiJson(srv.baseUrl, '/v1/models', { token: userTok })).json.quota.tokensUsedToday;
+    assert.equal(tokensAfter, tokensBefore);
+
+    const persistedMsgs = await apiJson(srv.baseUrl, `/v1/conversations/${convId}/messages`, { token: userTok });
+    assert.equal(persistedMsgs.json.messages.length, 0);
+  } finally {
+    await srv.close();
+    await upstream.close();
+  }
+});

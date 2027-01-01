@@ -8,8 +8,8 @@ This document describes how to deploy the **Sypher Cloud Gateway (`backend/`)** 
 
 | Area | Status | Notes |
 | --- | --- | --- |
-| Gateway code, DB migrations (`001`–`003`), CORS/HSTS/CSP, live `/health` DB ping, advisory migration locking, quota reservations, and Android v0.5.0 integration | **Implemented** | Complete in `backend/` and `app/` (`arena/83dc9c85-sypherlabs`). |
-| SQLite unit, gateway, security, and mock multi-provider tests (`npm run migrate`, `npm test`, `npm run security-check`) | **CI-Tested / Local Pass** | Runs locally (`21/21` gateway/unit + `9/9` security tests) and in `.github/workflows/backend-ci.yml`. |
+| Gateway code, DB migrations (`001`–`004`), CORS/HSTS/CSP, live `/health` DB ping, advisory migration locking, `FREE_ONLY` billing guard + cooldowns, quota reservations, and Android integration | **Implemented** | Complete in `backend/` and `app/`. |
+| SQLite unit, gateway, security, and mock multi-provider tests (`npm run migrate`, `npm test`, `npm run security-check`) | **CI-Tested / Local Pass** | Runs locally (`30/30` gateway/unit/routing + `9/9` security tests) and in `.github/workflows/backend-ci.yml`. |
 | Live PostgreSQL migration + concurrency + `ping()` suite (`npm run test:postgres`) | **CI-Tested** | Runs in `.github/workflows/backend-ci.yml` against `postgres:16-alpine` (requires `DATABASE_URL` locally). |
 | Android unit tests, Robolectric UI tests, Lint, `apksigner` / `aapt2` metadata check, and debug APK build (`sypher-labs-v0.5.0-debug-apk`) | **CI-Tested** | Runs in `.github/workflows/android-ci.yml`. |
 | Public HTTPS cloud deployment (Render / Fly.io / Cloud Run) | **Blocked (External Prerequisites Missing)** | No Render API key, cloud deploy credentials, or provisioned production Postgres `DATABASE_URL` exist in this environment. |
@@ -21,10 +21,14 @@ This document describes how to deploy the **Sypher Cloud Gateway (`backend/`)** 
 ## 1. Required External Prerequisites Before Going Live
 
 1. **At least one real AI provider API key** (server-side only):
-   - `OPENAI_API_KEY`
-   - `ANTHROPIC_API_KEY`
-   - `GEMINI_API_KEY`
-   - Recommended: set hard monthly spend limits inside the OpenAI, Anthropic, and Google AI billing dashboards so provider billing caps backstop gateway token quotas.
+   - **Default `SYPHER_BILLING_MODE=FREE_ONLY`** (recommended for public free gateways; blocks `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` paid routes):
+     - `OPENROUTER_API_KEY` (strictly serves zero-price `:free` / `openrouter/free` models)
+     - `GROQ_API_KEY` + `SYPHER_GROQ_FREE_PLAN_CONFIRMED=true` + `SYPHER_GROQ_FREE_MODELS=...`
+     - `GEMINI_API_KEY` + `SYPHER_GEMINI_BILLING_DISABLED_CONFIRMED=true` + `SYPHER_GEMINI_FREE_MODELS=...`
+     - `CLOUDFLARE_ACCOUNT_ID` + `CLOUDFLARE_API_TOKEN` + `SYPHER_CLOUDFLARE_FREE_PLAN_CONFIRMED=true` + `SYPHER_CLOUDFLARE_OVERAGE_PROTECTED=true` + `SYPHER_CLOUDFLARE_FREE_MODELS=...`
+   - **Paid mode (`SYPHER_BILLING_MODE=ALLOW_PAID` only if explicitly desired)**:
+     - `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, plus any non-free models.
+   - Recommended: set hard monthly spend limits inside your provider billing dashboards so provider billing caps backstop gateway token quotas.
 2. **Cryptographic secrets** (server-side only, >=32 random chars):
    - `SYPHER_ACCESS_TOKEN_SECRET`: generates/verifies HMAC-SHA256 access tokens (`node -e "console.log(require('crypto').randomBytes(48).toString('base64url'))"`).
    - `SYPHER_ABUSE_HMAC_SECRET`: keyed HMAC-SHA256 network signal hashing (`node -e "console.log(require('crypto').randomBytes(48).toString('base64url'))"`).
@@ -45,10 +49,10 @@ This document describes how to deploy the **Sypher Cloud Gateway (`backend/`)** 
    - `sypher-cloud-db` (`PostgreSQL`, linked via `DATABASE_URL`)
    - Auto-generated `SYPHER_ACCESS_TOKEN_SECRET` and `SYPHER_ABUSE_HMAC_SECRET`
    - `SYPHER_TRUST_PROXY=true`, `SYPHER_TRUST_PROXY_HOPS=1`, `SYPHER_PG_SSL_MODE=auto` (automatically enforces verified TLS `{ rejectUnauthorized: true }` for external multi-label managed Postgres hostnames while preserving `undefined` for single-label internal Render hostnames like `dpg-...`)
-3. In Render Dashboard -> Environment for `sypher-cloud-gateway`, supply at least one provider secret (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`) and optionally `SYPHER_CLOUD_ALLOWED_MODELS` (comma-separated allowlist).
+3. In Render Dashboard -> Environment for `sypher-cloud-gateway`, keep `SYPHER_BILLING_MODE=FREE_ONLY` (default) and supply free-tier provider configuration (for example `OPENROUTER_API_KEY`, or `GROQ_API_KEY` / `GEMINI_API_KEY` / Cloudflare Workers AI with their required `*_CONFIRMED` and `*_FREE_MODELS` allowlists) — or switch `SYPHER_BILLING_MODE=ALLOW_PAID` if deliberately attaching paid `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` keys — and optionally `SYPHER_CLOUD_ALLOWED_MODELS` / `SYPHER_FREE_FALLBACK_GROUPS`.
 4. **Important Free-Tier Caveats**:
    - Render Free Web Services sleep after **15 minutes of inactivity** and incur **30–60 second cold starts** (Android `SypherCloudApiClient` uses a 65s REST call timeout, preserves waking/offline errors without masking them as auth failures, and exposes a `Retry Sypher Cloud` action in Chat to recover cleanly).
-   - Render Free PostgreSQL instances expire **30 days after creation** and do not run `preDeployCommand` on some free plans (`node src/index.mjs` runs advisory-locked idempotent SQL migrations `001..003` at boot automatically so concurrent or Free deploys remain migration-safe). Upgrade to Starter (`plan: starter`) or attach an external Neon/Supabase Postgres URL (`SYPHER_PG_SSL_MODE=require`) for always-on public service.
+   - Render Free PostgreSQL instances expire **30 days after creation** and do not run `preDeployCommand` on some free plans (`node src/index.mjs` runs advisory-locked idempotent SQL migrations `001..004` at boot automatically so concurrent or Free deploys remain migration-safe). Upgrade to Starter (`plan: starter`) or attach an external Neon/Supabase Postgres URL (`SYPHER_PG_SSL_MODE=require`) for always-on public service.
 
 ---
 
@@ -68,7 +72,8 @@ docker run -d \
   -e SYPHER_ABUSE_HMAC_SECRET="$(openssl rand -base64 48)" \
   -e SYPHER_TRUST_PROXY=true \
   -e SYPHER_TRUST_PROXY_HOPS=1 \
-  -e OPENAI_API_KEY="sk-..." \
+  -e SYPHER_BILLING_MODE=FREE_ONLY \
+  -e OPENROUTER_API_KEY="sk-or-..." \
   sypher-cloud-gateway:0.5.0
 ```
 
@@ -91,8 +96,11 @@ Security posture of `backend/Dockerfile`:
 | `SYPHER_ABUSE_HMAC_SECRET` | Derived fallback | Dedicated HMAC-SHA256 secret for guest network signal hashing (never logs or stores raw IPs). |
 | `SYPHER_TRUST_PROXY` | `false` (`true` behind proxy) | Enables right-indexed `X-Forwarded-For` peer resolution (`SYPHER_TRUST_PROXY_HOPS`, default `1`). |
 | `SYPHER_CORS_ALLOWED_ORIGINS` | `""` (deny cross-origin) | Comma-separated exact browser origins permitted via CORS; native Android clients do not send `Origin`. |
-| `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY` | Optional (server-only) | Enables live upstream catalog discovery and streaming for each provider. |
-| `SYPHER_CLOUD_ALLOWED_MODELS` | `""` (all discovered chat models) | Optional comma-separated allowlist controlling exact exposed models and cost exposure. |
+| `SYPHER_BILLING_MODE` | `FREE_ONLY` | `FREE_ONLY` enforces strict free-tier verification & blocks `OPENAI_API_KEY`/`ANTHROPIC_API_KEY`; `ALLOW_PAID` permits paid routes. |
+| `OPENROUTER_API_KEY`, `GROQ_API_KEY`, `GEMINI_API_KEY`, `CLOUDFLARE_*` | Optional (server-only) | Enables live upstream catalog discovery and streaming (`GROQ`, `GEMINI`, and `CLOUDFLARE` require explicit `*_CONFIRMED` + `*_FREE_MODELS` flags under `FREE_ONLY`). |
+| `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` | Optional (server-only, blocked under `FREE_ONLY`) | Enables OpenAI/Anthropic shared-gateway routes only when `SYPHER_BILLING_MODE=ALLOW_PAID`. |
+| `SYPHER_FREE_FALLBACK_GROUPS` | `""` | Optional semicolon-separated cross-source fallback chains (`source::model|source::model`). |
+| `SYPHER_CLOUD_ALLOWED_MODELS` | `""` (all eligible models) | Optional comma-separated allowlist controlling exact exposed models and cost exposure. |
 
 ---
 
@@ -121,7 +129,7 @@ Run these against the deployed public gateway URL (`CLOUD_URL=https://your-gatew
 2. **Real AI provider verification (bounded prompts, per provider)**:
    ```bash
    cd backend
-   OPENAI_API_KEY=... ANTHROPIC_API_KEY=... GEMINI_API_KEY=... npm run test:live
+   OPENROUTER_API_KEY=... GROQ_API_KEY=... GEMINI_API_KEY=... OPENAI_API_KEY=... ANTHROPIC_API_KEY=... npm run test:live
    ```
    Each configured provider validates `/health`, `/v1/models`, real Guest streaming (`delta`, `usage`, `done`, quota deduction), Signed-In persisted conversation streaming, and strict cross-user isolation (`404`). Providers without keys report `BLOCKED`.
 3. **Android APK wiring & release signing** (run locally or in release pipeline with owner keystore):

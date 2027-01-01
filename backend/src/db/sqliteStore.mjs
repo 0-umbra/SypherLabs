@@ -593,6 +593,7 @@ export class SqliteStore {
            model_id, provider_id, source_id, billing_tier, error_detail, retryable, input_tokens, output_tokens, total_tokens, created_at
          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(conversation_id, client_message_id) DO UPDATE SET
+           role = excluded.role,
            content = excluded.content,
            status = excluded.status,
            status_label = excluded.status_label,

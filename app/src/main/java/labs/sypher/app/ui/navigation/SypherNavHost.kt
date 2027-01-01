@@ -407,6 +407,8 @@ private fun SypherNavHost(
                 onDeleteConversation = viewModel::deleteConversation,
                 onOpenAccountAccess = { onOpenAccountModal(false) },
                 onDismissGuestBanner = viewModel::dismissGuestBanner,
+                onDismissAuthNotice = viewModel::dismissAuthNotice,
+                onDismissConversationError = viewModel::dismissConversationError,
                 onRetryCloudCatalog = viewModel::retryCloudCatalog,
             )
         }

@@ -695,6 +695,45 @@ test('PostgreSQL FREE_ONLY failover persists upstream_source_state cooldowns acr
       const syncedPgMsg = pgSync.json.messages.find((m) => m.id === 'pg-a-1');
       assert.equal(syncedPgMsg.sourceId, 'groq');
       assert.equal(syncedPgMsg.billingTier, 'FREE');
+
+      // Verify upsertMessages in PostgreSQL updates role on conflict when retrying an error turn
+      await apiJson(srvFreeRestarted.baseUrl, `/v1/conversations/${pgConvId}/messages`, {
+        method: 'POST',
+        token: pgTok,
+        body: {
+          messages: [
+            {
+              id: 'pg-retry-1',
+              role: 'error',
+              content: 'Initial failure',
+              status: 'FAILED',
+              retryable: true,
+              timestampEpochMs: Date.now(),
+            },
+          ],
+        },
+      });
+      const pgRetried = await apiJson(srvFreeRestarted.baseUrl, `/v1/conversations/${pgConvId}/messages`, {
+        method: 'POST',
+        token: pgTok,
+        body: {
+          activeModelId: 'openai/gpt-oss-120b',
+          messages: [
+            {
+              id: 'pg-retry-1',
+              role: 'assistant',
+              content: 'Succeeded on retry',
+              status: 'COMPLETED',
+              retryable: false,
+              timestampEpochMs: Date.now() + 10,
+            },
+          ],
+        },
+      });
+      assert.equal(pgRetried.status, 200);
+      const retriedPgMsg = pgRetried.json.messages.find((m) => m.id === 'pg-retry-1');
+      assert.equal(retriedPgMsg.role, 'assistant');
+      assert.equal(retriedPgMsg.status, 'COMPLETED');
     } finally {
       await resetTestDatabaseTables(srvFreeRestarted.app.store);
       await srvFreeRestarted.close();

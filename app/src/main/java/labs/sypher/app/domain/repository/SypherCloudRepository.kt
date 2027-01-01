@@ -37,6 +37,7 @@ interface SypherCloudRepository {
     suspend fun declineGuestTransfer()
     fun dismissGuestBanner()
     fun dismissAuthNotice()
+    fun dismissConversationError() {}
     suspend fun loadConversations(refresh: Boolean = true)
     suspend fun loadMoreConversations()
     suspend fun openConversation(conversationId: String)

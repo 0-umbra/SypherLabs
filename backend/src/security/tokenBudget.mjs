@@ -6,6 +6,7 @@ const PRE_OUTPUT_ZERO_TOKEN_ERRORS = new Set([
   'UPSTREAM_REJECTED',
   'UPSTREAM_REDIRECT_BLOCKED',
   'UPSTREAM_NETWORK_ERROR',
+  'UPSTREAM_EMPTY_RESPONSE',
 ]);
 
 export function estimateInputTokens(messages, systemDirective = null) {
