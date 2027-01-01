@@ -48,6 +48,7 @@ import labs.sypher.app.domain.model.GatewayChatMessage
 import labs.sypher.app.domain.model.GatewayFailure
 import labs.sypher.app.domain.model.GatewayMessageRole
 import labs.sypher.app.domain.model.GatewayStreamEvent
+import labs.sypher.app.domain.model.OAuthExpiryState
 import labs.sypher.app.domain.model.GatewayUsage
 import labs.sypher.app.domain.model.GuestTransferOffer
 import labs.sypher.app.domain.model.GuestTransferOutcome
@@ -228,14 +229,28 @@ internal class SypherWorkspaceCoordinator(
                 )
             }
             if (pinnedConn.isAuthExpired(now)) {
+                val unknownExpiry = pinnedConn.oauthMetadata?.effectiveExpiryState() == OAuthExpiryState.UNKNOWN
                 return@combine ActiveChatSelection.Unavailable(
-                    headline = "OAuth Credential Expired",
-                    explanation = "Your OAuth credential for \"${pinnedConn.displayName}\" has expired. Re-authorize in Connections (no refresh token is issued).",
+                    headline = if (unknownExpiry) "OAuth Credential Invalid" else "OAuth Credential Expired",
+                    explanation = if (unknownExpiry) {
+                        "Your OAuth credential for \"${pinnedConn.displayName}\" has unknown or invalid expiry. Re-authorize in Connections."
+                    } else {
+                        "Your OAuth credential for \"${pinnedConn.displayName}\" has expired. Re-authorize in Connections (no refresh token is issued)."
+                    },
                     configuredDraftCount = connections.size,
                     verifiedCount = verifiedByok.size,
                 )
             }
             if (pinnedConn.discoveredModels.isEmpty()) {
+                val blocked = FreeBillingPolicy.assertDispatchEligible(pinnedConn, prefs.activeModelId.orEmpty(), now)
+                if (blocked != null) {
+                    return@combine ActiveChatSelection.Unavailable(
+                        headline = "Model Blocked by Billing Policy",
+                        explanation = blocked.userMessage,
+                        configuredDraftCount = connections.size,
+                        verifiedCount = verifiedByok.size,
+                    )
+                }
                 return@combine ActiveChatSelection.Unavailable(
                     headline = "No Models Discovered",
                     explanation = "\"${pinnedConn.displayName}\" has zero eligible models under ${pinnedConn.billingMode.name}. Refresh discovery or switch providers.",
@@ -260,7 +275,11 @@ internal class SypherWorkspaceCoordinator(
                     )
                 }
             }
-            val model = matchedModel ?: pinnedConn.discoveredModels.first()
+            val model = matchedModel
+                ?: pinnedConn.discoveredModels.firstOrNull {
+                    FreeBillingPolicy.assertDispatchEligible(pinnedConn, it.id, now) == null
+                }
+                ?: pinnedConn.discoveredModels.first()
             FreeBillingPolicy.assertDispatchEligible(pinnedConn, model.id, now)?.let { failure ->
                 return@combine ActiveChatSelection.Unavailable(
                     headline = "Model Blocked by Billing Policy",
@@ -285,12 +304,18 @@ internal class SypherWorkspaceCoordinator(
         }
 
         if (!useCloudExplicit) {
-            val fallbackByok = verifiedByok.firstOrNull {
-                !it.isAuthExpired(now) && it.discoveredModels.isNotEmpty()
+            val fallbackByok = verifiedByok.firstOrNull { conn ->
+                !conn.isAuthExpired(now) && conn.discoveredModels.any { m ->
+                    FreeBillingPolicy.assertDispatchEligible(conn, m.id, now) == null
+                }
             }
             if (fallbackByok != null) {
-                val chosenModel = fallbackByok.discoveredModels.firstOrNull { it.id == prefs.activeModelId }
-                    ?: fallbackByok.discoveredModels.first()
+                val chosenModel = fallbackByok.discoveredModels.firstOrNull {
+                    it.id == prefs.activeModelId &&
+                        FreeBillingPolicy.assertDispatchEligible(fallbackByok, it.id, now) == null
+                } ?: fallbackByok.discoveredModels.first {
+                    FreeBillingPolicy.assertDispatchEligible(fallbackByok, it.id, now) == null
+                }
                 return@combine ActiveChatSelection.Ready(fallbackByok, chosenModel)
             }
         }

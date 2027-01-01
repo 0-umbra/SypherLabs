@@ -128,6 +128,7 @@ class Phase2ProviderGatewayRegistry(
         clientFactory = clientFactory,
         responseLimits = responseLimits,
         catalogPageSize = anthropicCatalogPageSize,
+        clock = clock,
     )
 
     private val geminiGateway = GoogleGeminiGateway(
@@ -136,6 +137,7 @@ class Phase2ProviderGatewayRegistry(
         clientFactory = clientFactory,
         responseLimits = responseLimits,
         catalogPageSize = geminiCatalogPageSize,
+        clock = clock,
     )
 
     private val unavailableLocalGateway = object : ProviderGateway {
@@ -181,18 +183,21 @@ class Phase2ProviderGatewayRegistry(
             credentialVault = credentialVault,
             clientFactory = clientFactory,
             responseLimits = responseLimits,
+            clock = clock,
         ),
         ProviderKind.CLOUD_API to OpenAiCompatibleGateway(
             descriptor = cloudApiDescriptor,
             credentialVault = credentialVault,
             clientFactory = clientFactory,
             responseLimits = responseLimits,
+            clock = clock,
         ),
         ProviderKind.SELF_HOSTED to OpenAiCompatibleGateway(
             descriptor = selfHostedDescriptor,
             credentialVault = credentialVault,
             clientFactory = clientFactory,
             responseLimits = responseLimits,
+            clock = clock,
         ),
         ProviderKind.LOCAL_INFERENCE to unavailableLocalGateway,
     )

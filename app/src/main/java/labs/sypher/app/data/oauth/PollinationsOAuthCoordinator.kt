@@ -7,16 +7,19 @@ import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.stringPreferencesKey
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.job
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -42,6 +45,7 @@ import labs.sypher.app.domain.model.FreeProviderPresetId
 import labs.sypher.app.domain.model.FreeProviderPresets
 import labs.sypher.app.domain.model.GatewayProbeResult
 import labs.sypher.app.domain.model.OAuthConnectionMetadata
+import labs.sypher.app.domain.model.OAuthExpiryState
 import labs.sypher.app.domain.model.ProviderConnectionDraft
 import labs.sypher.app.domain.model.ProviderConnectionProfile
 import labs.sypher.app.domain.model.ProviderKind
@@ -57,45 +61,45 @@ import okio.Buffer
 import java.io.IOException
 import java.net.SocketTimeoutException
 import java.net.URI
-import java.net.URLDecoder
 import java.nio.charset.StandardCharsets
-import java.security.MessageDigest
-import java.security.SecureRandom
-import java.util.Base64
+import java.time.Instant
 import javax.net.ssl.SSLException
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
 @Serializable
-data class PendingPkceMetadata(
-    val state: String,
+data class PendingDeviceAuthMetadata(
+    val userCode: String,
+    val verificationUri: String,
+    val verificationUriComplete: String,
     val connectionId: String? = null,
     val displayName: String = FreeProviderPresets.POLLINATIONS_BYOP.displayName,
     val inferenceBaseUrl: String = PollinationsOAuthDefaults.INFERENCE_BASE_URL,
-    val authorizeEndpoint: String = PollinationsOAuthDefaults.AUTHORIZE_URL,
+    val deviceCodeEndpoint: String = PollinationsOAuthDefaults.DEVICE_CODE_URL,
     val tokenEndpoint: String = PollinationsOAuthDefaults.TOKEN_URL,
     val userinfoEndpoint: String? = PollinationsOAuthDefaults.USERINFO_URL,
-    val redirectUri: String = PollinationsOAuthDefaults.REDIRECT_URI,
+    val accountKeyEndpoint: String? = PollinationsOAuthDefaults.ACCOUNT_KEY_URL,
     val clientId: String? = null,
     val budget: Int? = PollinationsOAuthDefaults.DEFAULT_BUDGET_POLLEN,
     val expiryDays: Int? = PollinationsOAuthDefaults.DEFAULT_EXPIRY_DAYS,
     val scope: String? = PollinationsOAuthDefaults.DEFAULT_SCOPE,
+    val pollIntervalSeconds: Long = PollinationsOAuthDefaults.DEFAULT_POLL_INTERVAL_SECONDS,
     val createdAtEpochMs: Long,
     val expiresAtEpochMs: Long,
 )
 
 interface OAuthPendingStore {
-    suspend fun read(): PendingPkceMetadata?
-    suspend fun write(pending: PendingPkceMetadata)
+    suspend fun read(): PendingDeviceAuthMetadata?
+    suspend fun write(pending: PendingDeviceAuthMetadata)
     suspend fun clear()
 }
 
 class InMemoryOAuthPendingStore : OAuthPendingStore {
-    private var current: PendingPkceMetadata? = null
+    private var current: PendingDeviceAuthMetadata? = null
 
-    override suspend fun read(): PendingPkceMetadata? = current
+    override suspend fun read(): PendingDeviceAuthMetadata? = current
 
-    override suspend fun write(pending: PendingPkceMetadata) {
+    override suspend fun write(pending: PendingDeviceAuthMetadata) {
         current = pending
     }
 
@@ -112,17 +116,17 @@ class DataStoreOAuthPendingStore(
         explicitNulls = false
     }
 
-    override suspend fun read(): PendingPkceMetadata? {
+    override suspend fun read(): PendingDeviceAuthMetadata? {
         val prefs = dataStore.data
             .catch { err -> if (err is IOException) emit(emptyPreferences()) else throw err }
             .first()
         val raw = prefs[KEY_PENDING] ?: return null
-        return runCatching { json.decodeFromString(PendingPkceMetadata.serializer(), raw) }.getOrNull()
+        return runCatching { json.decodeFromString(PendingDeviceAuthMetadata.serializer(), raw) }.getOrNull()
     }
 
-    override suspend fun write(pending: PendingPkceMetadata) {
+    override suspend fun write(pending: PendingDeviceAuthMetadata) {
         dataStore.edit { prefs ->
-            prefs[KEY_PENDING] = json.encodeToString(PendingPkceMetadata.serializer(), pending)
+            prefs[KEY_PENDING] = json.encodeToString(PendingDeviceAuthMetadata.serializer(), pending)
         }
     }
 
@@ -133,9 +137,21 @@ class DataStoreOAuthPendingStore(
     }
 
     private companion object {
-        val KEY_PENDING = stringPreferencesKey("pollinations_oauth_pending_v6")
+        val KEY_PENDING = stringPreferencesKey("pollinations_oauth_device_pending_v7")
     }
 }
+
+@Serializable
+internal data class PollinationsDeviceCodeResponseDto(
+    @SerialName("device_code") val deviceCode: String? = null,
+    @SerialName("user_code") val userCode: String? = null,
+    @SerialName("verification_uri") val verificationUri: String? = null,
+    @SerialName("verification_uri_complete") val verificationUriComplete: String? = null,
+    @SerialName("expires_in") val expiresIn: Long? = null,
+    val interval: Long? = null,
+    val error: String? = null,
+    @SerialName("error_description") val errorDescription: String? = null,
+)
 
 @Serializable
 internal data class PollinationsTokenResponseDto(
@@ -154,12 +170,29 @@ internal data class PollinationsUserinfoDto(
     val name: String? = null,
 )
 
+@Serializable
+internal data class PollinationsAccountKeyDto(
+    val valid: Boolean? = null,
+    val expiresAt: String? = null,
+    val expiresIn: Long? = null,
+    val pollenBudget: Double? = null,
+    val questPollenOnly: Boolean? = null,
+    val userId: String? = null,
+)
+
+data class ResolvedOAuthExpiry(
+    val expiresAtEpochMs: Long?,
+    val expiryState: OAuthExpiryState,
+    val isAcceptable: Boolean,
+    val rejectionReason: String? = null,
+)
+
 data class PollinationsOAuthConfig(
-    val authorizeEndpoint: String = PollinationsOAuthDefaults.AUTHORIZE_URL,
+    val deviceCodeEndpoint: String = PollinationsOAuthDefaults.DEVICE_CODE_URL,
     val tokenEndpoint: String = PollinationsOAuthDefaults.TOKEN_URL,
     val userinfoEndpoint: String? = PollinationsOAuthDefaults.USERINFO_URL,
+    val accountKeyEndpoint: String? = PollinationsOAuthDefaults.ACCOUNT_KEY_URL,
     val inferenceBaseUrl: String = PollinationsOAuthDefaults.INFERENCE_BASE_URL,
-    val redirectUri: String = PollinationsOAuthDefaults.REDIRECT_URI,
     val clientId: String? = null,
     val budget: Int? = PollinationsOAuthDefaults.DEFAULT_BUDGET_POLLEN,
     val expiryDays: Int? = PollinationsOAuthDefaults.DEFAULT_EXPIRY_DAYS,
@@ -168,9 +201,14 @@ data class PollinationsOAuthConfig(
 
 sealed interface OAuthAuthorizationState {
     data object Idle : OAuthAuthorizationState
-    data class AwaitingCallback(
-        val authorizeUrl: String,
+    data object RequestingCode : OAuthAuthorizationState
+    data class AwaitingDeviceApproval(
+        val userCode: String,
+        val verificationUri: String,
+        val verificationUriComplete: String,
         val displayName: String,
+        val pollIntervalSeconds: Long,
+        val expiresAtEpochMs: Long,
     ) : OAuthAuthorizationState
 
     data class Exchanging(val displayName: String) : OAuthAuthorizationState
@@ -183,51 +221,68 @@ sealed interface OAuthAuthorizationState {
 }
 
 sealed interface OAuthStartOutcome {
-    data class Ready(val authorizeUrl: String) : OAuthStartOutcome
+    data class Ready(
+        val userCode: String,
+        val verificationUri: String,
+        val verificationUriComplete: String,
+        val pollIntervalSeconds: Long,
+        val expiresAtEpochMs: Long,
+    ) : OAuthStartOutcome
+
     data class Error(val message: String) : OAuthStartOutcome
 }
 
-sealed interface OAuthCallbackOutcome {
-    data object Ignored : OAuthCallbackOutcome
+sealed interface DevicePollOutcome {
+    data class Pending(val nextIntervalSeconds: Long) : DevicePollOutcome
     data class Connected(
         val profile: ProviderConnectionProfile,
         val probeResult: GatewayProbeResult?,
-    ) : OAuthCallbackOutcome
+    ) : DevicePollOutcome
 
-    data class Failed(val message: String) : OAuthCallbackOutcome
+    data class Failed(val message: String) : DevicePollOutcome
+    data object Expired : DevicePollOutcome
+    data object Cancelled : DevicePollOutcome
 }
 
 object PollinationsOAuthDefaults {
     const val PROVIDER_ID = "pollinations"
-    const val AUTHORIZE_URL = "https://enter.pollinations.ai/authorize"
+    const val DEVICE_CODE_URL = "https://enter.pollinations.ai/api/device/code"
     const val TOKEN_URL = "https://enter.pollinations.ai/api/oauth/token"
     const val USERINFO_URL = "https://enter.pollinations.ai/api/oauth/userinfo"
+    const val ACCOUNT_KEY_URL = "https://enter.pollinations.ai/api/account/key"
     const val INFERENCE_BASE_URL = "https://gen.pollinations.ai/v1"
-    const val REDIRECT_SCHEME = "sypher"
-    const val REDIRECT_HOST = "pollinations.sypher.app"
-    const val REDIRECT_PATH = "/oauth/callback"
-    const val REDIRECT_URI = "$REDIRECT_SCHEME://$REDIRECT_HOST$REDIRECT_PATH"
+    const val DEVICE_CODE_GRANT_TYPE = "urn:ietf:params:oauth:grant-type:device_code"
     const val DEFAULT_BUDGET_POLLEN = 5
     const val MAX_LINK_BUDGET_POLLEN = 10
     const val DEFAULT_EXPIRY_DAYS = 7
+    const val MAX_EXPIRY_DAYS = 365
     const val DEFAULT_SCOPE = "profile"
-    const val PENDING_VERIFIER_ALIAS = "pollinations_oauth_pending_verifier_v6"
-    const val PENDING_TTL_MS = 10 * 60 * 1000L
+    const val DEFAULT_POLL_INTERVAL_SECONDS = 10L
+    const val MIN_POLL_INTERVAL_SECONDS = 1L
+    const val MAX_POLL_INTERVAL_SECONDS = 60L
+    const val SLOW_DOWN_INCREMENT_SECONDS = 5L
+    const val DEFAULT_DEVICE_TTL_SECONDS = 1800L
+    const val MAX_DEVICE_TTL_SECONDS = 3600L
+    const val PENDING_DEVICE_CODE_ALIAS = "pollinations_oauth_pending_device_code_v7"
+    const val MS_PER_DAY = 86_400_000L
 }
 
 /**
- * Hardened OAuth 2.1 Authorization Code + PKCE (S256) coordinator for Pollinations BYOP.
+ * Hardened RFC 8628 Device Authorization Grant coordinator for Pollinations BYOP.
  *
- * Security invariants:
- * - PKCE `code_verifier` (32 SecureRandom bytes -> 43-char unpadded base64url) is sealed in
- *   Android Keystore via [CredentialVault], never persisted in plaintext DataStore.
- * - Constant-time `state` comparison via [MessageDigest.isEqual] prevents cross-site callback spoofing.
- * - Pending verifier + state are strictly single-use and burned immediately upon matching callback,
- *   expiry, or cancellation.
- * - Token exchange enforces [EndpointValidator], [ProviderHttpClientFactory] (modern TLS, SSRF DNS
- *   pinning, redirect blocking), bounded reads, and `CharArray` buffer zeroing.
- * - Pollinations issues opaque `sk_...` access tokens with no refresh token (`supportsRefresh = false`);
- *   expired tokens fail closed and require explicit user re-authorization.
+ * Security & lifecycle invariants:
+ * - No custom URI scheme deep-link callback is registered or trusted (`sypher://` removed);
+ *   authorization runs via `POST /api/device/code` + browser approval at `verification_uri_complete`
+ *   + background polling at `POST /api/oauth/token`.
+ * - `device_code` is sealed in Android Keystore via [CredentialVault], never written to DataStore.
+ * - `verification_uri` and `verification_uri_complete` are validated via [EndpointValidator] and
+ *   must share scheme and host with the configured `deviceCodeEndpoint`.
+ * - `sk_...` credentials have no refresh tokens (`supportsRefresh = false`) and strict expiry:
+ *   - `expires_in > 0` -> [OAuthExpiryState.KNOWN]
+ *   - `expires_in <= 0` -> [OAuthExpiryState.UNKNOWN] (rejected immediately, never falls back)
+ *   - `expires_in == null` -> inspects `/api/account/key` for a valid positive expiry; if still
+ *     absent and requested `expiryDays` is in `1..365`, applies [OAuthExpiryState.CONSERVATIVE_FALLBACK];
+ *     otherwise [OAuthExpiryState.UNKNOWN] and fails closed without probing `/models`.
  */
 class PollinationsOAuthCoordinator(
     private val credentialVault: CredentialVault,
@@ -236,334 +291,527 @@ class PollinationsOAuthCoordinator(
     private val clientFactory: ProviderHttpClientFactory = ProviderHttpClientFactory(),
     private val responseLimits: GatewayResponseLimits = GatewayResponseLimits(),
     private val defaultConfig: PollinationsOAuthConfig = PollinationsOAuthConfig(),
+    private val coroutineScope: CoroutineScope? = null,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val clock: () -> Long = { System.currentTimeMillis() },
 ) {
     private val mutex = Mutex()
-    private val secureRandom = SecureRandom()
+    private val pollJobLock = Any()
+    private var activePollJob: Job? = null
     private val stateMutable = MutableStateFlow<OAuthAuthorizationState>(OAuthAuthorizationState.Idle)
     val state: StateFlow<OAuthAuthorizationState> = stateMutable.asStateFlow()
 
-    fun isMatchingRedirectUri(rawUri: String?): Boolean {
-        val trimmed = rawUri?.trim()?.takeIf { it.isNotEmpty() } ?: return false
-        val parsed = runCatching { URI(trimmed) }.getOrNull() ?: return false
-        return parsed.scheme.equals(PollinationsOAuthDefaults.REDIRECT_SCHEME, ignoreCase = true) &&
-            parsed.host.equals(PollinationsOAuthDefaults.REDIRECT_HOST, ignoreCase = true) &&
-            parsed.path == PollinationsOAuthDefaults.REDIRECT_PATH
+    suspend fun resumePendingIfActive() {
+        val resumed = mutex.withLock {
+            if (stateMutable.value !is OAuthAuthorizationState.Idle) return@withLock false
+            val stored = pendingStore.read() ?: return@withLock false
+            if (clock() > stored.expiresAtEpochMs) {
+                burnPendingStateLocked()
+                return@withLock false
+            }
+            val hasDeviceCode = when (
+                val res = credentialVault.withCredential(
+                    PollinationsOAuthDefaults.PENDING_DEVICE_CODE_ALIAS,
+                ) { chars -> chars.isNotEmpty() }
+            ) {
+                is CredentialUseResult.Success -> res.value
+                else -> false
+            }
+            if (!hasDeviceCode) {
+                burnPendingStateLocked()
+                return@withLock false
+            }
+            stateMutable.value = OAuthAuthorizationState.AwaitingDeviceApproval(
+                userCode = stored.userCode,
+                verificationUri = stored.verificationUri,
+                verificationUriComplete = stored.verificationUriComplete,
+                displayName = stored.displayName,
+                pollIntervalSeconds = stored.pollIntervalSeconds,
+                expiresAtEpochMs = stored.expiresAtEpochMs,
+            )
+            true
+        }
+        if (resumed && coroutineScope != null) {
+            launchBackgroundPolling()
+        }
     }
 
-    suspend fun startAuthorization(
+    suspend fun startDeviceAuthorization(
         existingConnectionId: String? = null,
         displayName: String = FreeProviderPresets.POLLINATIONS_BYOP.displayName,
         clientIdOverride: String? = null,
         budgetOverride: Int? = null,
         expiryDaysOverride: Int? = null,
         configOverride: PollinationsOAuthConfig? = null,
-    ): OAuthStartOutcome = mutex.withLock {
+        autoStartPolling: Boolean = coroutineScope != null,
+    ): OAuthStartOutcome {
+        cancelBackgroundPolling()
+
         val cfg = configOverride ?: defaultConfig
         val cleanName = displayName.trim().ifBlank { FreeProviderPresets.POLLINATIONS_BYOP.displayName }
         val cleanClientId = (clientIdOverride ?: cfg.clientId)?.trim()?.takeIf { it.isNotEmpty() }
-        if (cleanClientId != null &&
-            !(cleanClientId.startsWith("pk_") || cleanClientId.startsWith("https://"))
-        ) {
-            val msg = "OAuth client_id must be omitted (keyless), start with pk_, or use an https:// URL."
+        if (cleanClientId != null && !cleanClientId.startsWith("pk_")) {
+            val msg = "Pollinations Device Flow client_id must be omitted (keyless) or start with pk_."
             stateMutable.value = OAuthAuthorizationState.Failed(msg)
-            return@withLock OAuthStartOutcome.Error(msg)
+            return OAuthStartOutcome.Error(msg)
         }
 
-        val authorizeValidation = validateEndpointUrl("Pollinations Authorize", cfg.authorizeEndpoint)
-        if (authorizeValidation is EndpointValidationResult.Invalid) {
-            val msg = authorizeValidation.errors.joinToString(" ")
+        val deviceVal = validateEndpointUrl("Pollinations Device Code", cfg.deviceCodeEndpoint)
+        if (deviceVal is EndpointValidationResult.Invalid) {
+            val msg = deviceVal.errors.joinToString(" ")
             stateMutable.value = OAuthAuthorizationState.Failed(msg)
-            return@withLock OAuthStartOutcome.Error(msg)
+            return OAuthStartOutcome.Error(msg)
         }
-        val tokenValidation = validateEndpointUrl("Pollinations Token", cfg.tokenEndpoint)
-        if (tokenValidation is EndpointValidationResult.Invalid) {
-            val msg = tokenValidation.errors.joinToString(" ")
+        val tokenVal = validateEndpointUrl("Pollinations Token", cfg.tokenEndpoint)
+        if (tokenVal is EndpointValidationResult.Invalid) {
+            val msg = tokenVal.errors.joinToString(" ")
             stateMutable.value = OAuthAuthorizationState.Failed(msg)
-            return@withLock OAuthStartOutcome.Error(msg)
+            return OAuthStartOutcome.Error(msg)
         }
-        val inferenceValidation = validateEndpointUrl(cleanName, cfg.inferenceBaseUrl)
-        if (inferenceValidation is EndpointValidationResult.Invalid) {
-            val msg = inferenceValidation.errors.joinToString(" ")
+        val inferenceVal = validateEndpointUrl(cleanName, cfg.inferenceBaseUrl)
+        if (inferenceVal is EndpointValidationResult.Invalid) {
+            val msg = inferenceVal.errors.joinToString(" ")
             stateMutable.value = OAuthAuthorizationState.Failed(msg)
-            return@withLock OAuthStartOutcome.Error(msg)
+            return OAuthStartOutcome.Error(msg)
         }
 
-        val normalizedAuthorize = (authorizeValidation as EndpointValidationResult.Valid).normalizedBaseUrl
-        val normalizedToken = (tokenValidation as EndpointValidationResult.Valid).normalizedBaseUrl
-        val normalizedInference = (inferenceValidation as EndpointValidationResult.Valid).normalizedBaseUrl
+        val normalizedDevice = (deviceVal as EndpointValidationResult.Valid).normalizedBaseUrl
+        val normalizedToken = (tokenVal as EndpointValidationResult.Valid).normalizedBaseUrl
+        val normalizedInference = (inferenceVal as EndpointValidationResult.Valid).normalizedBaseUrl
         val normalizedUserinfo = cfg.userinfoEndpoint?.trim()?.takeIf { it.isNotEmpty() }?.let { rawUi ->
             when (val uiVal = validateEndpointUrl("Pollinations Userinfo", rawUi)) {
                 is EndpointValidationResult.Valid -> uiVal.normalizedBaseUrl
                 is EndpointValidationResult.Invalid -> {
                     val msg = uiVal.errors.joinToString(" ")
                     stateMutable.value = OAuthAuthorizationState.Failed(msg)
-                    return@withLock OAuthStartOutcome.Error(msg)
+                    return OAuthStartOutcome.Error(msg)
+                }
+            }
+        }
+        val normalizedAccountKey = cfg.accountKeyEndpoint?.trim()?.takeIf { it.isNotEmpty() }?.let { rawAk ->
+            when (val akVal = validateEndpointUrl("Pollinations Account Key", rawAk)) {
+                is EndpointValidationResult.Valid -> akVal.normalizedBaseUrl
+                is EndpointValidationResult.Invalid -> {
+                    val msg = akVal.errors.joinToString(" ")
+                    stateMutable.value = OAuthAuthorizationState.Failed(msg)
+                    return OAuthStartOutcome.Error(msg)
                 }
             }
         }
 
-        val authorizeHttp = normalizedAuthorize.toHttpUrlOrNull()
-        if (authorizeHttp == null) {
-            val msg = "Invalid Pollinations authorize endpoint URL."
+        val budget = (budgetOverride ?: cfg.budget)?.coerceIn(1, PollinationsOAuthDefaults.MAX_LINK_BUDGET_POLLEN)
+        val rawExpiryDays = expiryDaysOverride ?: cfg.expiryDays
+        val expiryDays = rawExpiryDays?.takeIf { it in 1..PollinationsOAuthDefaults.MAX_EXPIRY_DAYS }
+        if (rawExpiryDays != null && expiryDays == null) {
+            val msg = "Pollinations key expiry must be between 1 and ${PollinationsOAuthDefaults.MAX_EXPIRY_DAYS} days."
             stateMutable.value = OAuthAuthorizationState.Failed(msg)
-            return@withLock OAuthStartOutcome.Error(msg)
+            return OAuthStartOutcome.Error(msg)
+        }
+        val scope = cfg.scope?.trim()?.takeIf { it.isNotEmpty() }
+
+        stateMutable.value = OAuthAuthorizationState.RequestingCode
+        val deviceCodeResult = requestDeviceCode(
+            deviceVal = deviceVal,
+            deviceEndpointUrl = normalizedDevice,
+            clientId = cleanClientId,
+            scope = scope,
+            budget = budget,
+            expiryDays = expiryDays,
+        )
+
+        if (deviceCodeResult is DeviceCodeRequestOutcome.Error) {
+            stateMutable.value = OAuthAuthorizationState.Failed(deviceCodeResult.message)
+            return OAuthStartOutcome.Error(deviceCodeResult.message)
         }
 
-        val verifierBytes = ByteArray(32)
-        val stateBytes = ByteArray(24)
-        var verifierString = ""
-        var verifierChars: CharArray? = null
-        try {
-            secureRandom.nextBytes(verifierBytes)
-            secureRandom.nextBytes(stateBytes)
-            verifierString = Base64.getUrlEncoder().withoutPadding().encodeToString(verifierBytes)
-            val stateToken = Base64.getUrlEncoder().withoutPadding().encodeToString(stateBytes)
-            val challengeBytes = MessageDigest.getInstance("SHA-256")
-                .digest(verifierString.toByteArray(StandardCharsets.US_ASCII))
-            val codeChallenge = Base64.getUrlEncoder().withoutPadding().encodeToString(challengeBytes)
+        val issued = deviceCodeResult as DeviceCodeRequestOutcome.Issued
+        if (issued.expiresInSeconds != null && issued.expiresInSeconds <= 0L) {
+            issued.deviceCodeChars.fill('\u0000')
+            val msg = "Pollinations returned an already-expired device_code."
+            stateMutable.value = OAuthAuthorizationState.Failed(msg)
+            return OAuthStartOutcome.Error(msg)
+        }
+        val expectedDeviceUri = runCatching { URI(normalizedDevice) }.getOrNull()
+        val verifiedUri = validateVerificationUrl(issued.verificationUri, expectedDeviceUri)
+        val verifiedCompleteUri = issued.verificationUriComplete?.let {
+            validateVerificationUrl(it, expectedDeviceUri)
+        } ?: verifiedUri
 
-            verifierChars = verifierString.toCharArray()
-            val sealResult = credentialVault.storeCredential(
-                PollinationsOAuthDefaults.PENDING_VERIFIER_ALIAS,
-                verifierChars,
+        if (verifiedUri == null || verifiedCompleteUri == null) {
+            issued.deviceCodeChars.fill('\u0000')
+            val msg = "Pollinations returned an unsafe or mismatched device verification URL."
+            stateMutable.value = OAuthAuthorizationState.Failed(msg)
+            return OAuthStartOutcome.Error(msg)
+        }
+
+        val now = clock()
+        val ttlSeconds = issued.expiresInSeconds
+            ?.takeIf { it > 0L }
+            ?.coerceAtMost(PollinationsOAuthDefaults.MAX_DEVICE_TTL_SECONDS)
+            ?: PollinationsOAuthDefaults.DEFAULT_DEVICE_TTL_SECONDS
+        val pollInterval = (issued.intervalSeconds ?: PollinationsOAuthDefaults.DEFAULT_POLL_INTERVAL_SECONDS)
+            .coerceIn(
+                PollinationsOAuthDefaults.MIN_POLL_INTERVAL_SECONDS,
+                PollinationsOAuthDefaults.MAX_POLL_INTERVAL_SECONDS,
             )
-            if (sealResult !is CredentialVaultResult.Stored) {
-                val msg = when (sealResult) {
-                    is CredentialVaultResult.Invalidated -> sealResult.reason
-                    is CredentialVaultResult.Unavailable -> sealResult.reason
-                    else -> "Failed to seal OAuth PKCE verifier in Android Keystore."
+
+        val pending = PendingDeviceAuthMetadata(
+            userCode = issued.userCode,
+            verificationUri = verifiedUri,
+            verificationUriComplete = verifiedCompleteUri,
+            connectionId = existingConnectionId?.takeIf { it.isNotBlank() },
+            displayName = cleanName,
+            inferenceBaseUrl = normalizedInference,
+            deviceCodeEndpoint = normalizedDevice,
+            tokenEndpoint = normalizedToken,
+            userinfoEndpoint = normalizedUserinfo,
+            accountKeyEndpoint = normalizedAccountKey,
+            clientId = cleanClientId,
+            budget = budget,
+            expiryDays = expiryDays,
+            scope = scope,
+            pollIntervalSeconds = pollInterval,
+            createdAtEpochMs = now,
+            expiresAtEpochMs = now + ttlSeconds * 1000L,
+        )
+
+        val sealed = mutex.withLock {
+            try {
+                val storeRes = credentialVault.storeCredential(
+                    PollinationsOAuthDefaults.PENDING_DEVICE_CODE_ALIAS,
+                    issued.deviceCodeChars,
+                )
+                if (storeRes !is CredentialVaultResult.Stored) {
+                    val msg = when (storeRes) {
+                        is CredentialVaultResult.Invalidated -> storeRes.reason
+                        is CredentialVaultResult.Unavailable -> storeRes.reason
+                        else -> "Failed to seal OAuth device_code in Android Keystore."
+                    }
+                    burnPendingStateLocked()
+                    stateMutable.value = OAuthAuthorizationState.Failed(msg)
+                    return@withLock msg
                 }
-                stateMutable.value = OAuthAuthorizationState.Failed(msg)
-                return@withLock OAuthStartOutcome.Error(msg)
+                pendingStore.write(pending)
+                stateMutable.value = OAuthAuthorizationState.AwaitingDeviceApproval(
+                    userCode = pending.userCode,
+                    verificationUri = pending.verificationUri,
+                    verificationUriComplete = pending.verificationUriComplete,
+                    displayName = pending.displayName,
+                    pollIntervalSeconds = pending.pollIntervalSeconds,
+                    expiresAtEpochMs = pending.expiresAtEpochMs,
+                )
+                null
+            } finally {
+                issued.deviceCodeChars.fill('\u0000')
             }
+        }
 
-            val budget = (budgetOverride ?: cfg.budget)?.coerceIn(1, PollinationsOAuthDefaults.MAX_LINK_BUDGET_POLLEN)
-            val expiryDays = (expiryDaysOverride ?: cfg.expiryDays)?.coerceIn(1, 365)
-            val scope = cfg.scope?.trim()?.takeIf { it.isNotEmpty() }
-            val now = clock()
-            val pending = PendingPkceMetadata(
-                state = stateToken,
-                connectionId = existingConnectionId?.takeIf { it.isNotBlank() },
-                displayName = cleanName,
-                inferenceBaseUrl = normalizedInference,
-                authorizeEndpoint = normalizedAuthorize,
-                tokenEndpoint = normalizedToken,
-                userinfoEndpoint = normalizedUserinfo,
-                redirectUri = cfg.redirectUri,
-                clientId = cleanClientId,
-                budget = budget,
-                expiryDays = expiryDays,
-                scope = scope,
-                createdAtEpochMs = now,
-                expiresAtEpochMs = now + PollinationsOAuthDefaults.PENDING_TTL_MS,
-            )
-            pendingStore.write(pending)
+        if (sealed != null) {
+            return OAuthStartOutcome.Error(sealed)
+        }
 
-            val urlBuilder = authorizeHttp.newBuilder()
-                .addQueryParameter("response_type", "code")
-                .addQueryParameter("redirect_uri", pending.redirectUri)
-                .addQueryParameter("code_challenge", codeChallenge)
-                .addQueryParameter("code_challenge_method", "S256")
-                .addQueryParameter("state", stateToken)
-            if (cleanClientId != null) {
-                urlBuilder.addQueryParameter("client_id", cleanClientId)
-            }
-            if (budget != null) {
-                urlBuilder.addQueryParameter("budget", budget.toString())
-            }
-            if (expiryDays != null) {
-                urlBuilder.addQueryParameter("expiry", expiryDays.toString())
-            }
-            if (scope != null) {
-                urlBuilder.addQueryParameter("scope", scope)
-            }
+        if (autoStartPolling) {
+            launchBackgroundPolling()
+        }
 
-            val authorizeUrl = urlBuilder.build().toString()
-            stateMutable.value = OAuthAuthorizationState.AwaitingCallback(
-                authorizeUrl = authorizeUrl,
-                displayName = cleanName,
-            )
-            OAuthStartOutcome.Ready(authorizeUrl)
-        } finally {
-            verifierBytes.fill(0)
-            stateBytes.fill(0)
-            verifierChars?.fill('\u0000')
+        return OAuthStartOutcome.Ready(
+            userCode = pending.userCode,
+            verificationUri = pending.verificationUri,
+            verificationUriComplete = pending.verificationUriComplete,
+            pollIntervalSeconds = pending.pollIntervalSeconds,
+            expiresAtEpochMs = pending.expiresAtEpochMs,
+        )
+    }
+
+    fun launchBackgroundPolling(scopeOverride: CoroutineScope? = null): Job? {
+        val targetScope = scopeOverride ?: coroutineScope ?: return null
+        return synchronized(pollJobLock) {
+            activePollJob?.cancel()
+            val job = targetScope.launch {
+                awaitDeviceAuthorization(delayFn = { ms -> delay(ms) })
+            }
+            activePollJob = job
+            job
         }
     }
 
-    suspend fun handleCallbackUri(rawUri: String?): OAuthCallbackOutcome {
-        val trimmed = rawUri?.trim()?.takeIf { it.isNotEmpty() }
-            ?: return OAuthCallbackOutcome.Ignored
-        if (!isMatchingRedirectUri(trimmed)) {
-            return OAuthCallbackOutcome.Ignored
+    suspend fun awaitDeviceAuthorization(
+        delayFn: suspend (Long) -> Unit = { ms -> delay(ms) },
+    ): DevicePollOutcome {
+        while (true) {
+            currentCoroutineContext().ensureActive()
+            val pending = mutex.withLock { pendingStore.read() }
+                ?: return DevicePollOutcome.Cancelled
+            val intervalMs = pending.pollIntervalSeconds
+                .coerceIn(
+                    PollinationsOAuthDefaults.MIN_POLL_INTERVAL_SECONDS,
+                    PollinationsOAuthDefaults.MAX_POLL_INTERVAL_SECONDS,
+                ) * 1000L
+            delayFn(intervalMs)
+            when (val outcome = pollDeviceTokenOnce()) {
+                is DevicePollOutcome.Pending -> continue
+                is DevicePollOutcome.Connected,
+                is DevicePollOutcome.Failed,
+                is DevicePollOutcome.Expired,
+                is DevicePollOutcome.Cancelled,
+                -> return outcome
+            }
         }
+    }
 
-        val parsedUri = runCatching { URI(trimmed) }.getOrNull()
-            ?: return failAndReport("Malformed OAuth callback URI.")
-        val params = parseQueryParams(parsedUri.rawQuery)
-
-        val pending: PendingPkceMetadata
-        var verifierChars: CharArray? = null
-        val preflightOutcome: CallbackPreflight = mutex.withLock {
+    suspend fun pollDeviceTokenOnce(): DevicePollOutcome {
+        var deviceCodeChars: CharArray? = null
+        val pending: PendingDeviceAuthMetadata
+        val preflight: PollPreflight = mutex.withLock {
             val stored = pendingStore.read()
-                ?: return@withLock CallbackPreflight.Failed(
-                    "No active Pollinations authorization session found. Start OAuth from Connections.",
-                )
-
+                ?: return@withLock PollPreflight.Cancelled
             val now = clock()
             if (now > stored.expiresAtEpochMs) {
                 burnPendingStateLocked()
-                return@withLock CallbackPreflight.Failed(
-                    "Pollinations OAuth authorization expired before completion. Start again.",
-                )
+                return@withLock PollPreflight.Expired
             }
-
-            val returnedState = params["state"].orEmpty()
-            if (returnedState.isEmpty() || !constantTimeEquals(stored.state, returnedState)) {
-                return@withLock CallbackPreflight.Failed(
-                    "OAuth callback state verification failed. Rejecting unsolicited callback.",
-                )
-            }
-
-            // State matched: immediately burn single-use verifier + pending metadata before network I/O
-            val loadedVerifier = when (
-                val useRes = credentialVault.withCredential(PollinationsOAuthDefaults.PENDING_VERIFIER_ALIAS) { chars ->
-                    chars.copyOf()
-                }
+            val loadedDeviceCode = when (
+                val useRes = credentialVault.withCredential(
+                    PollinationsOAuthDefaults.PENDING_DEVICE_CODE_ALIAS,
+                ) { chars -> chars.copyOf() }
             ) {
                 is CredentialUseResult.Success -> useRes.value
-                CredentialUseResult.Missing -> null
-                is CredentialUseResult.Invalidated -> null
-                is CredentialUseResult.Unavailable -> null
+                CredentialUseResult.Missing,
+                is CredentialUseResult.Invalidated,
+                is CredentialUseResult.Unavailable,
+                -> null
             }
-            burnPendingStateLocked()
-
-            val oauthError = params["error"]?.takeIf { it.isNotBlank() }
-            if (oauthError != null) {
-                loadedVerifier?.fill('\u0000')
-                val desc = params["error_description"]?.takeIf { it.isNotBlank() }
-                val safeMsg = ProviderErrorSanitizer.sanitize(
-                    if (desc != null) "Pollinations authorization denied ($oauthError): $desc"
-                    else "Pollinations authorization denied ($oauthError).",
-                )
-                return@withLock CallbackPreflight.Failed(safeMsg)
-            }
-
-            val code = params["code"]?.trim()?.takeIf { it.isNotEmpty() }
-            if (code == null) {
-                loadedVerifier?.fill('\u0000')
-                return@withLock CallbackPreflight.Failed(
-                    "Pollinations callback did not include an authorization code.",
+            if (loadedDeviceCode == null || loadedDeviceCode.isEmpty()) {
+                burnPendingStateLocked()
+                return@withLock PollPreflight.Failed(
+                    "OAuth device code could not be recovered from Android Keystore. Start authorization again.",
                 )
             }
-            if (loadedVerifier == null || loadedVerifier.isEmpty()) {
-                return@withLock CallbackPreflight.Failed(
-                    "PKCE verifier could not be recovered from Android Keystore. Start OAuth again.",
-                )
-            }
-
-            CallbackPreflight.Ready(
-                pending = stored,
-                code = code,
-                verifierChars = loadedVerifier,
-            )
+            PollPreflight.Ready(pending = stored, deviceCodeChars = loadedDeviceCode)
         }
 
-        when (preflightOutcome) {
-            is CallbackPreflight.Failed -> {
-                return failAndReport(preflightOutcome.message)
+        when (preflight) {
+            PollPreflight.Cancelled -> return DevicePollOutcome.Cancelled
+            PollPreflight.Expired -> {
+                val msg = "Pollinations device authorization code expired before approval. Start again."
+                stateMutable.value = OAuthAuthorizationState.Failed(msg)
+                return DevicePollOutcome.Expired
             }
-            is CallbackPreflight.Ready -> {
-                pending = preflightOutcome.pending
-                verifierChars = preflightOutcome.verifierChars
+            is PollPreflight.Failed -> {
+                stateMutable.value = OAuthAuthorizationState.Failed(preflight.message)
+                return DevicePollOutcome.Failed(preflight.message)
+            }
+            is PollPreflight.Ready -> {
+                pending = preflight.pending
+                deviceCodeChars = preflight.deviceCodeChars
             }
         }
 
-        stateMutable.value = OAuthAuthorizationState.Exchanging(pending.displayName)
-        var accessTokenChars: CharArray? = null
-        try {
-            val tokenExchange = exchangeCodeForToken(
+        val tokenOutcome = try {
+            exchangeDeviceCodeForToken(
                 pending = pending,
-                code = preflightOutcome.code,
-                verifierChars = verifierChars!!,
+                deviceCodeChars = deviceCodeChars!!,
             )
-            verifierChars.fill('\u0000')
+        } finally {
+            deviceCodeChars?.fill('\u0000')
+        }
 
-            when (tokenExchange) {
-                is TokenExchangeOutcome.Error -> return failAndReport(tokenExchange.message)
-                is TokenExchangeOutcome.Success -> {
-                    val tokenStr = tokenExchange.accessToken
-                    accessTokenChars = tokenStr.toCharArray()
-                    val now = clock()
-                    val expiresAt = tokenExchange.expiresInSeconds
-                        ?.takeIf { it > 0L }
-                        ?.let { sec -> now + sec * 1000L }
-
-                    val userinfo = pending.userinfoEndpoint?.let { uiUrl ->
-                        fetchOptionalUserinfo(uiUrl, accessTokenChars!!)
-                    }
-
-                    val oauthMeta = OAuthConnectionMetadata(
-                        providerId = PollinationsOAuthDefaults.PROVIDER_ID,
-                        clientId = pending.clientId,
-                        subject = userinfo?.sub?.takeIf { it.isNotBlank() },
-                        username = userinfo?.preferredUsername?.takeIf { it.isNotBlank() }
-                            ?: userinfo?.name?.takeIf { it.isNotBlank() },
-                        grantedScope = tokenExchange.scope ?: pending.scope,
-                        issuedAtEpochMs = now,
-                        expiresAtEpochMs = expiresAt,
-                        supportsRefresh = false,
-                    )
-
-                    val draft = ProviderConnectionDraft(
-                        id = pending.connectionId,
-                        displayName = pending.displayName,
-                        kind = ProviderKind.OPENAI_COMPATIBLE,
-                        baseUrl = pending.inferenceBaseUrl,
-                        authScheme = AuthScheme.OAUTH_PKCE_KEYSTORE,
-                        presetId = FreeProviderPresetId.POLLINATIONS_BYOP.wireId,
-                        billingMode = BillingMode.FREE_ONLY,
-                        billingTier = BillingTier.MIXED,
-                        billingConfidence = BillingConfidence.USER_AUTHORIZED_BYOP,
-                        oauthMetadata = oauthMeta,
-                    )
-
-                    val saveResult = connectionRepository.saveConnection(
-                        draft = draft,
-                        apiKey = accessTokenChars,
-                        clearStoredCredential = false,
-                    )
-                    accessTokenChars.fill('\u0000')
-
-                    return when (saveResult) {
-                        is ConnectionMutationResult.ValidationError ->
-                            failAndReport(saveResult.errors.joinToString(" "))
-                        is ConnectionMutationResult.Saved -> {
-                            val probeResult = connectionRepository.probeConnection(saveResult.profile.id)
-                            val latestProfile = connectionRepository.connections.first()
-                                .firstOrNull { it.id == saveResult.profile.id }
-                                ?: saveResult.profile
-                            stateMutable.value = OAuthAuthorizationState.Succeeded(
-                                profile = latestProfile,
-                                probeResult = probeResult,
-                            )
-                            OAuthCallbackOutcome.Connected(
-                                profile = latestProfile,
-                                probeResult = probeResult,
-                            )
-                        }
-                    }
+        return when (tokenOutcome) {
+            is DeviceTokenPollResult.AuthorizationPending -> {
+                mutex.withLock {
+                    val latest = pendingStore.read() ?: return@withLock DevicePollOutcome.Cancelled
+                    if (latest.userCode != pending.userCode) return@withLock DevicePollOutcome.Cancelled
+                    DevicePollOutcome.Pending(latest.pollIntervalSeconds)
                 }
             }
-        } finally {
-            verifierChars?.fill('\u0000')
-            accessTokenChars?.fill('\u0000')
+
+            is DeviceTokenPollResult.SlowDown -> {
+                mutex.withLock {
+                    val latest = pendingStore.read() ?: return@withLock DevicePollOutcome.Cancelled
+                    if (latest.userCode != pending.userCode) return@withLock DevicePollOutcome.Cancelled
+                    val nextInterval = maxOf(
+                        latest.pollIntervalSeconds + PollinationsOAuthDefaults.SLOW_DOWN_INCREMENT_SECONDS,
+                        tokenOutcome.retryAfterSeconds ?: 0L,
+                    ).coerceAtMost(PollinationsOAuthDefaults.MAX_POLL_INTERVAL_SECONDS)
+                    val updated = latest.copy(pollIntervalSeconds = nextInterval)
+                    pendingStore.write(updated)
+                    stateMutable.value = OAuthAuthorizationState.AwaitingDeviceApproval(
+                        userCode = updated.userCode,
+                        verificationUri = updated.verificationUri,
+                        verificationUriComplete = updated.verificationUriComplete,
+                        displayName = updated.displayName,
+                        pollIntervalSeconds = updated.pollIntervalSeconds,
+                        expiresAtEpochMs = updated.expiresAtEpochMs,
+                    )
+                    DevicePollOutcome.Pending(nextInterval)
+                }
+            }
+
+            is DeviceTokenPollResult.FatalError -> {
+                mutex.withLock {
+                    val latest = pendingStore.read()
+                    if (latest?.userCode == pending.userCode) {
+                        burnPendingStateLocked()
+                    }
+                }
+                val safe = ProviderErrorSanitizer.sanitize(tokenOutcome.message)
+                stateMutable.value = OAuthAuthorizationState.Failed(safe)
+                if (tokenOutcome.isExpired) DevicePollOutcome.Expired else DevicePollOutcome.Failed(safe)
+            }
+
+            is DeviceTokenPollResult.TransientNetworkError -> {
+                mutex.withLock {
+                    val latest = pendingStore.read() ?: return@withLock DevicePollOutcome.Cancelled
+                    if (latest.userCode != pending.userCode) return@withLock DevicePollOutcome.Cancelled
+                    if (clock() > latest.expiresAtEpochMs) {
+                        burnPendingStateLocked()
+                        val msg = "Pollinations device authorization expired before reaching token server."
+                        stateMutable.value = OAuthAuthorizationState.Failed(msg)
+                        return@withLock DevicePollOutcome.Expired
+                    }
+                    DevicePollOutcome.Pending(latest.pollIntervalSeconds)
+                }
+            }
+
+            is DeviceTokenPollResult.Approved -> {
+                val stillActive = mutex.withLock {
+                    val latest = pendingStore.read()
+                    val matched = latest != null && latest.userCode == pending.userCode
+                    if (matched) {
+                        burnPendingStateLocked()
+                    }
+                    matched
+                }
+                if (!stillActive) {
+                    return DevicePollOutcome.Cancelled
+                }
+
+                stateMutable.value = OAuthAuthorizationState.Exchanging(pending.displayName)
+                finalizeApprovedToken(pending = pending, approved = tokenOutcome)
+            }
         }
     }
 
+    private suspend fun finalizeApprovedToken(
+        pending: PendingDeviceAuthMetadata,
+        approved: DeviceTokenPollResult.Approved,
+    ): DevicePollOutcome {
+        val accessTokenChars = approved.accessToken.toCharArray()
+        try {
+            val now = clock()
+            // Fail closed immediately on explicit <= 0 expires_in before any follow-up call
+            val immediateExpiry = resolveOAuthExpiry(
+                tokenExpiresInSeconds = approved.expiresInSeconds,
+                requestedExpiryDays = pending.expiryDays,
+                nowEpochMs = now,
+            )
+            if (approved.expiresInSeconds != null && !immediateExpiry.isAcceptable) {
+                revokeConnectionIfExisting(pending.connectionId)
+                val msg = immediateExpiry.rejectionReason
+                    ?: "Pollinations returned an invalid OAuth token expiry."
+                stateMutable.value = OAuthAuthorizationState.Failed(msg)
+                return DevicePollOutcome.Failed(msg)
+            }
+
+            // Optional account/key check (resolves missing expires_in if key reports expiry,
+            // and surfaces questPollenOnly / pollenBudget metadata). Never called when expires_in <= 0.
+            val accountKeyInfo = pending.accountKeyEndpoint?.let { akUrl ->
+                fetchOptionalAccountKey(akUrl, accessTokenChars)
+            }
+
+            val resolvedExpiry = resolveOAuthExpiry(
+                tokenExpiresInSeconds = approved.expiresInSeconds,
+                requestedExpiryDays = pending.expiryDays,
+                nowEpochMs = now,
+                accountKeyExpiresInSeconds = accountKeyInfo?.expiresIn,
+                accountKeyExpiresAtIso = accountKeyInfo?.expiresAt,
+                accountKeyValid = accountKeyInfo?.valid,
+            )
+
+            if (!resolvedExpiry.isAcceptable ||
+                resolvedExpiry.expiryState == OAuthExpiryState.UNKNOWN ||
+                resolvedExpiry.expiresAtEpochMs == null
+            ) {
+                revokeConnectionIfExisting(pending.connectionId)
+                val msg = resolvedExpiry.rejectionReason
+                    ?: "Pollinations OAuth token expiry could not be verified and cannot be used safely. Re-authorize with an explicit expiry."
+                stateMutable.value = OAuthAuthorizationState.Failed(msg)
+                return DevicePollOutcome.Failed(msg)
+            }
+
+            val userinfo = pending.userinfoEndpoint?.let { uiUrl ->
+                fetchOptionalUserinfo(uiUrl, accessTokenChars)
+            }
+
+            val oauthMeta = OAuthConnectionMetadata(
+                providerId = PollinationsOAuthDefaults.PROVIDER_ID,
+                clientId = pending.clientId,
+                subject = userinfo?.sub?.takeIf { it.isNotBlank() }
+                    ?: accountKeyInfo?.userId?.takeIf { it.isNotBlank() },
+                username = userinfo?.preferredUsername?.takeIf { it.isNotBlank() }
+                    ?: userinfo?.name?.takeIf { it.isNotBlank() },
+                grantedScope = approved.scope ?: pending.scope,
+                issuedAtEpochMs = now,
+                expiresAtEpochMs = resolvedExpiry.expiresAtEpochMs,
+                supportsRefresh = false,
+                expiryState = resolvedExpiry.expiryState,
+                questPollenOnly = accountKeyInfo?.questPollenOnly,
+                pollenBudget = accountKeyInfo?.pollenBudget ?: pending.budget?.toDouble(),
+            )
+
+            val draft = ProviderConnectionDraft(
+                id = pending.connectionId,
+                displayName = pending.displayName,
+                kind = ProviderKind.OPENAI_COMPATIBLE,
+                baseUrl = pending.inferenceBaseUrl,
+                authScheme = AuthScheme.OAUTH_PKCE_KEYSTORE,
+                presetId = FreeProviderPresetId.POLLINATIONS_BYOP.wireId,
+                billingMode = BillingMode.ALLOW_PAID,
+                billingTier = BillingTier.UNKNOWN,
+                billingConfidence = BillingConfidence.USER_AUTHORIZED_BYOP,
+                oauthMetadata = oauthMeta,
+            )
+
+            val saveResult = connectionRepository.saveConnection(
+                draft = draft,
+                apiKey = accessTokenChars,
+                clearStoredCredential = false,
+            )
+
+            return when (saveResult) {
+                is ConnectionMutationResult.ValidationError -> {
+                    val safe = ProviderErrorSanitizer.sanitize(saveResult.errors.joinToString(" "))
+                    stateMutable.value = OAuthAuthorizationState.Failed(safe)
+                    DevicePollOutcome.Failed(safe)
+                }
+
+                is ConnectionMutationResult.Saved -> {
+                    val probeResult = connectionRepository.probeConnection(saveResult.profile.id)
+                    val latestProfile = connectionRepository.connections.first()
+                        .firstOrNull { it.id == saveResult.profile.id }
+                        ?: saveResult.profile
+                    stateMutable.value = OAuthAuthorizationState.Succeeded(
+                        profile = latestProfile,
+                        probeResult = probeResult,
+                    )
+                    DevicePollOutcome.Connected(
+                        profile = latestProfile,
+                        probeResult = probeResult,
+                    )
+                }
+            }
+        } finally {
+            accessTokenChars.fill('\u0000')
+        }
+    }
+
+    private suspend fun revokeConnectionIfExisting(connectionId: String?) {
+        val cleanId = connectionId?.trim()?.takeIf { it.isNotEmpty() } ?: return
+        runCatching { credentialVault.revokeCredential(cleanId) }
+    }
+
     suspend fun cancelAuthorization() {
+        cancelBackgroundPolling()
         mutex.withLock {
             burnPendingStateLocked()
             stateMutable.value = OAuthAuthorizationState.Idle
@@ -574,15 +822,18 @@ class PollinationsOAuthCoordinator(
         stateMutable.value = OAuthAuthorizationState.Idle
     }
 
-    private suspend fun burnPendingStateLocked() {
-        runCatching { pendingStore.clear() }
-        runCatching { credentialVault.revokeCredential(PollinationsOAuthDefaults.PENDING_VERIFIER_ALIAS) }
+    private fun cancelBackgroundPolling() {
+        synchronized(pollJobLock) {
+            activePollJob?.cancel()
+            activePollJob = null
+        }
     }
 
-    private fun failAndReport(message: String): OAuthCallbackOutcome.Failed {
-        val safe = ProviderErrorSanitizer.sanitize(message)
-        stateMutable.value = OAuthAuthorizationState.Failed(safe)
-        return OAuthCallbackOutcome.Failed(safe)
+    private suspend fun burnPendingStateLocked() {
+        runCatching { pendingStore.clear() }
+        runCatching {
+            credentialVault.revokeCredential(PollinationsOAuthDefaults.PENDING_DEVICE_CODE_ALIAS)
+        }
     }
 
     private fun validateEndpointUrl(name: String, rawUrl: String): EndpointValidationResult =
@@ -595,23 +846,134 @@ class PollinationsOAuthCoordinator(
             ),
         )
 
-    private suspend fun exchangeCodeForToken(
-        pending: PendingPkceMetadata,
-        code: String,
-        verifierChars: CharArray,
-    ): TokenExchangeOutcome = withContext(ioDispatcher) {
-        val tokenVal = validateEndpointUrl("Pollinations Token", pending.tokenEndpoint)
-        if (tokenVal !is EndpointValidationResult.Valid) {
-            return@withContext TokenExchangeOutcome.Error("Token endpoint failed security validation.")
+    private fun validateVerificationUrl(rawUrl: String?, expectedOriginUri: URI?): String? {
+        val trimmed = rawUrl?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val validation = validateEndpointUrl("Pollinations Verification", trimmed)
+        if (validation !is EndpointValidationResult.Valid) return null
+        val parsed = runCatching { URI(validation.normalizedBaseUrl) }.getOrNull() ?: return null
+        if (expectedOriginUri != null) {
+            if (!parsed.scheme.equals(expectedOriginUri.scheme, ignoreCase = true) ||
+                !parsed.host.equals(expectedOriginUri.host, ignoreCase = true)
+            ) {
+                return null
+            }
         }
-        val tokenHttpUrl = tokenVal.normalizedBaseUrl.toHttpUrlOrNull()
-            ?: return@withContext TokenExchangeOutcome.Error("Token endpoint URL is malformed.")
+        return validation.normalizedBaseUrl
+    }
+
+    private suspend fun requestDeviceCode(
+        deviceVal: EndpointValidationResult.Valid,
+        deviceEndpointUrl: String,
+        clientId: String?,
+        scope: String?,
+        budget: Int?,
+        expiryDays: Int?,
+    ): DeviceCodeRequestOutcome = withContext(ioDispatcher) {
+        val httpUrl = deviceEndpointUrl.toHttpUrlOrNull()
+            ?: return@withContext DeviceCodeRequestOutcome.Error("Device authorization endpoint URL is malformed.")
 
         val formBuilder = FormBody.Builder(StandardCharsets.UTF_8)
-            .add("grant_type", "authorization_code")
-            .add("code", code)
-            .add("redirect_uri", pending.redirectUri)
-            .add("code_verifier", String(verifierChars))
+        if (!clientId.isNullOrBlank()) {
+            formBuilder.add("client_id", clientId)
+        }
+        if (!scope.isNullOrBlank()) {
+            formBuilder.add("scope", scope)
+        }
+        if (budget != null) {
+            formBuilder.add("budget", budget.toString())
+        }
+        if (expiryDays != null) {
+            formBuilder.add("expiry", expiryDays.toString())
+        }
+
+        val request = Request.Builder()
+            .url(httpUrl)
+            .header("Accept", "application/json")
+            .post(formBuilder.build())
+            .build()
+
+        val client = clientFactory.clientForEndpoint(
+            configuredHost = httpUrl.host.removeSurrounding("[", "]"),
+            allowPrivateOrLocal = deviceVal.classification.isPrivateOrLocal,
+            loopbackOnly = deviceVal.classification.isLoopback,
+            allowCleartext = deviceVal.classification.isCleartextHttp,
+            callTimeoutSeconds = 20L,
+        )
+        val call = client.newCall(request)
+        val handle = currentCoroutineContext().job.invokeOnCompletion { cause ->
+            if (cause != null) call.cancel()
+        }
+        var response: Response? = null
+        try {
+            response = executeCall(call)
+            if (response.isRedirect || response.code in 300..399) {
+                return@withContext DeviceCodeRequestOutcome.Error(
+                    "Blocked HTTP ${response.code} redirect on Pollinations device code request.",
+                )
+            }
+            val rawText = readBoundedUtf8(response.body, responseLimits.maxModelCatalogBytes)
+                ?: return@withContext DeviceCodeRequestOutcome.Error(
+                    "Pollinations device code response exceeded safety limit.",
+                )
+            val dto = runCatching {
+                ProviderWireJson.decodeFromString(PollinationsDeviceCodeResponseDto.serializer(), rawText)
+            }.getOrNull()
+
+            if (!response.isSuccessful) {
+                val errMsg = dto?.errorDescription?.takeIf { it.isNotBlank() }
+                    ?: dto?.error?.takeIf { it.isNotBlank() }
+                    ?: "Pollinations device authorization failed (HTTP ${response.code})."
+                return@withContext DeviceCodeRequestOutcome.Error(ProviderErrorSanitizer.sanitize(errMsg))
+            }
+
+            val deviceCode = dto?.deviceCode?.trim()?.takeIf { it.isNotEmpty() }
+                ?: return@withContext DeviceCodeRequestOutcome.Error(
+                    "Pollinations device endpoint did not return device_code.",
+                )
+            val userCode = dto.userCode?.trim()?.takeIf { it.isNotEmpty() }
+                ?: return@withContext DeviceCodeRequestOutcome.Error(
+                    "Pollinations device endpoint did not return user_code.",
+                )
+            val verificationUri = dto.verificationUri?.trim()?.takeIf { it.isNotEmpty() }
+                ?: return@withContext DeviceCodeRequestOutcome.Error(
+                    "Pollinations device endpoint did not return verification_uri.",
+                )
+
+            DeviceCodeRequestOutcome.Issued(
+                deviceCodeChars = deviceCode.toCharArray(),
+                userCode = userCode,
+                verificationUri = verificationUri,
+                verificationUriComplete = dto.verificationUriComplete?.trim()?.takeIf { it.isNotEmpty() },
+                expiresInSeconds = dto.expiresIn,
+                intervalSeconds = dto.interval,
+            )
+        } catch (cancelled: CancellationException) {
+            call.cancel()
+            throw cancelled
+        } catch (err: Throwable) {
+            currentCoroutineContext().ensureActive()
+            if (call.isCanceled()) throw CancellationException("Device code request cancelled", err)
+            DeviceCodeRequestOutcome.Error(mapTransportError(err))
+        } finally {
+            handle.dispose()
+            runCatching { response?.close() }
+        }
+    }
+
+    private suspend fun exchangeDeviceCodeForToken(
+        pending: PendingDeviceAuthMetadata,
+        deviceCodeChars: CharArray,
+    ): DeviceTokenPollResult = withContext(ioDispatcher) {
+        val tokenVal = validateEndpointUrl("Pollinations Token", pending.tokenEndpoint)
+        if (tokenVal !is EndpointValidationResult.Valid) {
+            return@withContext DeviceTokenPollResult.FatalError("Token endpoint failed security validation.")
+        }
+        val tokenHttpUrl = tokenVal.normalizedBaseUrl.toHttpUrlOrNull()
+            ?: return@withContext DeviceTokenPollResult.FatalError("Token endpoint URL is malformed.")
+
+        val formBuilder = FormBody.Builder(StandardCharsets.UTF_8)
+            .add("grant_type", PollinationsOAuthDefaults.DEVICE_CODE_GRANT_TYPE)
+            .add("device_code", String(deviceCodeChars))
         if (!pending.clientId.isNullOrBlank()) {
             formBuilder.add("client_id", pending.clientId)
         }
@@ -637,29 +999,57 @@ class PollinationsOAuthCoordinator(
         try {
             response = executeCall(call)
             if (response.isRedirect || response.code in 300..399) {
-                return@withContext TokenExchangeOutcome.Error(
-                    "Blocked HTTP ${response.code} redirect on OAuth token exchange.",
+                return@withContext DeviceTokenPollResult.FatalError(
+                    "Blocked HTTP ${response.code} redirect on OAuth device token poll.",
                 )
             }
             val rawText = readBoundedUtf8(response.body, responseLimits.maxModelCatalogBytes)
-                ?: return@withContext TokenExchangeOutcome.Error("Pollinations token response exceeded safety limit.")
+                ?: return@withContext DeviceTokenPollResult.FatalError(
+                    "Pollinations token response exceeded safety limit.",
+                )
             val dto = runCatching {
                 ProviderWireJson.decodeFromString(PollinationsTokenResponseDto.serializer(), rawText)
             }.getOrNull()
 
             if (!response.isSuccessful) {
-                val errMsg = dto?.errorDescription?.takeIf { it.isNotBlank() }
-                    ?: dto?.error?.takeIf { it.isNotBlank() }
-                    ?: "OAuth token exchange failed (HTTP ${response.code})."
-                return@withContext TokenExchangeOutcome.Error(ProviderErrorSanitizer.sanitize(errMsg))
+                val errCode = dto?.error?.trim()?.lowercase()
+                return@withContext when (errCode) {
+                    "authorization_pending" -> DeviceTokenPollResult.AuthorizationPending
+                    "slow_down" -> DeviceTokenPollResult.SlowDown(
+                        retryAfterSeconds = response.header("Retry-After")?.trim()?.toLongOrNull(),
+                    )
+                    "access_denied" -> DeviceTokenPollResult.FatalError(
+                        "Pollinations device authorization was denied.",
+                    )
+                    "expired_token" -> DeviceTokenPollResult.FatalError(
+                        "Pollinations device authorization code expired. Start again.",
+                        isExpired = true,
+                    )
+                    "invalid_grant", "invalid_client", "invalid_request", "unsupported_grant_type" -> {
+                        val desc = dto?.errorDescription?.takeIf { it.isNotBlank() } ?: errCode
+                        DeviceTokenPollResult.FatalError(
+                            "Pollinations OAuth token exchange rejected ($errCode): $desc",
+                        )
+                    }
+                    else -> {
+                        val errMsg = dto?.errorDescription?.takeIf { it.isNotBlank() }
+                            ?: errCode?.takeIf { it.isNotBlank() }
+                            ?: "OAuth device token exchange failed (HTTP ${response.code})."
+                        if (response.code >= 500) {
+                            DeviceTokenPollResult.TransientNetworkError
+                        } else {
+                            DeviceTokenPollResult.FatalError(errMsg)
+                        }
+                    }
+                }
             }
 
             val accessToken = dto?.accessToken?.trim()?.takeIf { it.isNotEmpty() }
-                ?: return@withContext TokenExchangeOutcome.Error(
+                ?: return@withContext DeviceTokenPollResult.FatalError(
                     "Pollinations token endpoint did not return an access_token.",
                 )
 
-            TokenExchangeOutcome.Success(
+            DeviceTokenPollResult.Approved(
                 accessToken = accessToken,
                 expiresInSeconds = dto.expiresIn,
                 scope = dto.scope?.takeIf { it.isNotBlank() },
@@ -669,8 +1059,13 @@ class PollinationsOAuthCoordinator(
             throw cancelled
         } catch (err: Throwable) {
             currentCoroutineContext().ensureActive()
-            if (call.isCanceled()) throw CancellationException("OAuth exchange cancelled", err)
-            TokenExchangeOutcome.Error(mapTransportError(err))
+            if (call.isCanceled()) throw CancellationException("OAuth device poll cancelled", err)
+            when (err) {
+                is SsrfBlockedException,
+                is SSLException,
+                -> DeviceTokenPollResult.FatalError(mapTransportError(err))
+                else -> DeviceTokenPollResult.TransientNetworkError
+            }
         } finally {
             handle.dispose()
             runCatching { response?.close() }
@@ -680,10 +1075,34 @@ class PollinationsOAuthCoordinator(
     private suspend fun fetchOptionalUserinfo(
         userinfoUrl: String,
         accessTokenChars: CharArray,
-    ): PollinationsUserinfoDto? = withContext(ioDispatcher) {
-        val uiVal = validateEndpointUrl("Pollinations Userinfo", userinfoUrl) as? EndpointValidationResult.Valid
+    ): PollinationsUserinfoDto? = fetchAuthedJson(
+        label = "Pollinations Userinfo",
+        rawUrl = userinfoUrl,
+        accessTokenChars = accessTokenChars,
+    ) { raw ->
+        runCatching { ProviderWireJson.decodeFromString(PollinationsUserinfoDto.serializer(), raw) }.getOrNull()
+    }
+
+    private suspend fun fetchOptionalAccountKey(
+        accountKeyUrl: String,
+        accessTokenChars: CharArray,
+    ): PollinationsAccountKeyDto? = fetchAuthedJson(
+        label = "Pollinations Account Key",
+        rawUrl = accountKeyUrl,
+        accessTokenChars = accessTokenChars,
+    ) { raw ->
+        runCatching { ProviderWireJson.decodeFromString(PollinationsAccountKeyDto.serializer(), raw) }.getOrNull()
+    }
+
+    private suspend fun <T> fetchAuthedJson(
+        label: String,
+        rawUrl: String,
+        accessTokenChars: CharArray,
+        decode: (String) -> T?,
+    ): T? = withContext(ioDispatcher) {
+        val urlVal = validateEndpointUrl(label, rawUrl) as? EndpointValidationResult.Valid
             ?: return@withContext null
-        val uiHttp = uiVal.normalizedBaseUrl.toHttpUrlOrNull() ?: return@withContext null
+        val httpUrl = urlVal.normalizedBaseUrl.toHttpUrlOrNull() ?: return@withContext null
 
         val headerChars = CharArray(BEARER_PREFIX.size + accessTokenChars.size)
         val authHeader = try {
@@ -695,17 +1114,17 @@ class PollinationsOAuthCoordinator(
         }
 
         val request = Request.Builder()
-            .url(uiHttp)
+            .url(httpUrl)
             .header("Accept", "application/json")
             .header("Authorization", authHeader)
             .get()
             .build()
 
         val client = clientFactory.clientForEndpoint(
-            configuredHost = uiHttp.host.removeSurrounding("[", "]"),
-            allowPrivateOrLocal = uiVal.classification.isPrivateOrLocal,
-            loopbackOnly = uiVal.classification.isLoopback,
-            allowCleartext = uiVal.classification.isCleartextHttp,
+            configuredHost = httpUrl.host.removeSurrounding("[", "]"),
+            allowPrivateOrLocal = urlVal.classification.isPrivateOrLocal,
+            loopbackOnly = urlVal.classification.isLoopback,
+            allowCleartext = urlVal.classification.isCleartextHttp,
             callTimeoutSeconds = 10L,
         )
         val call = client.newCall(request)
@@ -717,7 +1136,7 @@ class PollinationsOAuthCoordinator(
             response = executeCall(call)
             if (!response.isSuccessful || response.isRedirect) return@withContext null
             val raw = readBoundedUtf8(response.body, responseLimits.maxErrorBodyBytes) ?: return@withContext null
-            runCatching { ProviderWireJson.decodeFromString(PollinationsUserinfoDto.serializer(), raw) }.getOrNull()
+            decode(raw)
         } catch (cancelled: CancellationException) {
             call.cancel()
             throw cancelled
@@ -751,7 +1170,7 @@ class PollinationsOAuthCoordinator(
 
     private fun mapTransportError(err: Throwable): String = when (err) {
         is SsrfBlockedException -> err.message ?: "Blocked by SSRF network security policy."
-        is SocketTimeoutException -> "Pollinations OAuth token exchange timed out."
+        is SocketTimeoutException -> "Pollinations OAuth request timed out."
         is SSLException -> "TLS verification failed during Pollinations OAuth exchange."
         else -> "Network failure during Pollinations OAuth exchange."
     }
@@ -772,52 +1191,130 @@ class PollinationsOAuthCoordinator(
             )
         }
 
-    private fun parseQueryParams(rawQuery: String?): Map<String, String> {
-        if (rawQuery.isNullOrBlank()) return emptyMap()
-        val result = LinkedHashMap<String, String>()
-        for (pair in rawQuery.split('&')) {
-            if (pair.isEmpty()) continue
-            val idx = pair.indexOf('=')
-            val rawKey = if (idx >= 0) pair.substring(0, idx) else pair
-            val rawVal = if (idx >= 0) pair.substring(idx + 1) else ""
-            val decodedKey = runCatching {
-                URLDecoder.decode(rawKey, StandardCharsets.UTF_8.name())
-            }.getOrDefault(rawKey)
-            val decodedVal = runCatching {
-                URLDecoder.decode(rawVal, StandardCharsets.UTF_8.name())
-            }.getOrDefault(rawVal)
-            result[decodedKey] = decodedVal
-        }
-        return result
+    private sealed interface DeviceCodeRequestOutcome {
+        data class Issued(
+            val deviceCodeChars: CharArray,
+            val userCode: String,
+            val verificationUri: String,
+            val verificationUriComplete: String?,
+            val expiresInSeconds: Long?,
+            val intervalSeconds: Long?,
+        ) : DeviceCodeRequestOutcome
+
+        data class Error(val message: String) : DeviceCodeRequestOutcome
     }
 
-    private fun constantTimeEquals(a: String, b: String): Boolean =
-        MessageDigest.isEqual(
-            a.toByteArray(StandardCharsets.UTF_8),
-            b.toByteArray(StandardCharsets.UTF_8),
-        )
-
-    private sealed interface CallbackPreflight {
+    private sealed interface PollPreflight {
+        data object Cancelled : PollPreflight
+        data object Expired : PollPreflight
+        data class Failed(val message: String) : PollPreflight
         data class Ready(
-            val pending: PendingPkceMetadata,
-            val code: String,
-            val verifierChars: CharArray,
-        ) : CallbackPreflight
-
-        data class Failed(val message: String) : CallbackPreflight
+            val pending: PendingDeviceAuthMetadata,
+            val deviceCodeChars: CharArray,
+        ) : PollPreflight
     }
 
-    private sealed interface TokenExchangeOutcome {
-        data class Success(
+    private sealed interface DeviceTokenPollResult {
+        data object AuthorizationPending : DeviceTokenPollResult
+        data class SlowDown(val retryAfterSeconds: Long?) : DeviceTokenPollResult
+        data object TransientNetworkError : DeviceTokenPollResult
+        data class Approved(
             val accessToken: String,
             val expiresInSeconds: Long?,
             val scope: String?,
-        ) : TokenExchangeOutcome
+        ) : DeviceTokenPollResult
 
-        data class Error(val message: String) : TokenExchangeOutcome
+        data class FatalError(
+            val message: String,
+            val isExpired: Boolean = false,
+        ) : DeviceTokenPollResult
     }
 
-    private companion object {
-        val BEARER_PREFIX = "Bearer ".toCharArray()
+    companion object {
+        private val BEARER_PREFIX = "Bearer ".toCharArray()
+
+        fun resolveOAuthExpiry(
+            tokenExpiresInSeconds: Long?,
+            requestedExpiryDays: Int?,
+            nowEpochMs: Long,
+            accountKeyExpiresInSeconds: Long? = null,
+            accountKeyExpiresAtIso: String? = null,
+            accountKeyValid: Boolean? = null,
+        ): ResolvedOAuthExpiry {
+            if (tokenExpiresInSeconds != null) {
+                if (tokenExpiresInSeconds <= 0L) {
+                    return ResolvedOAuthExpiry(
+                        expiresAtEpochMs = null,
+                        expiryState = OAuthExpiryState.UNKNOWN,
+                        isAcceptable = false,
+                        rejectionReason = "Pollinations returned non-positive OAuth token expiry ($tokenExpiresInSeconds s). Credential rejected.",
+                    )
+                }
+                return ResolvedOAuthExpiry(
+                    expiresAtEpochMs = nowEpochMs + tokenExpiresInSeconds * 1000L,
+                    expiryState = OAuthExpiryState.KNOWN,
+                    isAcceptable = true,
+                )
+            }
+
+            if (accountKeyValid == false) {
+                return ResolvedOAuthExpiry(
+                    expiresAtEpochMs = null,
+                    expiryState = OAuthExpiryState.UNKNOWN,
+                    isAcceptable = false,
+                    rejectionReason = "Pollinations account key endpoint reported this OAuth credential invalid.",
+                )
+            }
+
+            if (accountKeyExpiresInSeconds != null) {
+                if (accountKeyExpiresInSeconds <= 0L) {
+                    return ResolvedOAuthExpiry(
+                        expiresAtEpochMs = null,
+                        expiryState = OAuthExpiryState.UNKNOWN,
+                        isAcceptable = false,
+                        rejectionReason = "Pollinations account key reported non-positive expiry ($accountKeyExpiresInSeconds s). Credential rejected.",
+                    )
+                }
+                return ResolvedOAuthExpiry(
+                    expiresAtEpochMs = nowEpochMs + accountKeyExpiresInSeconds * 1000L,
+                    expiryState = OAuthExpiryState.KNOWN,
+                    isAcceptable = true,
+                )
+            }
+
+            if (!accountKeyExpiresAtIso.isNullOrBlank()) {
+                val parsedMs = runCatching { Instant.parse(accountKeyExpiresAtIso.trim()).toEpochMilli() }.getOrNull()
+                if (parsedMs != null) {
+                    if (parsedMs <= nowEpochMs) {
+                        return ResolvedOAuthExpiry(
+                            expiresAtEpochMs = null,
+                            expiryState = OAuthExpiryState.UNKNOWN,
+                            isAcceptable = false,
+                            rejectionReason = "Pollinations account key is already expired.",
+                        )
+                    }
+                    return ResolvedOAuthExpiry(
+                        expiresAtEpochMs = parsedMs,
+                        expiryState = OAuthExpiryState.KNOWN,
+                        isAcceptable = true,
+                    )
+                }
+            }
+
+            if (requestedExpiryDays != null && requestedExpiryDays in 1..PollinationsOAuthDefaults.MAX_EXPIRY_DAYS) {
+                return ResolvedOAuthExpiry(
+                    expiresAtEpochMs = nowEpochMs + requestedExpiryDays.toLong() * PollinationsOAuthDefaults.MS_PER_DAY,
+                    expiryState = OAuthExpiryState.CONSERVATIVE_FALLBACK,
+                    isAcceptable = true,
+                )
+            }
+
+            return ResolvedOAuthExpiry(
+                expiresAtEpochMs = null,
+                expiryState = OAuthExpiryState.UNKNOWN,
+                isAcceptable = false,
+                rejectionReason = "Pollinations OAuth token lacked expires_in and no valid fallback expiry was requested. Credential rejected.",
+            )
+        }
     }
 }

@@ -3,6 +3,7 @@ package labs.sypher.app.domain.gateway
 import labs.sypher.app.domain.model.AuthScheme
 import labs.sypher.app.domain.model.BillingMode
 import labs.sypher.app.domain.model.EndpointClassification
+import labs.sypher.app.domain.model.FreeProviderPresetId
 import labs.sypher.app.domain.model.ProviderConnectionDraft
 import labs.sypher.app.domain.model.ProviderKind
 import java.net.InetAddress
@@ -76,11 +77,17 @@ object EndpointValidator {
         if (effectiveAuth == AuthScheme.OAUTH_PKCE_KEYSTORE &&
             (draft.kind == ProviderKind.ANTHROPIC_CLAUDE || draft.kind == ProviderKind.GOOGLE_GEMINI)
         ) {
-            errors += "${draft.kind.displayName} does not support OAuth 2.1 PKCE credentials."
+            errors += "${draft.kind.displayName} does not support Pollinations OAuth credentials."
         }
 
         if (draft.billingMode == BillingMode.FREE_ONLY && draft.kind == ProviderKind.ANTHROPIC_CLAUDE) {
             errors += "Anthropic Claude is a paid-only provider and is blocked when billingMode is FREE_ONLY."
+        }
+
+        if (draft.billingMode == BillingMode.FREE_ONLY &&
+            FreeProviderPresetId.fromWire(draft.presetId) == FreeProviderPresetId.POLLINATIONS_BYOP
+        ) {
+            errors += "Pollinations BYOP cannot guarantee Quest-only zero-paid-spend access and is excluded from FREE_ONLY mode. Switch billing mode to Allow Paid."
         }
 
         val normalizedHeader = validateCustomHeader(
@@ -253,6 +260,12 @@ object EndpointValidator {
             (bareHost == "api.openai.com" || bareHost == "api.anthropic.com")
         ) {
             errors += "Host \"$bareHost\" is a paid-only provider and is blocked in FREE_ONLY mode."
+        }
+
+        if (billingMode == BillingMode.FREE_ONLY &&
+            (bareHost == "gen.pollinations.ai" || bareHost.endsWith(".pollinations.ai"))
+        ) {
+            errors += "Pollinations BYOP cannot guarantee Quest-only zero-paid-spend access and is excluded from FREE_ONLY mode. Switch billing mode to Allow Paid."
         }
 
         val classification = classifyEndpoint(scheme = scheme, rawHost = host)

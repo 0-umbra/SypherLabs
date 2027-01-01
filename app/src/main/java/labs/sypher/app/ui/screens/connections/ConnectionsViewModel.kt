@@ -23,6 +23,7 @@ import labs.sypher.app.domain.model.BillingMode
 import labs.sypher.app.domain.model.BillingTier
 import labs.sypher.app.domain.model.CredentialStorageState
 import labs.sypher.app.domain.model.FreeProviderPreset
+import labs.sypher.app.domain.model.FreeProviderPresetId
 import labs.sypher.app.domain.model.FreeProviderPresets
 import labs.sypher.app.domain.model.GatewayProbeResult
 import labs.sypher.app.domain.model.OAuthConnectionMetadata
@@ -87,6 +88,12 @@ class ConnectionsViewModel(
     private val pendingDelete = MutableStateFlow<ProviderConnectionProfile?>(null)
     private val statusNotice = MutableStateFlow<String?>(null)
     private var isSavingEditor = false
+
+    init {
+        viewModelScope.launch {
+            oauthCoordinator?.resumePendingIfActive()
+        }
+    }
 
     private val modalState = combine(
         editorState,
@@ -314,8 +321,54 @@ class ConnectionsViewModel(
             ?: existingProfile?.oauthMetadata?.clientId
 
         viewModelScope.launch {
+            if (existingProfile != null && existingProfile.billingMode == BillingMode.FREE_ONLY) {
+                openEditConnection(existingProfile)
+                editorState.update {
+                    it?.copy(
+                        errors = listOf(
+                            "Pollinations BYOP cannot enforce Quest-only zero-paid-spend access and is excluded from FREE_ONLY mode. Switch Billing Policy to Allow Paid before authorizing.",
+                        ),
+                    )
+                }
+                return@launch
+            }
+
+            if (editor != null && editor.billingMode == BillingMode.FREE_ONLY) {
+                editorState.update {
+                    it?.copy(
+                        errors = listOf(
+                            "Pollinations BYOP is excluded from FREE_ONLY mode. Switch Billing Policy to Allow Paid before authorizing.",
+                        ),
+                    )
+                }
+                return@launch
+            }
+
+            if (existingProfile == null && editor == null) {
+                val defaultMode = preferencesRepository.preferences.first().defaultBillingMode
+                if (defaultMode == BillingMode.FREE_ONLY) {
+                    val preset = FreeProviderPresets.POLLINATIONS_BYOP
+                    editorState.value = ConnectionEditorState(
+                        displayName = preset.displayName,
+                        kind = preset.kind,
+                        baseUrl = preset.baseUrl,
+                        authScheme = preset.authScheme,
+                        customHeaderName = preset.customHeaderName,
+                        notes = preset.restrictionSummary,
+                        presetId = preset.id.wireId,
+                        billingMode = BillingMode.FREE_ONLY,
+                        billingTier = preset.billingTier,
+                        billingConfidence = preset.billingConfidence,
+                        errors = listOf(
+                            "Free-Only Billing Guard is active. Pollinations BYOP can spend paid Pollen and is excluded from FREE_ONLY mode. Select Allow Paid to continue.",
+                        ),
+                    )
+                    return@launch
+                }
+            }
+
             when (
-                val outcome = coordinator.startAuthorization(
+                val outcome = coordinator.startDeviceAuthorization(
                     existingConnectionId = targetId,
                     displayName = targetName,
                     clientIdOverride = clientId,
@@ -323,7 +376,7 @@ class ConnectionsViewModel(
             ) {
                 is OAuthStartOutcome.Ready -> {
                     editorState.value = null
-                    onLaunchAuthorizeUrl(outcome.authorizeUrl)
+                    onLaunchAuthorizeUrl(outcome.verificationUriComplete)
                 }
                 is OAuthStartOutcome.Error -> {
                     if (editorState.value != null) {
@@ -429,6 +482,13 @@ class ConnectionsViewModel(
 
     fun setActiveConnection(profile: ProviderConnectionProfile) {
         if (!profile.isVerified || profile.isAuthExpired()) return
+        if (profile.billingMode == BillingMode.FREE_ONLY &&
+            FreeProviderPresetId.fromWire(profile.presetId) == FreeProviderPresetId.POLLINATIONS_BYOP
+        ) {
+            statusNotice.value =
+                "Pollinations BYOP is excluded from FREE_ONLY mode. Edit the connection and switch Billing Policy to Allow Paid."
+            return
+        }
         viewModelScope.launch {
             val prefs = preferencesRepository.preferences.first()
             val chosenModel = profile.discoveredModels.firstOrNull { it.id == prefs.activeModelId }?.id

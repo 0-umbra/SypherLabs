@@ -255,15 +255,31 @@ class PersistentChatRepository(
                 )
             }
             if (pinnedConnection.isAuthExpired(now)) {
+                val unknownExpiry = pinnedConnection.oauthMetadata?.effectiveExpiryState() ==
+                    labs.sypher.app.domain.model.OAuthExpiryState.UNKNOWN
                 return@combine ActiveChatSelection.Unavailable(
-                    headline = "OAuth Credential Expired",
-                    explanation = "Your OAuth credential for \"${pinnedConnection.displayName}\" has expired. Re-authorize in Connections (no refresh token is issued).",
+                    headline = if (unknownExpiry) "OAuth Credential Invalid" else "OAuth Credential Expired",
+                    explanation = if (unknownExpiry) {
+                        "Your OAuth credential for \"${pinnedConnection.displayName}\" has unknown or invalid expiry. Re-authorize in Connections."
+                    } else {
+                        "Your OAuth credential for \"${pinnedConnection.displayName}\" has expired. Re-authorize in Connections (no refresh token is issued)."
+                    },
                     configuredDraftCount = connections.size,
                     verifiedCount = verified.size,
                 )
             }
             val models = pinnedConnection.discoveredModels
             if (models.isEmpty()) {
+                val pinnedModelId = prefs.activeModelId.orEmpty()
+                val blocked = FreeBillingPolicy.assertDispatchEligible(pinnedConnection, pinnedModelId, now)
+                if (blocked != null) {
+                    return@combine ActiveChatSelection.Unavailable(
+                        headline = "Model Blocked by Billing Policy",
+                        explanation = blocked.userMessage,
+                        configuredDraftCount = connections.size,
+                        verifiedCount = verified.size,
+                    )
+                }
                 return@combine ActiveChatSelection.Unavailable(
                     headline = "No Models Discovered",
                     explanation = "\"${pinnedConnection.displayName}\" returned zero eligible models. Refresh discovery or choose another endpoint.",
@@ -288,7 +304,9 @@ class PersistentChatRepository(
                     )
                 }
             }
-            val chosenModel = matchedModel ?: models.first()
+            val chosenModel = matchedModel
+                ?: models.firstOrNull { FreeBillingPolicy.assertDispatchEligible(pinnedConnection, it.id, now) == null }
+                ?: models.first()
             FreeBillingPolicy.assertDispatchEligible(pinnedConnection, chosenModel.id, now)?.let { failure ->
                 return@combine ActiveChatSelection.Unavailable(
                     headline = "Model Blocked by Billing Policy",
@@ -303,7 +321,11 @@ class PersistentChatRepository(
             )
         }
 
-        val readyConnections = verified.filter { !it.isAuthExpired(now) && it.discoveredModels.isNotEmpty() }
+        val readyConnections = verified.filter { conn ->
+            !conn.isAuthExpired(now) && conn.discoveredModels.any { model ->
+                FreeBillingPolicy.assertDispatchEligible(conn, model.id, now) == null
+            }
+        }
         if (readyConnections.isEmpty()) {
             val expiredCount = verified.count { it.isAuthExpired(now) }
             val explanation = when {
@@ -325,8 +347,12 @@ class PersistentChatRepository(
         }
 
         val chosenConnection = readyConnections.first()
-        val chosenModel = chosenConnection.discoveredModels.firstOrNull { it.id == prefs.activeModelId }
-            ?: chosenConnection.discoveredModels.first()
+        val chosenModel = chosenConnection.discoveredModels.firstOrNull {
+            it.id == prefs.activeModelId &&
+                FreeBillingPolicy.assertDispatchEligible(chosenConnection, it.id, now) == null
+        } ?: chosenConnection.discoveredModels.first {
+            FreeBillingPolicy.assertDispatchEligible(chosenConnection, it.id, now) == null
+        }
 
         ActiveChatSelection.Ready(
             connection = chosenConnection,

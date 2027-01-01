@@ -62,6 +62,7 @@ class AnthropicClaudeGateway(
         clientFactory = clientFactory,
         responseLimits = responseLimits,
         ioDispatcher = ioDispatcher,
+        clock = clock,
     )
 
     override suspend fun probeConnection(profile: ProviderConnectionProfile): GatewayProbeResult {
@@ -196,6 +197,9 @@ class AnthropicClaudeGateway(
     }
 
     private suspend fun fetchModelsInternal(profile: ProviderConnectionProfile): ModelsOutcome {
+        FreeBillingPolicy.assertProbeAllowed(profile, clock())?.let { failure ->
+            return ModelsOutcome.Failed(failure)
+        }
         val prepared = when (val prep = transport.prepareEndpoint(profile)) {
             is HardenedProviderTransport.EndpointPrep.Invalid -> return ModelsOutcome.ValidationError(prep.errors)
             is HardenedProviderTransport.EndpointPrep.Blocked -> return ModelsOutcome.Failed(prep.failure)

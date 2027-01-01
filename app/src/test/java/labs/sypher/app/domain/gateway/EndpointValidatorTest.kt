@@ -532,10 +532,25 @@ class EndpointValidatorTest {
     }
 
     @Test
-    fun `enforces oauth pkce and free_only billing policy restrictions`() {
+    fun `enforces oauth and free_only billing policy restrictions`() {
         val validOAuth = EndpointValidator.validate(
             ProviderConnectionDraft(
                 displayName = "Pollinations BYOP",
+                kind = ProviderKind.OPENAI_COMPATIBLE,
+                baseUrl = "https://gen.pollinations.ai/v1",
+                authScheme = AuthScheme.OAUTH_PKCE_KEYSTORE,
+                billingMode = BillingMode.ALLOW_PAID,
+                oauthMetadata = OAuthConnectionMetadata(
+                    providerId = "pollinations",
+                    clientId = "pk_client_123",
+                ),
+            ),
+        )
+        assertTrue(validOAuth is EndpointValidationResult.Valid)
+
+        val freeOnlyPollinations = EndpointValidator.validate(
+            ProviderConnectionDraft(
+                displayName = "Pollinations Free Blocked",
                 kind = ProviderKind.OPENAI_COMPATIBLE,
                 baseUrl = "https://gen.pollinations.ai/v1",
                 authScheme = AuthScheme.OAUTH_PKCE_KEYSTORE,
@@ -546,7 +561,7 @@ class EndpointValidatorTest {
                 ),
             ),
         )
-        assertTrue(validOAuth is EndpointValidationResult.Valid)
+        assertTrue(freeOnlyPollinations is EndpointValidationResult.Invalid)
 
         val badClientId = EndpointValidator.validate(
             ProviderConnectionDraft(

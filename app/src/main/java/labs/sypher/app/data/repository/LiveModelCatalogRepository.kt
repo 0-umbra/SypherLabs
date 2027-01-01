@@ -8,9 +8,11 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import labs.sypher.app.data.gateway.Phase2ProviderGatewayRegistry
+import labs.sypher.app.domain.gateway.FreeBillingPolicy
 import labs.sypher.app.domain.model.AvailabilityState
 import labs.sypher.app.domain.model.CloudCatalogState
 import labs.sypher.app.domain.model.DiscoveryCategory
+import labs.sypher.app.domain.model.GatewayFailure
 import labs.sypher.app.domain.model.GatewayProbeResult
 import labs.sypher.app.domain.model.ModelCatalogState
 import labs.sypher.app.domain.model.ModelDescriptor
@@ -22,6 +24,7 @@ class LiveModelCatalogRepository(
     private val connectionRepository: ConnectionRepository,
     private val cloudCatalogFlow: StateFlow<CloudCatalogState>? = null,
     private val refreshCloudAction: (suspend () -> Unit)? = null,
+    private val clock: () -> Long = { System.currentTimeMillis() },
 ) : ModelCatalogRepository {
 
     private val isRefreshing = MutableStateFlow(false)
@@ -38,14 +41,26 @@ class LiveModelCatalogRepository(
             return@combine ModelCatalogState.Loading
         }
 
+        val now = clock()
         val cloudModels = (cloudState as? CloudCatalogState.Ready)?.models.orEmpty()
         val verifiedConnections = connections.filter { it.isVerified }
         val byokModels = verifiedConnections.flatMap { connection ->
-            val expired = connection.isAuthExpired()
+            val expired = connection.isAuthExpired(now)
             connection.discoveredModels.map { model ->
+                val dispatchBlock = if (expired) {
+                    null
+                } else {
+                    FreeBillingPolicy.assertDispatchEligible(connection, model.id, now)
+                }
+                val resolvedAvailability = when {
+                    expired -> AvailabilityState.EXPIRED_AUTH
+                    dispatchBlock is GatewayFailure.Authentication -> AvailabilityState.EXPIRED_AUTH
+                    dispatchBlock != null -> AvailabilityState.BILLING_BLOCKED
+                    else -> model.availabilityState
+                }
                 model.copy(
                     sourceConnectionName = model.sourceConnectionName.ifBlank { connection.displayName },
-                    availabilityState = if (expired) AvailabilityState.EXPIRED_AUTH else model.availabilityState,
+                    availabilityState = resolvedAvailability,
                 )
             }
         }
@@ -121,7 +136,26 @@ class LiveModelCatalogRepository(
             }
         }
         return connectionRepository.connections.map { list ->
-            list.firstOrNull { it.id == connectionId }?.discoveredModels.orEmpty()
+            val conn = list.firstOrNull { it.id == connectionId } ?: return@map emptyList()
+            val now = clock()
+            val expired = conn.isAuthExpired(now)
+            conn.discoveredModels.map { model ->
+                val dispatchBlock = if (expired) {
+                    null
+                } else {
+                    FreeBillingPolicy.assertDispatchEligible(conn, model.id, now)
+                }
+                val resolvedAvailability = when {
+                    expired -> AvailabilityState.EXPIRED_AUTH
+                    dispatchBlock is GatewayFailure.Authentication -> AvailabilityState.EXPIRED_AUTH
+                    dispatchBlock != null -> AvailabilityState.BILLING_BLOCKED
+                    else -> model.availabilityState
+                }
+                model.copy(
+                    sourceConnectionName = model.sourceConnectionName.ifBlank { conn.displayName },
+                    availabilityState = resolvedAvailability,
+                )
+            }
         }
     }
 

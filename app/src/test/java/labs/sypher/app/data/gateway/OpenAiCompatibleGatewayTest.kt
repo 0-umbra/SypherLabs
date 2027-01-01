@@ -33,6 +33,7 @@ import labs.sypher.app.domain.model.GatewayProbeResult
 import labs.sypher.app.domain.model.GatewayStreamEvent
 import labs.sypher.app.domain.model.ModelCatalogState
 import labs.sypher.app.domain.model.OAuthConnectionMetadata
+import labs.sypher.app.domain.model.OAuthExpiryState
 import labs.sypher.app.domain.model.ProviderConnectionProfile
 import labs.sypher.app.domain.model.ProviderDescriptor
 import labs.sypher.app.domain.model.ProviderKind
@@ -1114,12 +1115,13 @@ class OpenAiCompatibleGatewayTest {
             authScheme = AuthScheme.OAUTH_PKCE_KEYSTORE,
         ).copy(
             presetId = FreeProviderPresetId.POLLINATIONS_BYOP.wireId,
-            billingMode = BillingMode.FREE_ONLY,
+            billingMode = BillingMode.ALLOW_PAID,
             oauthMetadata = OAuthConnectionMetadata(
                 providerId = "pollinations",
                 issuedAtEpochMs = 1_000L,
                 expiresAtEpochMs = 4_000L,
                 supportsRefresh = false,
+                expiryState = OAuthExpiryState.KNOWN,
             ),
         )
 
@@ -1134,6 +1136,55 @@ class OpenAiCompatibleGatewayTest {
         val failed = events.single() as GatewayStreamEvent.Failed
         assertTrue(failed.failure is GatewayFailure.Authentication)
         assertTrue(failed.failure.userMessage.contains("expired", ignoreCase = true))
+        assertEquals(0, server.requestCount)
+
+        // Unknown OAuth expiry fails closed pre-network on both probe and dispatch
+        val unknownExpiryProfile = expiredProfile.copy(
+            oauthMetadata = OAuthConnectionMetadata(
+                providerId = "pollinations",
+                issuedAtEpochMs = 1_000L,
+                expiresAtEpochMs = null,
+                supportsRefresh = false,
+                expiryState = OAuthExpiryState.UNKNOWN,
+            ),
+        )
+        val unknownProbe = timedGateway.probeConnection(unknownExpiryProfile) as GatewayProbeResult.Failed
+        assertTrue(unknownProbe.failure is GatewayFailure.Authentication)
+        val unknownDispatch = timedGateway.streamCompletion(
+            unknownExpiryProfile,
+            GatewayChatRequest(
+                requestId = "req-unknown-exp",
+                modelId = "openai",
+                messages = listOf(GatewayChatMessage(GatewayMessageRole.USER, "Hi")),
+            ),
+        ).toList().single() as GatewayStreamEvent.Failed
+        assertTrue(unknownDispatch.failure is GatewayFailure.Authentication)
+        assertEquals(0, server.requestCount)
+
+        // Pollinations BYOP under FREE_ONLY fails closed pre-network on both probe and dispatch
+        val freeOnlyPollinations = expiredProfile.copy(
+            billingMode = BillingMode.FREE_ONLY,
+            oauthMetadata = OAuthConnectionMetadata(
+                providerId = "pollinations",
+                issuedAtEpochMs = 1_000L,
+                expiresAtEpochMs = 10_000L,
+                supportsRefresh = false,
+                expiryState = OAuthExpiryState.KNOWN,
+            ),
+        )
+        val pollProbeBlocked = timedGateway.probeConnection(freeOnlyPollinations) as GatewayProbeResult.Failed
+        assertTrue(pollProbeBlocked.failure is GatewayFailure.Http)
+        assertEquals(403, (pollProbeBlocked.failure as GatewayFailure.Http).httpStatus)
+        val pollDispatchBlocked = timedGateway.sendCompletion(
+            freeOnlyPollinations,
+            GatewayChatRequest(
+                requestId = "req-free-poll",
+                modelId = "openai",
+                messages = listOf(GatewayChatMessage(GatewayMessageRole.USER, "Hi")),
+            ),
+        ) as GatewayChatResponse.Failed
+        assertTrue(pollDispatchBlocked.failure is GatewayFailure.Http)
+        assertEquals(403, (pollDispatchBlocked.failure as GatewayFailure.Http).httpStatus)
         assertEquals(0, server.requestCount)
     }
 }

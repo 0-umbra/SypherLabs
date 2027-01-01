@@ -10,6 +10,7 @@ import labs.sypher.app.domain.model.FreeProviderPresetId
 import labs.sypher.app.domain.model.GatewayFailure
 import labs.sypher.app.domain.model.ModelDescriptor
 import labs.sypher.app.domain.model.OAuthConnectionMetadata
+import labs.sypher.app.domain.model.OAuthExpiryState
 import labs.sypher.app.domain.model.ProviderConnectionProfile
 import labs.sypher.app.domain.model.ProviderKind
 import org.junit.Assert.assertEquals
@@ -136,43 +137,59 @@ class FreeBillingPolicyTest {
     }
 
     @Test
-    fun `pollinations blocks paid_only true and missing paid_only in free_only while honoring byop false`() {
-        val poll = profile(
+    fun `pollinations is strictly excluded from free_only and admits paid_only metadata only under allow_paid`() {
+        val strictPoll = profile(
             baseUrl = "https://gen.pollinations.ai/v1",
             authScheme = AuthScheme.OAUTH_PKCE_KEYSTORE,
             presetId = FreeProviderPresetId.POLLINATIONS_BYOP.wireId,
+            billingMode = BillingMode.FREE_ONLY,
         )
 
-        val eligibleByop = FreeBillingPolicy.evaluateOpenAiCompatibleModel(
-            profile = poll,
+        val blockedZeroPricing = FreeBillingPolicy.evaluateOpenAiCompatibleModel(
+            profile = strictPoll,
             modelId = "openai",
-            pricingFields = mapOf("prompt" to "0.000001", "completion" to "0.000002"),
+            pricingFields = mapOf("prompt" to "0", "completion" to "0"),
             outputModalities = null,
             paidOnly = false,
             active = true,
         )
-        assertTrue(eligibleByop.eligible)
-        assertEquals(BillingConfidence.USER_AUTHORIZED_BYOP, eligibleByop.billingConfidence)
+        assertFalse(blockedZeroPricing.eligible)
+        assertEquals("POLLINATIONS_EXCLUDED_FROM_FREE_ONLY", blockedZeroPricing.reasonCode)
+        assertFalse(blockedZeroPricing.billingTier == BillingTier.FREE)
 
-        val paidOnlyTrue = FreeBillingPolicy.evaluateOpenAiCompatibleModel(
-            profile = poll,
+        val blockedPaidOnly = FreeBillingPolicy.evaluateOpenAiCompatibleModel(
+            profile = strictPoll,
             modelId = "claude-large",
             pricingFields = null,
             outputModalities = null,
             paidOnly = true,
             active = true,
         )
-        assertFalse(paidOnlyTrue.eligible)
+        assertFalse(blockedPaidOnly.eligible)
 
-        val paidOnlyMissing = FreeBillingPolicy.evaluateOpenAiCompatibleModel(
-            profile = poll,
-            modelId = "mystery",
-            pricingFields = null,
+        val allowPaidPoll = strictPoll.copy(billingMode = BillingMode.ALLOW_PAID)
+        val allowByopFalse = FreeBillingPolicy.evaluateOpenAiCompatibleModel(
+            profile = allowPaidPoll,
+            modelId = "openai",
+            pricingFields = mapOf("prompt" to "0.000001", "completion" to "0.000002"),
             outputModalities = null,
-            paidOnly = null,
+            paidOnly = false,
             active = true,
         )
-        assertFalse(paidOnlyMissing.eligible)
+        assertTrue(allowByopFalse.eligible)
+        assertEquals(BillingTier.UNKNOWN, allowByopFalse.billingTier)
+        assertEquals(BillingConfidence.USER_AUTHORIZED_BYOP, allowByopFalse.billingConfidence)
+
+        val allowPaidTrue = FreeBillingPolicy.evaluateOpenAiCompatibleModel(
+            profile = allowPaidPoll,
+            modelId = "claude-large",
+            pricingFields = null,
+            outputModalities = null,
+            paidOnly = true,
+            active = true,
+        )
+        assertTrue(allowPaidTrue.eligible)
+        assertEquals(BillingTier.PAID, allowPaidTrue.billingTier)
     }
 
     @Test
@@ -217,28 +234,83 @@ class FreeBillingPolicyTest {
     }
 
     @Test
-    fun `assertDispatchEligible blocks expired oauth credentials and free_only violations`() {
-        val expiredOAuth = profile(
+    fun `assertDispatchEligible blocks expired or unknown oauth expiry and free_only violations`() {
+        val allowPaidOAuth = profile(
             baseUrl = "https://gen.pollinations.ai/v1",
             authScheme = AuthScheme.OAUTH_PKCE_KEYSTORE,
             presetId = FreeProviderPresetId.POLLINATIONS_BYOP.wireId,
+            billingMode = BillingMode.ALLOW_PAID,
             oauthMetadata = OAuthConnectionMetadata(
                 providerId = "pollinations",
                 issuedAtEpochMs = 1_000L,
                 expiresAtEpochMs = 2_000L,
                 supportsRefresh = false,
+                expiryState = OAuthExpiryState.KNOWN,
             ),
-        )
-        val authErr = FreeBillingPolicy.assertDispatchEligible(expiredOAuth, "openai", nowEpochMs = 2_500L)
-        assertTrue(authErr is GatewayFailure.Authentication)
-        assertNull(FreeBillingPolicy.assertDispatchEligible(expiredOAuth.copy(
             discoveredModels = listOf(
                 ModelDescriptor(id = "openai", displayName = "openai", sourceConnectionId = "conn-1"),
             ),
-        ), "openai", nowEpochMs = 1_500L))
+        )
+        val authErr = FreeBillingPolicy.assertDispatchEligible(allowPaidOAuth, "openai", nowEpochMs = 2_500L)
+        assertTrue(authErr is GatewayFailure.Authentication)
+        assertNull(FreeBillingPolicy.assertDispatchEligible(allowPaidOAuth, "openai", nowEpochMs = 1_500L))
 
-        val openRouter = profile()
-        val blockedPaidModel = FreeBillingPolicy.assertDispatchEligible(openRouter, "openai/gpt-4o", nowEpochMs = 1_500L)
+        // Unknown / missing expiry fails closed even under ALLOW_PAID
+        val unknownExpiry = allowPaidOAuth.copy(
+            oauthMetadata = OAuthConnectionMetadata(
+                providerId = "pollinations",
+                issuedAtEpochMs = 1_000L,
+                expiresAtEpochMs = null,
+                supportsRefresh = false,
+                expiryState = OAuthExpiryState.UNKNOWN,
+            ),
+        )
+        assertTrue(FreeBillingPolicy.assertDispatchEligible(unknownExpiry, "openai", nowEpochMs = 1_500L) is GatewayFailure.Authentication)
+
+        // Pollinations under FREE_ONLY is always blocked pre-dispatch (and pre-probe)
+        val freeOnlyPoll = allowPaidOAuth.copy(billingMode = BillingMode.FREE_ONLY)
+        val pollBlocked = FreeBillingPolicy.assertDispatchEligible(freeOnlyPoll, "openai", nowEpochMs = 1_500L)
+        assertTrue(pollBlocked is GatewayFailure.Http)
+        assertEquals(403, (pollBlocked as GatewayFailure.Http).httpStatus)
+        assertTrue(FreeBillingPolicy.assertProbeAllowed(freeOnlyPoll, nowEpochMs = 1_500L) is GatewayFailure.Http)
+
+        // Empty discoveredModels or UNKNOWN billingTier on FREE_ONLY fails closed
+        val openRouterEmpty = profile(discoveredModels = emptyList())
+        assertEquals(
+            403,
+            (FreeBillingPolicy.assertDispatchEligible(openRouterEmpty, "meta-llama/llama-3.3-70b-instruct:free", 1_500L) as GatewayFailure.Http).httpStatus,
+        )
+        val openRouterUnknownTier = profile(
+            discoveredModels = listOf(
+                ModelDescriptor(
+                    id = "meta-llama/llama-3.3-70b-instruct:free",
+                    displayName = "Llama Free",
+                    sourceConnectionId = "conn-1",
+                    billingTier = BillingTier.UNKNOWN,
+                    billingConfidence = BillingConfidence.UNKNOWN,
+                ),
+            ),
+        )
+        assertEquals(
+            403,
+            (FreeBillingPolicy.assertDispatchEligible(openRouterUnknownTier, "meta-llama/llama-3.3-70b-instruct:free", 1_500L) as GatewayFailure.Http).httpStatus,
+        )
+
+        val openRouterVerified = profile(
+            discoveredModels = listOf(
+                ModelDescriptor(
+                    id = "meta-llama/llama-3.3-70b-instruct:free",
+                    displayName = "Llama Free",
+                    sourceConnectionId = "conn-1",
+                    billingTier = BillingTier.FREE,
+                    billingConfidence = BillingConfidence.VERIFIED_ZERO_PRICE,
+                ),
+            ),
+        )
+        assertNull(
+            FreeBillingPolicy.assertDispatchEligible(openRouterVerified, "meta-llama/llama-3.3-70b-instruct:free", 1_500L),
+        )
+        val blockedPaidModel = FreeBillingPolicy.assertDispatchEligible(openRouterVerified, "openai/gpt-4o", nowEpochMs = 1_500L)
         assertNotNull(blockedPaidModel)
         assertTrue(blockedPaidModel is GatewayFailure.Http)
         assertEquals(403, (blockedPaidModel as GatewayFailure.Http).httpStatus)

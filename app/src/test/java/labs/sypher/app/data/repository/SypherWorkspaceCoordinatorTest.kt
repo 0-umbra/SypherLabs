@@ -32,6 +32,7 @@ import labs.sypher.app.domain.model.FreeProviderPresetId
 import labs.sypher.app.domain.model.GuestTransferOutcome
 import labs.sypher.app.domain.model.ModelDescriptor
 import labs.sypher.app.domain.model.OAuthConnectionMetadata
+import labs.sypher.app.domain.model.OAuthExpiryState
 import labs.sypher.app.domain.model.OnboardingStepId
 import labs.sypher.app.domain.model.ProviderConnectionDraft
 import labs.sypher.app.domain.model.ProviderKind
@@ -723,12 +724,13 @@ class SypherWorkspaceCoordinatorTest {
                 baseUrl = byokServer.url("/v1").toString(),
                 authScheme = AuthScheme.OAUTH_PKCE_KEYSTORE,
                 presetId = FreeProviderPresetId.POLLINATIONS_BYOP.wireId,
-                billingMode = BillingMode.FREE_ONLY,
+                billingMode = BillingMode.ALLOW_PAID,
                 oauthMetadata = OAuthConnectionMetadata(
                     providerId = "pollinations",
                     issuedAtEpochMs = 1_000L,
                     expiresAtEpochMs = 5_000L,
                     supportsRefresh = false,
+                    expiryState = OAuthExpiryState.KNOWN,
                 ),
             ),
             apiKey = "sk_live_pollinations_token".toCharArray(),
@@ -760,5 +762,26 @@ class SypherWorkspaceCoordinatorTest {
             coordinator.activeSelection.first { it is ActiveChatSelection.Unavailable } as ActiveChatSelection.Unavailable
         }
         assertEquals("OAuth Credential Expired", expiredSelection.headline)
+
+        // Attempting to save Pollinations BYOP under FREE_ONLY is rejected by EndpointValidator
+        val freeOnlyPollSave = timedConnRepo.saveConnection(
+            draft = ProviderConnectionDraft(
+                displayName = "Pollinations Free Blocked",
+                kind = ProviderKind.OPENAI_COMPATIBLE,
+                baseUrl = byokServer.url("/v1").toString(),
+                authScheme = AuthScheme.OAUTH_PKCE_KEYSTORE,
+                presetId = FreeProviderPresetId.POLLINATIONS_BYOP.wireId,
+                billingMode = BillingMode.FREE_ONLY,
+                oauthMetadata = OAuthConnectionMetadata(
+                    providerId = "pollinations",
+                    issuedAtEpochMs = 1_000L,
+                    expiresAtEpochMs = 10_000L,
+                    supportsRefresh = false,
+                    expiryState = OAuthExpiryState.KNOWN,
+                ),
+            ),
+            apiKey = "sk_live_pollinations_token".toCharArray(),
+        )
+        assertTrue(freeOnlyPollSave is ConnectionMutationResult.ValidationError)
     }
 }

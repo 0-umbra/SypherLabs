@@ -16,6 +16,7 @@ import labs.sypher.app.domain.gateway.CredentialUseResult
 import labs.sypher.app.domain.gateway.CredentialVault
 import labs.sypher.app.domain.gateway.EndpointValidationResult
 import labs.sypher.app.domain.gateway.EndpointValidator
+import labs.sypher.app.domain.gateway.FreeBillingPolicy
 import labs.sypher.app.domain.model.AuthScheme
 import labs.sypher.app.domain.model.EndpointClassification
 import labs.sypher.app.domain.model.GatewayChatResponse
@@ -795,14 +796,8 @@ internal class HardenedProviderTransport(
             return RequestBuildOutcome.Built(builder.build())
         }
 
-        if (profile.authScheme == AuthScheme.OAUTH_PKCE_KEYSTORE && profile.isAuthExpired(clock())) {
-            val providerName = profile.oauthMetadata?.providerId ?: "OAuth provider"
-            return RequestBuildOutcome.Failed(
-                GatewayFailure.Authentication(
-                    httpStatus = 401,
-                    userMessage = "Your $providerName OAuth credential has expired. Re-authorize in Connections (no refresh token is issued).",
-                ),
-            )
+        FreeBillingPolicy.assertOAuthValid(profile, clock())?.let { failure ->
+            return RequestBuildOutcome.Failed(failure)
         }
 
         return when (

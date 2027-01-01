@@ -62,12 +62,14 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import labs.sypher.app.data.oauth.OAuthAuthorizationState
 import labs.sypher.app.domain.model.AuthScheme
+import labs.sypher.app.domain.model.AvailabilityState
 import labs.sypher.app.domain.model.BillingConfidence
 import labs.sypher.app.domain.model.BillingMode
 import labs.sypher.app.domain.model.BillingTier
 import labs.sypher.app.domain.model.ConnectionStatus
 import labs.sypher.app.domain.model.CredentialStorageState
 import labs.sypher.app.domain.model.FreeProviderPreset
+import labs.sypher.app.domain.model.FreeProviderPresetId
 import labs.sypher.app.domain.model.GatewayProbeResult
 import labs.sypher.app.domain.model.ProviderConnectionProfile
 import labs.sypher.app.domain.model.ProviderDescriptor
@@ -104,6 +106,7 @@ fun ConnectionsScreen(
     modifier: Modifier = Modifier,
     onSelectFreePreset: (FreeProviderPreset) -> Unit = {},
     onStartPollinationsOAuth: (ProviderConnectionProfile?) -> Unit = {},
+    onOpenVerificationUrl: (String) -> Unit = {},
     onCancelOAuth: () -> Unit = {},
     onDismissOAuthNotice: () -> Unit = {},
 ) {
@@ -132,15 +135,69 @@ fun ConnectionsScreen(
 
         when (val oauth = uiState.oauthState) {
             OAuthAuthorizationState.Idle -> Unit
-            is OAuthAuthorizationState.AwaitingCallback -> {
+            OAuthAuthorizationState.RequestingCode -> {
                 item {
                     NoticeBanner(
                         icon = Icons.Outlined.VpnKey,
-                        title = "Pollinations OAuth Pending",
-                        message = "Complete authorization in your browser for \"${oauth.displayName}\" and return to Sypher Labs.",
+                        title = "Starting Pollinations Device Flow",
+                        message = "Requesting a single-use authorization code from enter.pollinations.ai...",
                         actionLabel = "Cancel",
                         onAction = onCancelOAuth,
                     )
+                }
+            }
+            is OAuthAuthorizationState.AwaitingDeviceApproval -> {
+                item {
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(14.dp),
+                        color = tokens.insetSurface,
+                        border = BorderStroke(1.5.dp, tokens.strongBorder),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.VpnKey,
+                                    contentDescription = null,
+                                    tint = tokens.primaryText,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Text(
+                                    text = "Pollinations OAuth Pending",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = tokens.primaryText,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                StatusPill(text = "Code: ${oauth.userCode}", inverted = true, leadingDot = false)
+                            }
+                            Text(
+                                text = "Approve \"${oauth.displayName}\" at ${oauth.verificationUri} in your browser using code ${oauth.userCode}. Sypher Labs is polling automatically.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = tokens.secondaryText,
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                PrimaryMonoButton(
+                                    text = "Open Browser",
+                                    onClick = { onOpenVerificationUrl(oauth.verificationUriComplete) },
+                                    modifier = Modifier.weight(1f),
+                                )
+                                OutlinedMonoButton(
+                                    text = "Cancel",
+                                    onClick = onCancelOAuth,
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+                        }
+                    }
                 }
             }
             is OAuthAuthorizationState.Exchanging -> {
@@ -148,7 +205,7 @@ fun ConnectionsScreen(
                     NoticeBanner(
                         icon = Icons.Outlined.VpnKey,
                         title = "Completing Pollinations OAuth",
-                        message = "Exchanging PKCE authorization code and verifying eligible models...",
+                        message = "Verifying token expiry, billing posture, and eligible models...",
                     )
                 }
             }
@@ -157,7 +214,7 @@ fun ConnectionsScreen(
                     NoticeBanner(
                         icon = Icons.Outlined.CheckCircle,
                         title = "Pollinations Connected",
-                        message = "Authorized \"${oauth.profile.displayName}\" via OAuth 2.1 PKCE (${oauth.profile.discoveredModels.size} eligible models).",
+                        message = "Authorized \"${oauth.profile.displayName}\" via RFC 8628 Device Flow (${oauth.profile.discoveredModels.size} models; billing: Allow Paid).",
                         actionLabel = "Dismiss",
                         onAction = onDismissOAuthNotice,
                     )
@@ -571,7 +628,13 @@ private fun ConnectionProfileCard(
                     )
                 }
 
-                if (profile.isVerified && !isActive && !authExpired) {
+                if (profile.isVerified &&
+                    !isActive &&
+                    !authExpired &&
+                    profile.availabilityState != AvailabilityState.BILLING_BLOCKED &&
+                    !(profile.billingMode == BillingMode.FREE_ONLY &&
+                        FreeProviderPresetId.fromWire(profile.presetId) == FreeProviderPresetId.POLLINATIONS_BYOP)
+                ) {
                     OutlinedMonoButton(
                         text = "Set Active",
                         onClick = onSetActive,
@@ -625,7 +688,7 @@ private fun FreePresetsRow(
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         SectionHeader(
             title = "Free & OAuth Presets",
-            trailing = "Zero-Cost BYOK",
+            trailing = "Free & BYOP",
         )
         Row(
             modifier = Modifier
@@ -646,13 +709,17 @@ private fun FreePresetsRow(
 
 private fun connectionBillingPillLabel(profile: ProviderConnectionProfile): String? {
     if (profile.authScheme == AuthScheme.OAUTH_PKCE_KEYSTORE) {
-        return "OAuth PKCE · User Budget"
+        return when {
+            profile.billingMode == BillingMode.FREE_ONLY -> "Blocked in Free-Only"
+            profile.oauthMetadata?.questPollenOnly == true -> "Pollen BYOP · Quest Flagged"
+            else -> "Pollen BYOP · Paid Balance"
+        }
     }
     return when (profile.billingMode) {
         BillingMode.FREE_ONLY -> when (profile.billingConfidence) {
             BillingConfidence.VERIFIED_ZERO_PRICE -> "Free Only · Verified $0"
             BillingConfidence.OPERATOR_ASSERTED_FREE -> "Free Only · Asserted"
-            BillingConfidence.USER_AUTHORIZED_BYOP -> "BYOP Budget"
+            BillingConfidence.USER_AUTHORIZED_BYOP -> "Pollen BYOP"
             else -> "Free Only"
         }
         BillingMode.ALLOW_PAID -> if (profile.billingTier == BillingTier.PAID) "Paid Provider" else "Paid Allowed"
@@ -923,7 +990,7 @@ private fun ConnectionEditorDialog(
                     if (editor.authScheme == AuthScheme.OAUTH_PKCE_KEYSTORE) {
                         SypherInsetPanel {
                             Text(
-                                text = "Pollinations OAuth 2.1 (PKCE S256): redirects through enter.pollinations.ai and seals an opaque pollen-budget token inside Android Keystore. No refresh tokens are issued.",
+                                text = "Pollinations Device Flow (RFC 8628): authorizes via enter.pollinations.ai in your browser and seals an opaque sk_... key inside Android Keystore (no refresh tokens). Pollinations cannot enforce Quest-only spending during sign-in and budget is a pre-request estimate — requires Allow Paid.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = tokens.secondaryText,
                             )
@@ -931,8 +998,8 @@ private fun ConnectionEditorDialog(
                             OutlinedTextField(
                                 value = editor.oauthClientIdInput,
                                 onValueChange = { value -> onUpdate { it.copy(oauthClientIdInput = value) } },
-                                label = { Text("OAuth Client ID (Optional · Keyless Default)") },
-                                placeholder = { Text("Leave blank for keyless PKCE") },
+                                label = { Text("Pollinations App Key (Optional · Keyless Default)") },
+                                placeholder = { Text("Leave blank for keyless Device Flow (or pk_...)") },
                                 singleLine = true,
                                 modifier = Modifier.fillMaxWidth(),
                                 shape = RoundedCornerShape(12.dp),

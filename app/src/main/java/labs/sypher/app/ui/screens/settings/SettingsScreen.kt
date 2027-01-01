@@ -248,7 +248,7 @@ fun SettingsScreen(
 
                     SettingsSwitchRow(
                         title = "Free-Only Billing Guard",
-                        description = "Restrict default BYOK presets and cloud selection to verified free or user-budgeted routes.",
+                        description = "Restrict default BYOK presets and cloud selection to verified free routes (excludes Pollinations BYOP and paid endpoints).",
                         checked = uiState.preferences.defaultBillingMode == BillingMode.FREE_ONLY,
                         onCheckedChange = { freeOnly ->
                             onSelectDefaultBillingMode(

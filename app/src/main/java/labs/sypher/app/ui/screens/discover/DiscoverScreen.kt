@@ -453,7 +453,7 @@ private fun DiscoveredModelCard(
 private fun discoverBillingPill(model: ModelDescriptor): String? = when (model.billingConfidence) {
     BillingConfidence.VERIFIED_ZERO_PRICE -> "Free · $0.00"
     BillingConfidence.OPERATOR_ASSERTED_FREE -> "Free · Asserted"
-    BillingConfidence.USER_AUTHORIZED_BYOP -> "BYOP Budget"
+    BillingConfidence.USER_AUTHORIZED_BYOP -> "Pollen BYOP"
     BillingConfidence.PAID_ALLOWED -> "Paid Allowed"
     BillingConfidence.UNKNOWN -> when (model.billingTier) {
         BillingTier.FREE -> "Free"

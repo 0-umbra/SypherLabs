@@ -67,12 +67,6 @@ class DefaultAppContainer(context: Context) : AppContainer {
     private val vaultDataStore: DataStore<Preferences> = appContext.sypherVaultDataStore
     private val containerScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    init {
-        containerScope.launch {
-            runCatching { WorkspaceDataMigrator.migrateIfNeeded(dataStore) }
-        }
-    }
-
     override val preferencesRepository: PreferencesRepository =
         DataStorePreferencesRepository(dataStore)
 
@@ -96,7 +90,15 @@ class DefaultAppContainer(context: Context) : AppContainer {
             credentialVault = credentialVault,
             pendingStore = DataStoreOAuthPendingStore(dataStore),
             connectionRepository = connectionRepository,
+            coroutineScope = containerScope,
         )
+
+    init {
+        containerScope.launch {
+            runCatching { WorkspaceDataMigrator.migrateIfNeeded(dataStore) }
+            runCatching { pollinationsOAuthCoordinator.resumePendingIfActive() }
+        }
+    }
 
     private val byokChatRepository = PersistentChatRepository(
         historyStore = DataStoreChatHistoryStore(dataStore),

@@ -171,6 +171,9 @@ class OpenAiCompatibleGateway(
     }
 
     private suspend fun fetchModelsInternal(profile: ProviderConnectionProfile): ModelsOutcome {
+        FreeBillingPolicy.assertProbeAllowed(profile, clock())?.let { failure ->
+            return ModelsOutcome.Failed(failure)
+        }
         val prepared = when (val prep = transport.prepareEndpoint(profile)) {
             is HardenedProviderTransport.EndpointPrep.Invalid -> return ModelsOutcome.ValidationError(prep.errors)
             is HardenedProviderTransport.EndpointPrep.Blocked -> return ModelsOutcome.Failed(prep.failure)

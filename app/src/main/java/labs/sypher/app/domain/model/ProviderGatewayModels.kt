@@ -104,9 +104,15 @@ enum class ProviderAuthType(val label: String) {
     CLOUD_SESSION("Sypher Cloud Session"),
     API_KEY_BEARER("API Key (Bearer)"),
     API_KEY_CUSTOM_HEADER("API Key (Custom Header)"),
-    OAUTH_PKCE("OAuth 2.1 PKCE"),
+    OAUTH_PKCE("OAuth 2.1 Device Flow"),
     NONE_LOCAL("No Credential"),
     UNKNOWN("Unknown"),
+}
+
+enum class OAuthExpiryState {
+    KNOWN,
+    CONSERVATIVE_FALLBACK,
+    UNKNOWN,
 }
 
 data class OAuthConnectionMetadata(
@@ -118,9 +124,24 @@ data class OAuthConnectionMetadata(
     val expiresAtEpochMs: Long? = null,
     val supportsRefresh: Boolean = false,
     val clientId: String? = null,
+    val expiryState: OAuthExpiryState = if (expiresAtEpochMs != null) {
+        OAuthExpiryState.KNOWN
+    } else {
+        OAuthExpiryState.UNKNOWN
+    },
+    val questPollenOnly: Boolean? = null,
+    val pollenBudget: Double? = null,
 ) {
+    fun effectiveExpiryState(): OAuthExpiryState = when {
+        expiresAtEpochMs == null -> OAuthExpiryState.UNKNOWN
+        expiryState == OAuthExpiryState.UNKNOWN -> OAuthExpiryState.UNKNOWN
+        else -> expiryState
+    }
+
     fun isExpired(nowEpochMs: Long = System.currentTimeMillis()): Boolean =
-        expiresAtEpochMs != null && nowEpochMs >= expiresAtEpochMs
+        effectiveExpiryState() == OAuthExpiryState.UNKNOWN ||
+            expiresAtEpochMs == null ||
+            nowEpochMs >= expiresAtEpochMs
 }
 
 enum class FreeProviderPresetId(val wireId: String) {
@@ -198,11 +219,11 @@ object FreeProviderPresets {
         kind = ProviderKind.OPENAI_COMPATIBLE,
         baseUrl = "https://gen.pollinations.ai/v1",
         authScheme = AuthScheme.OAUTH_PKCE_KEYSTORE,
-        billingMode = BillingMode.FREE_ONLY,
-        billingTier = BillingTier.MIXED,
+        billingMode = BillingMode.ALLOW_PAID,
+        billingTier = BillingTier.UNKNOWN,
         billingConfidence = BillingConfidence.USER_AUTHORIZED_BYOP,
         usesOAuthPkce = true,
-        restrictionSummary = "Uses OAuth 2.1 PKCE (S256) to mint a short-lived scoped sk_... key (no refresh tokens). FREE_ONLY blocks paid_only=true models; paid_only=false models spend from your user-approved Quest/Pollen balance.",
+        restrictionSummary = "Uses RFC 8628 Device Flow on enter.pollinations.ai to mint a scoped sk_... key (no refresh tokens). Pollinations cannot enforce Quest-balance-only access during authorization (defaults off on consent) and budget is only a pre-request estimate, not a hard spending cap. Excluded from FREE_ONLY mode; requires Allow Paid.",
     )
 
     val ALL: List<FreeProviderPreset> = listOf(
@@ -281,8 +302,8 @@ enum class AuthScheme(
         description = "Custom HTTP header (e.g. x-api-key) backed by Android Keystore.",
     ),
     OAUTH_PKCE_KEYSTORE(
-        displayName = "OAuth PKCE (Keystore)",
-        description = "OAuth 2.1 Authorization Code + PKCE bearer credential sealed in Android Keystore.",
+        displayName = "OAuth Device Flow (Keystore)",
+        description = "RFC 8628 Pollinations Device Flow bearer credential sealed in Android Keystore.",
     ),
     NONE_LOCAL(
         displayName = "No Credential",

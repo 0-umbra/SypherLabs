@@ -8,6 +8,7 @@ import labs.sypher.app.domain.model.BillingTier
 import labs.sypher.app.domain.model.FreeProviderPresetId
 import labs.sypher.app.domain.model.GatewayFailure
 import labs.sypher.app.domain.model.ModelDescriptor
+import labs.sypher.app.domain.model.OAuthExpiryState
 import labs.sypher.app.domain.model.ProviderConnectionProfile
 import labs.sypher.app.domain.model.ProviderKind
 import java.net.URI
@@ -26,6 +27,7 @@ data class ModelBillingEvaluation(
  */
 object FreeBillingPolicy {
 
+    private val KNOWN_FREE_ONLY_SOURCES = setOf("openrouter", "groq", "gemini")
     private val SAFE_MODEL_ID_REGEX = Regex("^[A-Za-z0-9._:@/-]{1,160}$")
     private val STRICT_ZERO_DECIMAL_REGEX = Regex("^0(?:\\.0+)?$")
     private val PAID_MODIFIERS = listOf(":online", ":nitro", ":floor", ":extended", ":thinking")
@@ -243,97 +245,175 @@ object FreeBillingPolicy {
         }
     }
 
-    fun assertDispatchEligible(
+    fun assertOAuthValid(
         profile: ProviderConnectionProfile,
-        modelId: String,
         nowEpochMs: Long = System.currentTimeMillis(),
-    ): GatewayFailure? {
-        if (profile.authScheme == AuthScheme.OAUTH_PKCE_KEYSTORE && profile.isAuthExpired(nowEpochMs)) {
-            val providerName = profile.oauthMetadata?.providerId ?: "OAuth provider"
+    ): GatewayFailure.Authentication? {
+        if (profile.authScheme != AuthScheme.OAUTH_PKCE_KEYSTORE) return null
+        val oauth = profile.oauthMetadata
+        val providerName = oauth?.providerId ?: "OAuth provider"
+        if (oauth == null || oauth.effectiveExpiryState() == OAuthExpiryState.UNKNOWN) {
+            return GatewayFailure.Authentication(
+                httpStatus = 401,
+                userMessage = "Your $providerName OAuth credential has unknown or invalid expiry and cannot be used. Re-authorize in Connections.",
+            )
+        }
+        if (oauth.isExpired(nowEpochMs)) {
             return GatewayFailure.Authentication(
                 httpStatus = 401,
                 userMessage = "Your $providerName OAuth credential has expired. Re-authorize in Connections (no refresh token is issued).",
             )
         }
+        return null
+    }
+
+    fun assertProbeAllowed(
+        profile: ProviderConnectionProfile,
+        nowEpochMs: Long = System.currentTimeMillis(),
+    ): GatewayFailure? {
+        assertOAuthValid(profile, nowEpochMs)?.let { return it }
+        if (profile.billingMode != BillingMode.FREE_ONLY) {
+            return null
+        }
+        val sourceId = resolveSourceId(profile)
+        if (profile.kind == ProviderKind.ANTHROPIC_CLAUDE ||
+            sourceId == "anthropic" ||
+            sourceId == "openai" ||
+            sourceId == "pollinations" ||
+            (sourceId != null && sourceId !in KNOWN_FREE_ONLY_SOURCES)
+        ) {
+            return GatewayFailure.Http(
+                httpStatus = 403,
+                providerCode = "BILLING_MODE_FREE_ONLY_BLOCKED",
+                userMessage = blockedSourceMessage(profile.displayName, sourceId),
+            )
+        }
+        return null
+    }
+
+    fun assertDispatchEligible(
+        profile: ProviderConnectionProfile,
+        modelId: String,
+        nowEpochMs: Long = System.currentTimeMillis(),
+    ): GatewayFailure? {
+        assertOAuthValid(profile, nowEpochMs)?.let { return it }
 
         if (profile.billingMode != BillingMode.FREE_ONLY) {
             return null
         }
 
-        val sourceId = resolveSourceId(profile)
-        if (profile.kind == ProviderKind.ANTHROPIC_CLAUDE || sourceId == "anthropic" || sourceId == "openai") {
+        val trimmedModel = modelId.trim()
+        if (trimmedModel.isEmpty()) {
             return GatewayFailure.Http(
                 httpStatus = 403,
                 providerCode = "BILLING_MODE_FREE_ONLY_BLOCKED",
-                userMessage = "Provider \"${profile.displayName}\" is blocked because connection billing mode is FREE_ONLY.",
+                userMessage = "Cannot dispatch an empty model ID in FREE_ONLY mode.",
             )
         }
 
-        val discovered: ModelDescriptor? = profile.discoveredModels.firstOrNull { it.id == modelId }
-        if (discovered != null) {
-            if (discovered.billingTier == BillingTier.PAID ||
-                discovered.billingTier == BillingTier.BLOCKED ||
-                discovered.availabilityState == AvailabilityState.BILLING_BLOCKED
-            ) {
-                return GatewayFailure.Http(
-                    httpStatus = 403,
-                    providerCode = "BILLING_MODE_FREE_ONLY_BLOCKED",
-                    userMessage = "Model \"$modelId\" is blocked under FREE_ONLY billing mode.",
-                )
-            }
+        val sourceId = resolveSourceId(profile)
+        if (profile.kind == ProviderKind.ANTHROPIC_CLAUDE ||
+            sourceId == "anthropic" ||
+            sourceId == "openai" ||
+            sourceId == "pollinations" ||
+            (sourceId != null && sourceId !in KNOWN_FREE_ONLY_SOURCES)
+        ) {
+            return GatewayFailure.Http(
+                httpStatus = 403,
+                providerCode = "BILLING_MODE_FREE_ONLY_BLOCKED",
+                userMessage = blockedSourceMessage(profile.displayName, sourceId),
+            )
+        }
+
+        if (profile.discoveredModels.isEmpty()) {
+            return GatewayFailure.Http(
+                httpStatus = 403,
+                providerCode = "BILLING_MODE_FREE_ONLY_BLOCKED",
+                userMessage = "Connection \"${profile.displayName}\" has no verified eligible models discovered under FREE_ONLY mode. Run Test Connection first.",
+            )
+        }
+
+        val discovered: ModelDescriptor = profile.discoveredModels.firstOrNull { it.id == trimmedModel }
+            ?: return GatewayFailure.Http(
+                httpStatus = 403,
+                providerCode = "BILLING_MODE_FREE_ONLY_BLOCKED",
+                userMessage = "Model \"$trimmedModel\" is not in the verified eligible catalog for \"${profile.displayName}\" under FREE_ONLY mode.",
+            )
+
+        if (discovered.supportsTextOutput == false) {
+            return GatewayFailure.Http(
+                httpStatus = 403,
+                providerCode = "BILLING_MODE_FREE_ONLY_BLOCKED",
+                userMessage = "Model \"$trimmedModel\" does not emit text output and is blocked in FREE_ONLY mode.",
+            )
+        }
+
+        if (discovered.availabilityState == AvailabilityState.BILLING_BLOCKED ||
+            discovered.billingTier != BillingTier.FREE ||
+            discovered.billingConfidence == BillingConfidence.UNKNOWN ||
+            discovered.billingConfidence == BillingConfidence.PAID_ALLOWED ||
+            discovered.billingConfidence == BillingConfidence.USER_AUTHORIZED_BYOP
+        ) {
+            return GatewayFailure.Http(
+                httpStatus = 403,
+                providerCode = "BILLING_MODE_FREE_ONLY_BLOCKED",
+                userMessage = "Model \"$trimmedModel\" (${discovered.billingTier.label}, ${discovered.billingConfidence.label}) cannot be dispatched under FREE_ONLY mode.",
+            )
         }
 
         when (sourceId) {
             "openrouter" -> {
-                if (!isOpenRouterFreeVariantId(modelId)) {
+                if (!isOpenRouterFreeVariantId(trimmedModel) ||
+                    discovered.billingConfidence != BillingConfidence.VERIFIED_ZERO_PRICE
+                ) {
                     return GatewayFailure.Http(
                         httpStatus = 403,
                         providerCode = "BILLING_MODE_FREE_ONLY_BLOCKED",
-                        userMessage = "OpenRouter model \"$modelId\" is not a verified ':free' variant or 'openrouter/free' and is blocked in FREE_ONLY mode.",
-                    )
-                }
-                if (discovered != null && discovered.billingTier != BillingTier.FREE) {
-                    return GatewayFailure.Http(
-                        httpStatus = 403,
-                        providerCode = "BILLING_MODE_FREE_ONLY_BLOCKED",
-                        userMessage = "OpenRouter model \"$modelId\" lacks verified $0.00 pricing and is blocked in FREE_ONLY mode.",
-                    )
-                }
-            }
-
-            "pollinations" -> {
-                if (profile.discoveredModels.isNotEmpty() && discovered == null) {
-                    return GatewayFailure.Http(
-                        httpStatus = 403,
-                        providerCode = "BILLING_MODE_FREE_ONLY_BLOCKED",
-                        userMessage = "Pollinations model \"$modelId\" is not in the verified non-paid-only discovered catalog.",
+                        userMessage = "OpenRouter model \"$trimmedModel\" lacks verified $0.00 pricing and exact ':free' suffix; blocked in FREE_ONLY mode.",
                     )
                 }
             }
 
             "groq" -> {
-                if (!isGroqChatModelId(modelId)) {
+                if (!isGroqChatModelId(trimmedModel)) {
                     return GatewayFailure.Http(
                         httpStatus = 403,
                         providerCode = "BILLING_MODE_FREE_ONLY_BLOCKED",
-                        userMessage = "Groq model \"$modelId\" is excluded from FREE_ONLY chat execution.",
+                        userMessage = "Groq model \"$trimmedModel\" is excluded from FREE_ONLY chat execution.",
                     )
                 }
             }
 
             "gemini" -> {
-                val lower = modelId.trim().lowercase()
-                if (!isGeminiChatModelId(modelId) || PAID_ONLY_GEMINI_TOKENS.any { lower.contains(it) }) {
+                val lower = trimmedModel.lowercase()
+                if (!isGeminiChatModelId(trimmedModel) || PAID_ONLY_GEMINI_TOKENS.any { lower.contains(it) }) {
                     return GatewayFailure.Http(
                         httpStatus = 403,
                         providerCode = "BILLING_MODE_FREE_ONLY_BLOCKED",
-                        userMessage = "Gemini model \"$modelId\" is excluded from FREE_ONLY chat execution.",
+                        userMessage = "Gemini model \"$trimmedModel\" is excluded from FREE_ONLY chat execution.",
+                    )
+                }
+            }
+
+            else -> {
+                if (discovered.billingConfidence != BillingConfidence.VERIFIED_ZERO_PRICE) {
+                    return GatewayFailure.Http(
+                        httpStatus = 403,
+                        providerCode = "BILLING_MODE_FREE_ONLY_BLOCKED",
+                        userMessage = "Model \"$trimmedModel\" on custom endpoint lacks verified $0.00 pricing for FREE_ONLY mode.",
                     )
                 }
             }
         }
 
         return null
+    }
+
+    private fun blockedSourceMessage(displayName: String, sourceId: String?): String = when (sourceId) {
+        "pollinations" ->
+            "Pollinations BYOP (\"$displayName\") cannot enforce Quest-only zero-paid-spend access or hard spending caps and is excluded from FREE_ONLY mode. Switch the connection to Allow Paid or choose a verified free provider."
+        else ->
+            "Provider \"$displayName\" is blocked because connection billing mode is FREE_ONLY."
     }
 
     private fun evaluateOpenRouterModel(
@@ -393,36 +473,48 @@ object FreeBillingPolicy {
         paidOnly: Boolean?,
         strictFreeOnly: Boolean,
     ): ModelBillingEvaluation {
-        if (paidOnly == true) {
+        val tier = if (paidOnly == true) BillingTier.PAID else BillingTier.UNKNOWN
+        val confidence = when (paidOnly) {
+            true -> BillingConfidence.PAID_ALLOWED
+            false -> BillingConfidence.USER_AUTHORIZED_BYOP
+            null -> BillingConfidence.UNKNOWN
+        }
+        if (strictFreeOnly) {
             return ModelBillingEvaluation(
-                eligible = !strictFreeOnly,
+                eligible = false,
+                billingTier = tier,
+                billingConfidence = confidence,
+                note = "Pollinations BYOP cannot guarantee Quest-only zero-paid-spend access and is excluded from FREE_ONLY mode.",
+                reasonCode = "POLLINATIONS_EXCLUDED_FROM_FREE_ONLY",
+            )
+        }
+        return when (paidOnly) {
+            true -> ModelBillingEvaluation(
+                eligible = true,
                 billingTier = BillingTier.PAID,
                 billingConfidence = BillingConfidence.PAID_ALLOWED,
-                note = "Pollinations marked paid_only=true (requires paid Pollen balance).",
-                reasonCode = "POLLINATIONS_PAID_ONLY",
+                note = "Pollinations marked paid_only=true (requires paid Pollen pack balance).",
             )
-        }
-        if (paidOnly == null) {
-            return ModelBillingEvaluation(
-                eligible = !strictFreeOnly,
+            false -> {
+                val hasZero = isStrictlyAllZeroPricing(pricingFields)
+                ModelBillingEvaluation(
+                    eligible = true,
+                    billingTier = BillingTier.UNKNOWN,
+                    billingConfidence = BillingConfidence.USER_AUTHORIZED_BYOP,
+                    note = if (hasZero) {
+                        "Pollinations paid_only=false with zero unit pricing listed; billing depends on key Quest-only setting."
+                    } else {
+                        "Pollinations paid_only=false (uses Pollen balance; falls back to paid pack unless Quest-only is manually toggled on key)."
+                    },
+                )
+            }
+            null -> ModelBillingEvaluation(
+                eligible = true,
                 billingTier = BillingTier.UNKNOWN,
                 billingConfidence = BillingConfidence.UNKNOWN,
-                note = "Pollinations paid_only flag missing; treated as unverified billing state.",
-                reasonCode = "POLLINATIONS_UNKNOWN_BILLING",
+                note = "Pollinations paid_only flag missing; treated as unverified billing tier.",
             )
         }
-        // paid_only == false: eligible for user-authorized Quest/Pollen balance under BYOP
-        val verifiedZero = isStrictlyAllZeroPricing(pricingFields)
-        return ModelBillingEvaluation(
-            eligible = true,
-            billingTier = if (verifiedZero) BillingTier.FREE else BillingTier.UNKNOWN,
-            billingConfidence = BillingConfidence.USER_AUTHORIZED_BYOP,
-            note = if (verifiedZero) {
-                "Pollinations model verified paid_only=false with zero unit pricing."
-            } else {
-                "Pollinations paid_only=false (eligible for Quest/Pollen user budget; not guaranteed $0 unmetered)."
-            },
-        )
     }
 
     private fun evaluateGenericPricing(

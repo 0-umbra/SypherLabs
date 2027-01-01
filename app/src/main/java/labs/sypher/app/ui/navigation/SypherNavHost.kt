@@ -469,6 +469,9 @@ private fun SypherNavHost(
                         launchVerifiedExternalAuthorizeUrl(context, authorizeUrl)
                     }
                 },
+                onOpenVerificationUrl = { url ->
+                    launchVerifiedExternalAuthorizeUrl(context, url)
+                },
                 onCancelOAuth = viewModel::cancelOAuth,
                 onDismissOAuthNotice = viewModel::dismissOAuthState,
             )

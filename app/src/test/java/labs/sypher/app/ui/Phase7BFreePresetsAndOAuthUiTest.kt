@@ -108,8 +108,9 @@ class Phase7BFreePresetsAndOAuthUiTest {
     }
 
     @Test
-    fun connectionsScreen_displaysExpiredOAuthReauthorizeAndPendingBanner() {
+    fun connectionsScreen_displaysExpiredOAuthReauthorizeAndPendingDeviceBanner() {
         var reauthorizedProfile: ProviderConnectionProfile? = null
+        var openedVerificationUrl: String? = null
         var cancelledOAuth = false
 
         val expiredProfile = ProviderConnectionProfile(
@@ -124,8 +125,8 @@ class Phase7BFreePresetsAndOAuthUiTest {
             notes = "",
             createdAtEpochMs = 1L,
             presetId = FreeProviderPresetId.POLLINATIONS_BYOP.wireId,
-            billingMode = BillingMode.FREE_ONLY,
-            billingTier = BillingTier.MIXED,
+            billingMode = BillingMode.ALLOW_PAID,
+            billingTier = BillingTier.UNKNOWN,
             billingConfidence = BillingConfidence.USER_AUTHORIZED_BYOP,
             oauthMetadata = OAuthConnectionMetadata(
                 providerId = "pollinations",
@@ -143,9 +144,13 @@ class Phase7BFreePresetsAndOAuthUiTest {
                         connections = listOf(expiredProfile),
                         descriptors = emptyList(),
                         vaultPosture = testPosture,
-                        oauthState = OAuthAuthorizationState.AwaitingCallback(
-                            authorizeUrl = "https://enter.pollinations.ai/authorize",
+                        oauthState = OAuthAuthorizationState.AwaitingDeviceApproval(
+                            userCode = "WXYZ-1234",
+                            verificationUri = "https://enter.pollinations.ai/device",
+                            verificationUriComplete = "https://enter.pollinations.ai/device?user_code=WXYZ-1234",
                             displayName = "Pollinations (OAuth BYOP)",
+                            pollIntervalSeconds = 10L,
+                            expiresAtEpochMs = 999_999L,
                         ),
                     ),
                     onNewConnection = {},
@@ -163,13 +168,21 @@ class Phase7BFreePresetsAndOAuthUiTest {
                     onConfirmDelete = {},
                     onDismissNotice = {},
                     onStartPollinationsOAuth = { reauthorizedProfile = it },
+                    onOpenVerificationUrl = { openedVerificationUrl = it },
                     onCancelOAuth = { cancelledOAuth = true },
                 )
             }
         }
 
         composeRule.onNodeWithText("Pollinations OAuth Pending").assertIsDisplayed()
+        composeRule.onNodeWithText("Code: WXYZ-1234").assertIsDisplayed()
+        composeRule.onNodeWithText("Pollen BYOP · Paid Balance").assertIsDisplayed()
         composeRule.onNodeWithText("Auth Expired").assertIsDisplayed()
+        composeRule.onNodeWithText("Open Browser").performClick()
+        assertEquals(
+            "https://enter.pollinations.ai/device?user_code=WXYZ-1234",
+            openedVerificationUrl,
+        )
         composeRule.onNodeWithText("Re-authorize OAuth").performScrollTo().performClick()
         assertEquals("conn-poll", reauthorizedProfile?.id)
 
@@ -200,12 +213,22 @@ class Phase7BFreePresetsAndOAuthUiTest {
             billingConfidence = BillingConfidence.OPERATOR_ASSERTED_FREE,
             availabilityState = AvailabilityState.COOLDOWN,
         )
+        val pollByop = ModelDescriptor(
+            id = "openai",
+            displayName = "OpenAI (Pollinations)",
+            sourceConnectionId = "conn-poll",
+            sourceConnectionName = "Pollinations",
+            category = DiscoveryCategory.CLOUD,
+            billingTier = BillingTier.UNKNOWN,
+            billingConfidence = BillingConfidence.USER_AUTHORIZED_BYOP,
+            availabilityState = AvailabilityState.AVAILABLE,
+        )
 
         composeRule.setContent {
             SypherTheme {
                 DiscoverScreen(
                     uiState = DiscoverUiState(
-                        catalogState = ModelCatalogState.Ready(listOf(openRouterFree, groqCooling)),
+                        catalogState = ModelCatalogState.Ready(listOf(openRouterFree, groqCooling, pollByop)),
                     ),
                     onQueryChange = {},
                     onCategorySelected = {},
@@ -219,6 +242,7 @@ class Phase7BFreePresetsAndOAuthUiTest {
 
         composeRule.onNodeWithText("Free · $0.00").assertIsDisplayed()
         composeRule.onNodeWithText("Free · Asserted").assertIsDisplayed()
+        composeRule.onNodeWithText("Pollen BYOP").assertIsDisplayed()
         composeRule.onNodeWithText("Cooling down").assertIsDisplayed()
     }
 

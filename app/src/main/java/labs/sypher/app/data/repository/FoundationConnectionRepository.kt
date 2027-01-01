@@ -34,6 +34,7 @@ import labs.sypher.app.domain.model.GatewayProbeResult
 import labs.sypher.app.domain.model.LastProbeInfo
 import labs.sypher.app.domain.model.ModelDescriptor
 import labs.sypher.app.domain.model.OAuthConnectionMetadata
+import labs.sypher.app.domain.model.OAuthExpiryState
 import labs.sypher.app.domain.model.ProviderConnectionDraft
 import labs.sypher.app.domain.model.ProviderConnectionProfile
 import labs.sypher.app.domain.model.ProviderKind
@@ -116,6 +117,9 @@ private data class PersistedOAuthMetadataRecord(
     val issuedAtEpochMs: Long? = null,
     val expiresAtEpochMs: Long? = null,
     val supportsRefresh: Boolean = false,
+    val expiryState: String? = null,
+    val questPollenOnly: Boolean? = null,
+    val pollenBudget: Double? = null,
 )
 
 @Serializable
@@ -361,6 +365,9 @@ class DataStoreConnectionProfileStore(
                     issuedAtEpochMs = it.issuedAtEpochMs,
                     expiresAtEpochMs = it.expiresAtEpochMs,
                     supportsRefresh = it.supportsRefresh,
+                    expiryState = it.effectiveExpiryState().name,
+                    questPollenOnly = it.questPollenOnly,
+                    pollenBudget = it.pollenBudget,
                 )
             },
         )
@@ -428,6 +435,13 @@ class DataStoreConnectionProfileStore(
                 billingConfidence = BillingConfidence.fromWire(billingConfidence),
                 availabilityState = AvailabilityState.fromWire(availabilityState),
                 oauthMetadata = oauthMetadata?.let {
+                    val parsedExpiryState = it.expiryState?.let { wire ->
+                        OAuthExpiryState.entries.firstOrNull { candidate -> candidate.name == wire }
+                    } ?: if (it.expiresAtEpochMs != null) {
+                        OAuthExpiryState.KNOWN
+                    } else {
+                        OAuthExpiryState.UNKNOWN
+                    }
                     OAuthConnectionMetadata(
                         providerId = it.providerId,
                         clientId = it.clientId,
@@ -437,6 +451,9 @@ class DataStoreConnectionProfileStore(
                         issuedAtEpochMs = it.issuedAtEpochMs,
                         expiresAtEpochMs = it.expiresAtEpochMs,
                         supportsRefresh = it.supportsRefresh,
+                        expiryState = parsedExpiryState,
+                        questPollenOnly = it.questPollenOnly,
+                        pollenBudget = it.pollenBudget,
                     )
                 },
             )
@@ -682,10 +699,14 @@ class FoundationConnectionRepository(
                             AvailabilityState.AVAILABLE
                         },
                         billingTier = when {
-                            latest.billingMode == BillingMode.FREE_ONLY &&
-                                FreeProviderPresets.findById(latest.presetId)?.id == labs.sypher.app.domain.model.FreeProviderPresetId.POLLINATIONS_BYOP ->
-                                BillingTier.MIXED
-                            latest.billingMode == BillingMode.FREE_ONLY && models.isNotEmpty() -> BillingTier.FREE
+                            models.isNotEmpty() && models.all {
+                                it.billingTier == BillingTier.FREE &&
+                                    it.billingConfidence == BillingConfidence.VERIFIED_ZERO_PRICE
+                            } -> BillingTier.FREE
+                            models.any { it.billingTier == BillingTier.PAID } &&
+                                models.any { it.billingTier == BillingTier.FREE } -> BillingTier.MIXED
+                            models.isNotEmpty() && models.all { it.billingTier == BillingTier.PAID } ->
+                                BillingTier.PAID
                             else -> latest.billingTier
                         },
                         lastProbeInfo = LastProbeInfo(
