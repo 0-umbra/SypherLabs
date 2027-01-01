@@ -17,8 +17,12 @@ import labs.sypher.app.domain.gateway.CredentialVault
 import labs.sypher.app.domain.gateway.CredentialVaultPosture
 import labs.sypher.app.domain.gateway.CredentialVaultResult
 import labs.sypher.app.domain.model.AuthScheme
+import labs.sypher.app.domain.model.BillingConfidence
+import labs.sypher.app.domain.model.BillingMode
+import labs.sypher.app.domain.model.BillingTier
 import labs.sypher.app.domain.model.ConnectionStatus
 import labs.sypher.app.domain.model.CredentialStorageState
+import labs.sypher.app.domain.model.FreeProviderPresetId
 import labs.sypher.app.domain.model.GatewayCapabilities
 import labs.sypher.app.domain.model.GatewayChatMessage
 import labs.sypher.app.domain.model.GatewayChatRequest
@@ -28,6 +32,7 @@ import labs.sypher.app.domain.model.GatewayMessageRole
 import labs.sypher.app.domain.model.GatewayProbeResult
 import labs.sypher.app.domain.model.GatewayStreamEvent
 import labs.sypher.app.domain.model.ModelCatalogState
+import labs.sypher.app.domain.model.OAuthConnectionMetadata
 import labs.sypher.app.domain.model.ProviderConnectionProfile
 import labs.sypher.app.domain.model.ProviderDescriptor
 import labs.sypher.app.domain.model.ProviderKind
@@ -1024,5 +1029,111 @@ class OpenAiCompatibleGatewayTest {
         )
         assertTrue(blockedMetadata is GatewayProbeResult.Failed)
         assertTrue((blockedMetadata as GatewayProbeResult.Failed).failure is GatewayFailure.SecurityBlocked)
+    }
+
+    @Test
+    fun `openrouter free_only filters paid and auto models and blocks paid model dispatch before network call`() = runBlocking {
+        fakeVault.storeCredential("conn-or", "sk-or-test".toCharArray())
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setBody(
+                    """
+                    {
+                      "object": "list",
+                      "data": [
+                        {
+                          "id": "meta-llama/llama-3.3-70b-instruct:free",
+                          "name": "Llama 3.3 70B (free)",
+                          "pricing": {"prompt": "0", "completion": "0", "request": "0", "image": "0"},
+                          "architecture": {"output_modalities": ["text"]}
+                        },
+                        {
+                          "id": "openrouter/auto",
+                          "pricing": {"prompt": "0", "completion": "0"}
+                        },
+                        {
+                          "id": "openai/gpt-4o",
+                          "pricing": {"prompt": "0.0000025", "completion": "0.00001"}
+                        }
+                      ]
+                    }
+                    """.trimIndent(),
+                ),
+        )
+
+        val openRouterProfile = testProfile(
+            id = "conn-or",
+        ).copy(
+            presetId = FreeProviderPresetId.OPENROUTER_FREE.wireId,
+            billingMode = BillingMode.FREE_ONLY,
+        )
+
+        val probe = gateway.probeConnection(openRouterProfile) as GatewayProbeResult.Verified
+        assertEquals(1, probe.models.size)
+        assertEquals("meta-llama/llama-3.3-70b-instruct:free", probe.models.single().id)
+        assertEquals(BillingTier.FREE, probe.models.single().billingTier)
+        assertEquals(BillingConfidence.VERIFIED_ZERO_PRICE, probe.models.single().billingConfidence)
+        assertEquals("openrouter", probe.models.single().sourceId)
+
+        // Dispatching a paid model under FREE_ONLY fails closed with HTTP 403 without hitting network
+        val beforeCount = server.requestCount
+        val blockedEvents = gateway.streamCompletion(
+            openRouterProfile.copy(discoveredModels = probe.models),
+            GatewayChatRequest(
+                requestId = "req-paid-blocked",
+                modelId = "openai/gpt-4o",
+                messages = listOf(GatewayChatMessage(GatewayMessageRole.USER, "Hi")),
+            ),
+        ).toList()
+        val failed = blockedEvents.single() as GatewayStreamEvent.Failed
+        assertTrue(failed.failure is GatewayFailure.Http)
+        assertEquals(403, (failed.failure as GatewayFailure.Http).httpStatus)
+        assertEquals(beforeCount, server.requestCount)
+    }
+
+    @Test
+    fun `expired oauth_pkce_keystore credential fails closed pre-dispatch without network call`() = runBlocking {
+        fakeVault.storeCredential("conn-oauth", "sk_live_expired".toCharArray())
+        val timedGateway = OpenAiCompatibleGateway(
+            descriptor = testDescriptor,
+            credentialVault = fakeVault,
+            clientFactory = ProviderHttpClientFactory(
+                baseClient = OkHttpClient.Builder()
+                    .connectTimeout(2, TimeUnit.SECONDS)
+                    .readTimeout(2, TimeUnit.SECONDS)
+                    .followRedirects(false)
+                    .followSslRedirects(false)
+                    .build(),
+            ),
+            clock = { 5_000L },
+        )
+
+        val expiredProfile = testProfile(
+            id = "conn-oauth",
+            authScheme = AuthScheme.OAUTH_PKCE_KEYSTORE,
+        ).copy(
+            presetId = FreeProviderPresetId.POLLINATIONS_BYOP.wireId,
+            billingMode = BillingMode.FREE_ONLY,
+            oauthMetadata = OAuthConnectionMetadata(
+                providerId = "pollinations",
+                issuedAtEpochMs = 1_000L,
+                expiresAtEpochMs = 4_000L,
+                supportsRefresh = false,
+            ),
+        )
+
+        val events = timedGateway.streamCompletion(
+            expiredProfile,
+            GatewayChatRequest(
+                requestId = "req-expired",
+                modelId = "openai",
+                messages = listOf(GatewayChatMessage(GatewayMessageRole.USER, "Hi")),
+            ),
+        ).toList()
+        val failed = events.single() as GatewayStreamEvent.Failed
+        assertTrue(failed.failure is GatewayFailure.Authentication)
+        assertTrue(failed.failure.userMessage.contains("expired", ignoreCase = true))
+        assertEquals(0, server.requestCount)
     }
 }

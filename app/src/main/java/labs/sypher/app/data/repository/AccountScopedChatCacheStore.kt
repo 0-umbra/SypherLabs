@@ -7,9 +7,9 @@ import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.stringPreferencesKey
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.map
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import labs.sypher.app.domain.model.BillingTier
 import labs.sypher.app.domain.model.ChatMessage
 import labs.sypher.app.domain.model.ChatMessageStatus
 import labs.sypher.app.domain.model.ChatRole
@@ -42,6 +42,10 @@ private data class CachedMessageRecord(
     val inputTokens: Int? = null,
     val outputTokens: Int? = null,
     val totalTokens: Int? = null,
+    val sourceId: String? = null,
+    val billingTier: String? = null,
+    val upstreamModelId: String? = null,
+    val fallbackUsed: Boolean = false,
 )
 
 @Serializable
@@ -250,6 +254,10 @@ class DataStoreAccountScopedChatCacheStore(
             inputTokens = inputTokens,
             outputTokens = outputTokens,
             totalTokens = totalTokens,
+            sourceId = sourceId,
+            billingTier = billingTier.name,
+            upstreamModelId = upstreamModelId,
+            fallbackUsed = fallbackUsed,
         )
 
     private fun CachedMessageRecord.toDomain(): ChatMessage =
@@ -267,6 +275,10 @@ class DataStoreAccountScopedChatCacheStore(
             inputTokens = inputTokens,
             outputTokens = outputTokens,
             totalTokens = totalTokens,
+            sourceId = sourceId,
+            billingTier = BillingTier.fromWire(billingTier),
+            upstreamModelId = upstreamModelId,
+            fallbackUsed = fallbackUsed,
         )
 
     private companion object {

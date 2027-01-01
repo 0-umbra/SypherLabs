@@ -1,5 +1,223 @@
 package labs.sypher.app.domain.model
 
+enum class BillingMode(
+    val wireName: String,
+    val label: String,
+) {
+    FREE_ONLY(
+        wireName = "FREE_ONLY",
+        label = "Free Only",
+    ),
+    ALLOW_PAID(
+        wireName = "ALLOW_PAID",
+        label = "Allow Paid",
+    ),
+    UNKNOWN(
+        wireName = "UNKNOWN",
+        label = "Unknown",
+    );
+
+    companion object {
+        fun fromWire(raw: String?): BillingMode {
+            val clean = raw?.trim()?.uppercase() ?: return UNKNOWN
+            return entries.firstOrNull { it.wireName.equals(clean, ignoreCase = true) || it.name == clean }
+                ?: UNKNOWN
+        }
+    }
+}
+
+enum class BillingTier(
+    val wireName: String,
+    val label: String,
+) {
+    FREE(wireName = "free", label = "Free"),
+    PAID(wireName = "paid", label = "Paid"),
+    MIXED(wireName = "mixed", label = "Mixed"),
+    BLOCKED(wireName = "blocked", label = "Blocked"),
+    UNKNOWN(wireName = "unknown", label = "Unknown");
+
+    companion object {
+        fun fromWire(raw: String?): BillingTier {
+            val clean = raw?.trim()?.lowercase() ?: return UNKNOWN
+            return entries.firstOrNull { it.wireName == clean || it.name.equals(clean, ignoreCase = true) }
+                ?: UNKNOWN
+        }
+    }
+}
+
+enum class BillingConfidence(
+    val wireName: String,
+    val label: String,
+) {
+    VERIFIED_ZERO_PRICE(
+        wireName = "verified_zero_price",
+        label = "Verified $0 Pricing",
+    ),
+    OPERATOR_ASSERTED_FREE(
+        wireName = "operator_asserted_free",
+        label = "Operator-Asserted Free",
+    ),
+    USER_AUTHORIZED_BYOP(
+        wireName = "user_authorized_byop",
+        label = "User-Authorized BYOP",
+    ),
+    PAID_ALLOWED(
+        wireName = "paid_allowed",
+        label = "Paid Allowed",
+    ),
+    UNKNOWN(
+        wireName = "unknown",
+        label = "Unverified",
+    );
+
+    companion object {
+        fun fromWire(raw: String?): BillingConfidence {
+            val clean = raw?.trim()?.lowercase() ?: return UNKNOWN
+            return entries.firstOrNull { it.wireName == clean || it.name.equals(clean, ignoreCase = true) }
+                ?: UNKNOWN
+        }
+    }
+}
+
+enum class AvailabilityState(
+    val wireName: String,
+    val label: String,
+) {
+    AVAILABLE(wireName = "available", label = "Available"),
+    COOLDOWN(wireName = "cooldown", label = "Cooling Down"),
+    DAILY_EXHAUSTED(wireName = "daily_exhausted", label = "Daily Limit"),
+    EXPIRED_AUTH(wireName = "expired_auth", label = "Auth Expired"),
+    BILLING_BLOCKED(wireName = "billing_blocked", label = "Billing Blocked"),
+    UNCONFIGURED(wireName = "unconfigured", label = "Unconfigured"),
+    UNKNOWN(wireName = "unknown", label = "Unknown");
+
+    companion object {
+        fun fromWire(raw: String?): AvailabilityState {
+            val clean = raw?.trim()?.lowercase() ?: return UNKNOWN
+            return entries.firstOrNull { it.wireName == clean || it.name.equals(clean, ignoreCase = true) }
+                ?: UNKNOWN
+        }
+    }
+}
+
+enum class ProviderAuthType(val label: String) {
+    CLOUD_SESSION("Sypher Cloud Session"),
+    API_KEY_BEARER("API Key (Bearer)"),
+    API_KEY_CUSTOM_HEADER("API Key (Custom Header)"),
+    OAUTH_PKCE("OAuth 2.1 PKCE"),
+    NONE_LOCAL("No Credential"),
+    UNKNOWN("Unknown"),
+}
+
+data class OAuthConnectionMetadata(
+    val providerId: String,
+    val subject: String? = null,
+    val username: String? = null,
+    val grantedScope: String? = null,
+    val issuedAtEpochMs: Long? = null,
+    val expiresAtEpochMs: Long? = null,
+    val supportsRefresh: Boolean = false,
+    val clientId: String? = null,
+) {
+    fun isExpired(nowEpochMs: Long = System.currentTimeMillis()): Boolean =
+        expiresAtEpochMs != null && nowEpochMs >= expiresAtEpochMs
+}
+
+enum class FreeProviderPresetId(val wireId: String) {
+    OPENROUTER_FREE("openrouter-free"),
+    GROQ_FREE("groq-free"),
+    GEMINI_FREE("gemini-free"),
+    POLLINATIONS_BYOP("pollinations-byop");
+
+    companion object {
+        fun fromWire(raw: String?): FreeProviderPresetId? =
+            entries.firstOrNull { it.wireId.equals(raw?.trim(), ignoreCase = true) }
+    }
+}
+
+data class FreeProviderPreset(
+    val id: FreeProviderPresetId,
+    val displayName: String,
+    val shortLabel: String,
+    val kind: ProviderKind,
+    val baseUrl: String,
+    val authScheme: AuthScheme,
+    val customHeaderName: String = "",
+    val billingMode: BillingMode,
+    val billingTier: BillingTier,
+    val billingConfidence: BillingConfidence,
+    val usesOAuthPkce: Boolean = false,
+    val restrictionSummary: String,
+)
+
+object FreeProviderPresets {
+    val OPENROUTER_FREE = FreeProviderPreset(
+        id = FreeProviderPresetId.OPENROUTER_FREE,
+        displayName = "OpenRouter (Free Only)",
+        shortLabel = "OpenRouter Free",
+        kind = ProviderKind.OPENAI_COMPATIBLE,
+        baseUrl = "https://openrouter.ai/api/v1",
+        authScheme = AuthScheme.BEARER_KEYSTORE,
+        billingMode = BillingMode.FREE_ONLY,
+        billingTier = BillingTier.FREE,
+        billingConfidence = BillingConfidence.VERIFIED_ZERO_PRICE,
+        restrictionSummary = "Strict FREE_ONLY: only :free variants (or openrouter/free) with verified $0.00 prompt, completion, and add-on pricing are allowed; paid models and :online/:nitro/:floor/:extended/:thinking modifiers are blocked.",
+    )
+
+    val GROQ_FREE = FreeProviderPreset(
+        id = FreeProviderPresetId.GROQ_FREE,
+        displayName = "Groq (Free Tier)",
+        shortLabel = "Groq Free",
+        kind = ProviderKind.OPENAI_COMPATIBLE,
+        baseUrl = "https://api.groq.com/openai/v1",
+        authScheme = AuthScheme.BEARER_KEYSTORE,
+        billingMode = BillingMode.FREE_ONLY,
+        billingTier = BillingTier.UNKNOWN,
+        billingConfidence = BillingConfidence.OPERATOR_ASSERTED_FREE,
+        restrictionSummary = "Free only on Groq Free-tier accounts without paid Developer upgrade. Groq /models does not remotely prove account billing tier; audio/TTS/guard models are excluded.",
+    )
+
+    val GEMINI_FREE = FreeProviderPreset(
+        id = FreeProviderPresetId.GEMINI_FREE,
+        displayName = "Google Gemini (Free Tier)",
+        shortLabel = "Gemini Free",
+        kind = ProviderKind.GOOGLE_GEMINI,
+        baseUrl = "https://generativelanguage.googleapis.com",
+        authScheme = AuthScheme.CUSTOM_HEADER_KEYSTORE,
+        customHeaderName = "x-goog-api-key",
+        billingMode = BillingMode.FREE_ONLY,
+        billingTier = BillingTier.UNKNOWN,
+        billingConfidence = BillingConfidence.OPERATOR_ASSERTED_FREE,
+        restrictionSummary = "Free only when Google Cloud Billing is unlinked in AI Studio. Gemini /models cannot remotely verify billing linkage; non-chat/media models are excluded.",
+    )
+
+    val POLLINATIONS_BYOP = FreeProviderPreset(
+        id = FreeProviderPresetId.POLLINATIONS_BYOP,
+        displayName = "Pollinations (OAuth BYOP)",
+        shortLabel = "Pollinations OAuth",
+        kind = ProviderKind.OPENAI_COMPATIBLE,
+        baseUrl = "https://gen.pollinations.ai/v1",
+        authScheme = AuthScheme.OAUTH_PKCE_KEYSTORE,
+        billingMode = BillingMode.FREE_ONLY,
+        billingTier = BillingTier.MIXED,
+        billingConfidence = BillingConfidence.USER_AUTHORIZED_BYOP,
+        usesOAuthPkce = true,
+        restrictionSummary = "Uses OAuth 2.1 PKCE (S256) to mint a short-lived scoped sk_... key (no refresh tokens). FREE_ONLY blocks paid_only=true models; paid_only=false models spend from your user-approved Quest/Pollen balance.",
+    )
+
+    val ALL: List<FreeProviderPreset> = listOf(
+        OPENROUTER_FREE,
+        GROQ_FREE,
+        GEMINI_FREE,
+        POLLINATIONS_BYOP,
+    )
+
+    fun findById(id: String?): FreeProviderPreset? =
+        FreeProviderPresetId.fromWire(id)?.let { enumId ->
+            ALL.firstOrNull { it.id == enumId }
+        }
+}
+
 enum class ProviderKind(
     val displayName: String,
     val shortLabel: String,
@@ -62,10 +280,21 @@ enum class AuthScheme(
         displayName = "API Key Header (Keystore)",
         description = "Custom HTTP header (e.g. x-api-key) backed by Android Keystore.",
     ),
+    OAUTH_PKCE_KEYSTORE(
+        displayName = "OAuth PKCE (Keystore)",
+        description = "OAuth 2.1 Authorization Code + PKCE bearer credential sealed in Android Keystore.",
+    ),
     NONE_LOCAL(
         displayName = "No Credential",
         description = "For unauthenticated local loopback or isolated servers.",
-    ),
+    );
+
+    fun toProviderAuthType(): ProviderAuthType = when (this) {
+        BEARER_KEYSTORE -> ProviderAuthType.API_KEY_BEARER
+        CUSTOM_HEADER_KEYSTORE -> ProviderAuthType.API_KEY_CUSTOM_HEADER
+        OAUTH_PKCE_KEYSTORE -> ProviderAuthType.OAUTH_PKCE
+        NONE_LOCAL -> ProviderAuthType.NONE_LOCAL
+    }
 }
 
 enum class CredentialStorageState(val label: String) {
@@ -134,12 +363,33 @@ data class ProviderConnectionProfile(
     val createdAtEpochMs: Long,
     val lastProbeInfo: LastProbeInfo? = null,
     val discoveredModels: List<ModelDescriptor> = emptyList(),
+    val presetId: String? = null,
+    val billingMode: BillingMode = BillingMode.UNKNOWN,
+    val billingTier: BillingTier = BillingTier.UNKNOWN,
+    val billingConfidence: BillingConfidence = BillingConfidence.UNKNOWN,
+    val availabilityState: AvailabilityState = AvailabilityState.UNKNOWN,
+    val oauthMetadata: OAuthConnectionMetadata? = null,
 ) {
+    val authType: ProviderAuthType
+        get() = authScheme.toProviderAuthType()
+
     val isVerified: Boolean
         get() = status == ConnectionStatus.VERIFIED
 
     val usesCleartextHttp: Boolean
         get() = baseUrl.startsWith("http://", ignoreCase = true)
+
+    fun isAuthExpired(nowEpochMs: Long = System.currentTimeMillis()): Boolean =
+        authScheme == AuthScheme.OAUTH_PKCE_KEYSTORE && (oauthMetadata?.isExpired(nowEpochMs) == true)
+
+    fun effectiveAvailability(nowEpochMs: Long = System.currentTimeMillis()): AvailabilityState = when {
+        isAuthExpired(nowEpochMs) -> AvailabilityState.EXPIRED_AUTH
+        availabilityState != AvailabilityState.UNKNOWN -> availabilityState
+        status == ConnectionStatus.VERIFIED -> AvailabilityState.AVAILABLE
+        status == ConnectionStatus.DRAFT_UNVERIFIED || status == ConnectionStatus.INVALID_CONFIGURATION ->
+            AvailabilityState.UNCONFIGURED
+        else -> AvailabilityState.UNKNOWN
+    }
 }
 
 data class ProviderConnectionDraft(
@@ -150,6 +400,11 @@ data class ProviderConnectionDraft(
     val authScheme: AuthScheme,
     val customHeaderName: String = "",
     val notes: String = "",
+    val presetId: String? = null,
+    val billingMode: BillingMode = BillingMode.UNKNOWN,
+    val billingTier: BillingTier = BillingTier.UNKNOWN,
+    val billingConfidence: BillingConfidence = BillingConfidence.UNKNOWN,
+    val oauthMetadata: OAuthConnectionMetadata? = null,
 )
 
 sealed interface GatewayFailure {

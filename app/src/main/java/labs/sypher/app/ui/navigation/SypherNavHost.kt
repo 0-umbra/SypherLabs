@@ -1,5 +1,8 @@
 package labs.sypher.app.ui.navigation
 
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -31,6 +34,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -430,6 +434,7 @@ private fun SypherNavHost(
         }
 
         composable(SypherDestination.Connections.route) {
+            val context = LocalContext.current
             val viewModel: ConnectionsViewModel = viewModel(
                 factory = viewModelFactory {
                     ConnectionsViewModel(
@@ -437,6 +442,7 @@ private fun SypherNavHost(
                         gatewayRegistry = container.gatewayRegistry,
                         credentialVault = container.credentialVault,
                         preferencesRepository = container.preferencesRepository,
+                        oauthCoordinator = container.pollinationsOAuthCoordinator,
                     )
                 },
             )
@@ -457,6 +463,14 @@ private fun SypherNavHost(
                 onDismissDelete = viewModel::dismissDelete,
                 onConfirmDelete = viewModel::confirmDelete,
                 onDismissNotice = viewModel::dismissNotice,
+                onSelectFreePreset = viewModel::openFreePreset,
+                onStartPollinationsOAuth = { profile ->
+                    viewModel.startPollinationsOAuth(profile) { authorizeUrl ->
+                        launchVerifiedExternalAuthorizeUrl(context, authorizeUrl)
+                    }
+                },
+                onCancelOAuth = viewModel::cancelOAuth,
+                onDismissOAuthNotice = viewModel::dismissOAuthState,
             )
         }
 
@@ -488,7 +502,20 @@ private fun SypherNavHost(
                 onConfirmResetWorkspace = viewModel::confirmResetWorkspace,
                 onDismissStatusNotice = viewModel::clearStatusNotice,
                 onOpenAccountAccess = { onOpenAccountModal(false) },
+                onSelectDefaultBillingMode = viewModel::setDefaultBillingMode,
             )
         }
     }
+}
+
+private fun launchVerifiedExternalAuthorizeUrl(context: Context, url: String) {
+    val uri = Uri.parse(url)
+    val isHttps = uri.scheme?.equals("https", ignoreCase = true) == true
+    val isLoopbackHttp = uri.scheme?.equals("http", ignoreCase = true) == true &&
+        uri.host in setOf("127.0.0.1", "localhost")
+    if (!isHttps && !isLoopbackHttp) return
+    val intent = Intent(Intent.ACTION_VIEW, uri).apply {
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+    runCatching { context.startActivity(intent) }
 }

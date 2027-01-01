@@ -38,6 +38,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import labs.sypher.app.domain.model.BillingMode
 import labs.sypher.app.domain.model.CloudAuthState
 import labs.sypher.app.domain.model.ThemeMode
 import labs.sypher.app.ui.components.NoticeBanner
@@ -65,6 +66,7 @@ fun SettingsScreen(
     onDismissStatusNotice: () -> Unit,
     modifier: Modifier = Modifier,
     onOpenAccountAccess: () -> Unit = {},
+    onSelectDefaultBillingMode: (BillingMode) -> Unit = {},
 ) {
     val tokens = LocalSypherTokens.current
     val spacing = LocalSypherSpacing.current
@@ -236,6 +238,23 @@ fun SettingsScreen(
                         description = "Display protocol specifications, auth schemes, and roadmap details.",
                         checked = uiState.preferences.showTechnicalDetails,
                         onCheckedChange = onToggleTechnicalDetails,
+                    )
+
+                    HorizontalDivider(
+                        modifier = Modifier.padding(vertical = 10.dp),
+                        thickness = 1.dp,
+                        color = tokens.hairline,
+                    )
+
+                    SettingsSwitchRow(
+                        title = "Free-Only Billing Guard",
+                        description = "Restrict default BYOK presets and cloud selection to verified free or user-budgeted routes.",
+                        checked = uiState.preferences.defaultBillingMode == BillingMode.FREE_ONLY,
+                        onCheckedChange = { freeOnly ->
+                            onSelectDefaultBillingMode(
+                                if (freeOnly) BillingMode.FREE_ONLY else BillingMode.ALLOW_PAID,
+                            )
+                        },
                     )
                 }
             }

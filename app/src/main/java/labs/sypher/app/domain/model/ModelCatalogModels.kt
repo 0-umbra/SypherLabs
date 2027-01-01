@@ -29,7 +29,19 @@ data class ModelDescriptor(
     val supportsTools: Boolean = false,
     val isManagedCloud: Boolean = false,
     val cloudProviderName: String? = null,
+    val sourceId: String? = null,
+    val upstreamModelId: String? = null,
+    val billingTier: BillingTier = BillingTier.UNKNOWN,
+    val billingConfidence: BillingConfidence = BillingConfidence.UNKNOWN,
+    val billingAssertionNote: String? = null,
+    val availabilityState: AvailabilityState = AvailabilityState.UNKNOWN,
+    val cooldownUntilEpochMs: Long? = null,
+    val dailyRemainingHint: Int? = null,
+    val supportsTextOutput: Boolean? = null,
 ) {
+    val isSelectableInCatalog: Boolean
+        get() = availabilityState == AvailabilityState.AVAILABLE || availabilityState == AvailabilityState.UNKNOWN
+
     companion object {
         const val SYPHER_CLOUD_CONNECTION_ID = "sypher-cloud-managed"
     }

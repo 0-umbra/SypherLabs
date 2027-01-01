@@ -75,6 +75,9 @@ internal class HardenedProviderTransport(
                 authScheme = profile.authScheme,
                 customHeaderName = profile.customHeaderName.orEmpty(),
                 notes = profile.notes,
+                billingMode = profile.billingMode,
+                presetId = profile.presetId,
+                oauthMetadata = profile.oauthMetadata,
             ),
         )
         return when (validation) {
@@ -791,6 +794,16 @@ internal class HardenedProviderTransport(
             return RequestBuildOutcome.Built(builder.build())
         }
 
+        if (profile.authScheme == AuthScheme.OAUTH_PKCE_KEYSTORE && profile.isAuthExpired()) {
+            val providerName = profile.oauthMetadata?.providerId ?: "OAuth provider"
+            return RequestBuildOutcome.Failed(
+                GatewayFailure.Authentication(
+                    httpStatus = 401,
+                    userMessage = "Your $providerName OAuth credential has expired. Re-authorize in Connections (no refresh token is issued).",
+                ),
+            )
+        }
+
         return when (
             val useResult = credentialVault.withCredential(profile.id) { secretChars ->
                 if (!isValidHeaderValueChars(secretChars)) {
@@ -801,7 +814,9 @@ internal class HardenedProviderTransport(
                     )
                 }
                 when (profile.authScheme) {
-                    AuthScheme.BEARER_KEYSTORE -> {
+                    AuthScheme.BEARER_KEYSTORE,
+                    AuthScheme.OAUTH_PKCE_KEYSTORE,
+                    -> {
                         // OkHttp Headers require an immutable String; construct exactly one
                         // "Bearer <secret>" String from a wiped temporary CharArray.
                         val headerChars = CharArray(BEARER_PREFIX.size + secretChars.size)

@@ -31,6 +31,7 @@ import labs.sypher.app.data.repository.PersistentChatRepository
 import labs.sypher.app.data.repository.ChatHistoryStore
 import labs.sypher.app.domain.model.ActiveChatSelection
 import labs.sypher.app.domain.model.AuthScheme
+import labs.sypher.app.domain.model.BillingMode
 import labs.sypher.app.domain.model.ChatDispatchResult
 import labs.sypher.app.domain.model.ChatMessage
 import labs.sypher.app.domain.model.ChatMessageStatus
@@ -124,6 +125,10 @@ class Phase2RepositoriesAndViewModelsTest {
 
         override suspend fun setActiveSelection(connectionId: String?, modelId: String?) {
             state.value = state.value.copy(activeConnectionId = connectionId, activeModelId = modelId)
+        }
+
+        override suspend fun setDefaultBillingMode(mode: BillingMode) {
+            state.value = state.value.copy(defaultBillingMode = mode)
         }
 
         override suspend fun resetOnboarding() {

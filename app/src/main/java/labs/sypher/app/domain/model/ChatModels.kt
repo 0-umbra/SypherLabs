@@ -55,6 +55,10 @@ sealed interface GatewayStreamEvent {
     data class Completed(
         val finishReason: String? = null,
         val usage: GatewayUsage? = null,
+        val sourceId: String? = null,
+        val billingTier: BillingTier = BillingTier.UNKNOWN,
+        val upstreamModelId: String? = null,
+        val fallbackUsed: Boolean = false,
     ) : GatewayStreamEvent
 
     data class Failed(val failure: GatewayFailure) : GatewayStreamEvent
@@ -86,6 +90,10 @@ data class ChatMessage(
     val inputTokens: Int? = null,
     val outputTokens: Int? = null,
     val totalTokens: Int? = null,
+    val sourceId: String? = null,
+    val billingTier: BillingTier = BillingTier.UNKNOWN,
+    val upstreamModelId: String? = null,
+    val fallbackUsed: Boolean = false,
 ) {
     val hasUsageMetadata: Boolean
         get() = inputTokens != null || outputTokens != null || totalTokens != null

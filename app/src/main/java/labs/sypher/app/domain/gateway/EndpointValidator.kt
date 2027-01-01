@@ -1,6 +1,7 @@
 package labs.sypher.app.domain.gateway
 
 import labs.sypher.app.domain.model.AuthScheme
+import labs.sypher.app.domain.model.BillingMode
 import labs.sypher.app.domain.model.EndpointClassification
 import labs.sypher.app.domain.model.ProviderConnectionDraft
 import labs.sypher.app.domain.model.ProviderKind
@@ -72,6 +73,16 @@ object EndpointValidator {
             errors += "${draft.kind.displayName} endpoints require a Keystore-protected API credential."
         }
 
+        if (effectiveAuth == AuthScheme.OAUTH_PKCE_KEYSTORE &&
+            (draft.kind == ProviderKind.ANTHROPIC_CLAUDE || draft.kind == ProviderKind.GOOGLE_GEMINI)
+        ) {
+            errors += "${draft.kind.displayName} does not support OAuth 2.1 PKCE credentials."
+        }
+
+        if (draft.billingMode == BillingMode.FREE_ONLY && draft.kind == ProviderKind.ANTHROPIC_CLAUDE) {
+            errors += "Anthropic Claude is a paid-only provider and is blocked when billingMode is FREE_ONLY."
+        }
+
         val normalizedHeader = validateCustomHeader(
             authScheme = effectiveAuth,
             rawHeader = draft.customHeaderName,
@@ -82,9 +93,17 @@ object EndpointValidator {
             kind = draft.kind,
             rawUrl = draft.baseUrl,
             authScheme = effectiveAuth,
+            billingMode = draft.billingMode,
             errors = errors,
             warnings = warnings,
         )
+
+        val rawClientId = draft.oauthMetadata?.clientId?.trim()
+        if (!rawClientId.isNullOrEmpty() &&
+            !(rawClientId.startsWith("pk_") || rawClientId.startsWith("https://"))
+        ) {
+            errors += "OAuth client_id must be omitted (keyless), start with pk_, or use an https:// metadata URL."
+        }
 
         return if (errors.isEmpty() && urlCheck != null) {
             EndpointValidationResult.Valid(
@@ -131,6 +150,7 @@ object EndpointValidator {
         kind: ProviderKind,
         rawUrl: String,
         authScheme: AuthScheme,
+        billingMode: BillingMode,
         errors: MutableList<String>,
         warnings: MutableList<String>,
     ): Pair<String, EndpointClassification>? {
@@ -227,6 +247,12 @@ object EndpointValidator {
         if (isDisallowedSpecialHost(host)) {
             errors += "Link-local, cloud metadata, multicast, reserved, or unspecified host addresses are blocked."
             return null
+        }
+
+        if (billingMode == BillingMode.FREE_ONLY &&
+            (bareHost == "api.openai.com" || bareHost == "api.anthropic.com")
+        ) {
+            errors += "Host \"$bareHost\" is a paid-only provider and is blocked in FREE_ONLY mode."
         }
 
         val classification = classifyEndpoint(scheme = scheme, rawHost = host)

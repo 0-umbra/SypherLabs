@@ -27,6 +27,7 @@ import labs.sypher.app.data.repository.LiveModelCatalogRepository
 import labs.sypher.app.data.repository.PersistentChatRepository
 import labs.sypher.app.domain.model.ActiveChatSelection
 import labs.sypher.app.domain.model.AuthScheme
+import labs.sypher.app.domain.model.BillingMode
 import labs.sypher.app.domain.model.ChatDispatchResult
 import labs.sypher.app.domain.model.ChatMessageStatus
 import labs.sypher.app.domain.model.ModelCatalogState
@@ -101,6 +102,10 @@ class Phase3MultiProviderIntegrationTest {
 
         override suspend fun setActiveSelection(connectionId: String?, modelId: String?) {
             state.value = state.value.copy(activeConnectionId = connectionId, activeModelId = modelId)
+        }
+
+        override suspend fun setDefaultBillingMode(mode: BillingMode) {
+            state.value = state.value.copy(defaultBillingMode = mode)
         }
 
         override suspend fun resetOnboarding() {

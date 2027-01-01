@@ -26,8 +26,13 @@ import labs.sypher.app.data.cloud.CloudSessionMetadata
 import labs.sypher.app.data.cloud.CloudSessionVault
 import labs.sypher.app.data.cloud.CloudStreamEvent
 import labs.sypher.app.data.cloud.SypherCloudApiClient
+import labs.sypher.app.data.cloud.parseBillingMode
 import labs.sypher.app.data.cloud.toDomain
+import labs.sypher.app.domain.gateway.FreeBillingPolicy
 import labs.sypher.app.domain.model.ActiveChatSelection
+import labs.sypher.app.domain.model.AvailabilityState
+import labs.sypher.app.domain.model.BillingMode
+import labs.sypher.app.domain.model.BillingTier
 import labs.sypher.app.domain.model.ChatDispatchResult
 import labs.sypher.app.domain.model.ChatMessage
 import labs.sypher.app.domain.model.ChatMessageStatus
@@ -202,26 +207,76 @@ internal class SypherWorkspaceCoordinator(
         authState,
         endpointInfo,
     ) { prefs, connections, cloudCatalog, auth, endpoint ->
+        val now = clock()
         val verifiedByok = connections.filter { it.isVerified }
         val pinnedConnectionId = prefs.activeConnectionId
 
         val useCloudExplicit = pinnedConnectionId == ModelDescriptor.SYPHER_CLOUD_CONNECTION_ID
-        val byokSelection = if (!useCloudExplicit && pinnedConnectionId != null) {
-            verifiedByok.firstOrNull { it.id == pinnedConnectionId }?.let { conn ->
-                val model = conn.discoveredModels.firstOrNull { it.id == prefs.activeModelId }
-                    ?: conn.discoveredModels.firstOrNull()
-                if (model != null) ActiveChatSelection.Ready(conn, model) else null
-            }
+        val pinnedConn = if (!useCloudExplicit && pinnedConnectionId != null) {
+            connections.firstOrNull { it.id == pinnedConnectionId }
         } else {
             null
         }
-        if (byokSelection != null) {
-            return@combine byokSelection
+
+        if (pinnedConn != null) {
+            if (!pinnedConn.isVerified) {
+                return@combine ActiveChatSelection.Unavailable(
+                    headline = "Pinned Connection Not Verified",
+                    explanation = "\"${pinnedConn.displayName}\" is not verified yet. Run Test Connection in Connections or switch models.",
+                    configuredDraftCount = connections.size,
+                    verifiedCount = verifiedByok.size,
+                )
+            }
+            if (pinnedConn.isAuthExpired(now)) {
+                return@combine ActiveChatSelection.Unavailable(
+                    headline = "OAuth Credential Expired",
+                    explanation = "Your OAuth credential for \"${pinnedConn.displayName}\" has expired. Re-authorize in Connections (no refresh token is issued).",
+                    configuredDraftCount = connections.size,
+                    verifiedCount = verifiedByok.size,
+                )
+            }
+            if (pinnedConn.discoveredModels.isEmpty()) {
+                return@combine ActiveChatSelection.Unavailable(
+                    headline = "No Models Discovered",
+                    explanation = "\"${pinnedConn.displayName}\" has zero eligible models under ${pinnedConn.billingMode.name}. Refresh discovery or switch providers.",
+                    configuredDraftCount = connections.size,
+                    verifiedCount = verifiedByok.size,
+                )
+            }
+            val pinnedModelId = prefs.activeModelId
+            val matchedModel = if (pinnedModelId != null) {
+                pinnedConn.discoveredModels.firstOrNull { it.id == pinnedModelId }
+            } else {
+                null
+            }
+            if (pinnedModelId != null && matchedModel == null && pinnedConn.billingMode == BillingMode.FREE_ONLY) {
+                val blocked = FreeBillingPolicy.assertDispatchEligible(pinnedConn, pinnedModelId, now)
+                if (blocked != null) {
+                    return@combine ActiveChatSelection.Unavailable(
+                        headline = "Model Blocked by Billing Policy",
+                        explanation = blocked.userMessage,
+                        configuredDraftCount = connections.size,
+                        verifiedCount = verifiedByok.size,
+                    )
+                }
+            }
+            val model = matchedModel ?: pinnedConn.discoveredModels.first()
+            FreeBillingPolicy.assertDispatchEligible(pinnedConn, model.id, now)?.let { failure ->
+                return@combine ActiveChatSelection.Unavailable(
+                    headline = "Model Blocked by Billing Policy",
+                    explanation = failure.userMessage,
+                    configuredDraftCount = connections.size,
+                    verifiedCount = verifiedByok.size,
+                )
+            }
+            return@combine ActiveChatSelection.Ready(pinnedConn, model)
         }
 
         val cloudModels = (cloudCatalog as? CloudCatalogState.Ready)?.models.orEmpty()
-        if (cloudModels.isNotEmpty() && (useCloudExplicit || pinnedConnectionId == null)) {
-            val chosen = cloudModels.firstOrNull { it.id == prefs.activeModelId } ?: cloudModels.first()
+        if (cloudModels.isNotEmpty() && (useCloudExplicit || pinnedConn == null)) {
+            val chosen = cloudModels.firstOrNull { it.id == prefs.activeModelId }
+                ?: cloudModels.firstOrNull { it.isSelectableInCatalog }
+                ?: cloudModels.first()
             val modeLabel = when (auth) {
                 is CloudAuthState.SignedIn -> "Saved · @${auth.username}"
                 is CloudAuthState.Guest -> "Guest · Temporary"
@@ -230,8 +285,10 @@ internal class SypherWorkspaceCoordinator(
         }
 
         if (!useCloudExplicit) {
-            val fallbackByok = verifiedByok.firstOrNull()
-            if (fallbackByok != null && fallbackByok.discoveredModels.isNotEmpty()) {
+            val fallbackByok = verifiedByok.firstOrNull {
+                !it.isAuthExpired(now) && it.discoveredModels.isNotEmpty()
+            }
+            if (fallbackByok != null) {
                 val chosenModel = fallbackByok.discoveredModels.firstOrNull { it.id == prefs.activeModelId }
                     ?: fallbackByok.discoveredModels.first()
                 return@combine ActiveChatSelection.Ready(fallbackByok, chosenModel)
@@ -251,6 +308,10 @@ internal class SypherWorkspaceCoordinator(
             }
             cloudCatalog is CloudCatalogState.Empty -> {
                 "No Cloud Models Enabled" to cloudCatalog.reason
+            }
+            verifiedByok.any { it.isAuthExpired(now) } -> {
+                "OAuth Credential Expired" to
+                    "Your OAuth credential has expired. Re-authorize in Connections (no refresh token is issued)."
             }
             else -> {
                 "No Verified Provider" to
@@ -614,17 +675,40 @@ internal class SypherWorkspaceCoordinator(
                 val dto = outcome.data
                 dto.quota?.toDomain()?.let { quotaState.value = it }
                 val models = dto.models.map { it.toDomain() }
+                val billingMode = parseBillingMode(dto.billingMode)
+                val sources = dto.sources.map { it.toDomain() }
                 cloudCatalogMutable.value = when {
-                    dto.status == "no_upstream_providers_configured" ->
+                    dto.status == "no_upstream_providers_configured" -> {
+                        val hasBillingBlocked = sources.any { it.availabilityState == AvailabilityState.BILLING_BLOCKED }
                         CloudCatalogState.Empty(
-                            "Sypher Cloud gateway is reachable, but no upstream AI provider keys are configured on the server yet.",
+                            reason = if (hasBillingBlocked && billingMode == BillingMode.FREE_ONLY) {
+                                "Sypher Cloud gateway is reachable, but configured upstream providers are blocked under FREE_ONLY billing mode."
+                            } else {
+                                "Sypher Cloud gateway is reachable, but no upstream AI provider keys are configured on the server yet."
+                            },
+                            billingMode = billingMode,
+                            configuredProviders = dto.configuredProviders,
+                            sources = sources,
+                            warnings = dto.warnings,
                         )
+                    }
                     models.isEmpty() ->
                         CloudCatalogState.Empty(
-                            dto.warnings.firstOrNull()
+                            reason = dto.warnings.firstOrNull()
                                 ?: "Sypher Cloud returned zero enabled models.",
+                            billingMode = billingMode,
+                            configuredProviders = dto.configuredProviders,
+                            sources = sources,
+                            warnings = dto.warnings,
                         )
-                    else -> CloudCatalogState.Ready(models = models, warnings = dto.warnings)
+                    else -> CloudCatalogState.Ready(
+                        models = models,
+                        warnings = dto.warnings,
+                        billingMode = billingMode,
+                        configuredProviders = dto.configuredProviders,
+                        sources = sources,
+                        refreshedAtEpochMs = dto.refreshedAtEpochMs,
+                    )
                 }
             }
         }
@@ -957,6 +1041,9 @@ internal class SypherWorkspaceCoordinator(
                 timestampEpochMs = now,
                 modelId = modelId,
                 connectionId = ModelDescriptor.SYPHER_CLOUD_CONNECTION_ID,
+                sourceId = selection.model.sourceId,
+                billingTier = selection.model.billingTier,
+                upstreamModelId = selection.model.upstreamModelId,
             )
 
             val priorHistory = appendMessageForActiveMode(signedInUserId, conversationId, userMsg)
@@ -964,6 +1051,9 @@ internal class SypherWorkspaceCoordinator(
                 baseUrl = baseUrl,
                 initialAccessToken = accessToken,
                 modelId = modelId,
+                initialSourceId = selection.model.sourceId,
+                initialBillingTier = selection.model.billingTier,
+                initialUpstreamModelId = selection.model.upstreamModelId,
                 conversationHistory = priorHistory,
                 userMessageId = userMsgId,
                 conversationId = conversationId,
@@ -1031,6 +1121,9 @@ internal class SypherWorkspaceCoordinator(
                 baseUrl = baseUrl,
                 initialAccessToken = token,
                 modelId = selection.model.id,
+                initialSourceId = selection.model.sourceId,
+                initialBillingTier = selection.model.billingTier,
+                initialUpstreamModelId = selection.model.upstreamModelId,
                 conversationHistory = trimmedHistory,
                 userMessageId = lastUser.id,
                 conversationId = if (signedInUserId != null) activeConversationIdMutable.value else null,
@@ -1074,6 +1167,9 @@ internal class SypherWorkspaceCoordinator(
         baseUrl: String,
         initialAccessToken: String,
         modelId: String,
+        initialSourceId: String? = null,
+        initialBillingTier: BillingTier = BillingTier.UNKNOWN,
+        initialUpstreamModelId: String? = null,
         conversationHistory: List<ChatMessage>,
         userMessageId: String,
         conversationId: String?,
@@ -1093,6 +1189,9 @@ internal class SypherWorkspaceCoordinator(
             timestampEpochMs = clock(),
             modelId = modelId,
             connectionId = ModelDescriptor.SYPHER_CLOUD_CONNECTION_ID,
+            sourceId = initialSourceId,
+            billingTier = initialBillingTier,
+            upstreamModelId = initialUpstreamModelId,
         )
 
         activeCloudJob = scope.launch {
@@ -1101,6 +1200,7 @@ internal class SypherWorkspaceCoordinator(
             var finalized = false
             var tokenToUse = initialAccessToken
             var retriedAuth = false
+            var resolvedModelId = modelId
 
             try {
                 while (true) {
@@ -1114,6 +1214,8 @@ internal class SypherWorkspaceCoordinator(
                         conversationId = conversationId,
                         userMessageId = userMessageId,
                         assistantMessageId = assistantId,
+                        sourceId = null,
+                        allowFallback = true,
                     ).collect { cloudEvent ->
                         if (finalized) return@collect
                         when (cloudEvent) {
@@ -1128,11 +1230,14 @@ internal class SypherWorkspaceCoordinator(
                                         role = ChatRole.ERROR,
                                         content = "Your Sypher Cloud session expired. Sign in again or retry as guest.",
                                         status = ChatMessageStatus.FAILED,
-                                        statusLabel = "$modelId · Session Expired",
+                                        statusLabel = "$resolvedModelId · Session Expired",
                                         timestampEpochMs = clock(),
-                                        modelId = modelId,
+                                        modelId = resolvedModelId,
                                         connectionId = ModelDescriptor.SYPHER_CLOUD_CONNECTION_ID,
                                         retryable = true,
+                                        sourceId = initialSourceId,
+                                        billingTier = initialBillingTier,
+                                        upstreamModelId = initialUpstreamModelId,
                                     )
                                     finalizeStreamMessage(signedInUserIdAtStart, conversationId, failed)
                                 }
@@ -1141,7 +1246,15 @@ internal class SypherWorkspaceCoordinator(
                                 quotaState.value = cloudEvent.quota
                             }
                             is CloudStreamEvent.GatewayEvent -> when (val ev = cloudEvent.event) {
-                                is GatewayStreamEvent.Started -> Unit
+                                is GatewayStreamEvent.Started -> {
+                                    if (ev.modelId.isNotBlank() && ev.modelId != resolvedModelId) {
+                                        resolvedModelId = ev.modelId
+                                        cloudStreamingDraftMutable.value = cloudStreamingDraftMutable.value?.copy(
+                                            modelId = resolvedModelId,
+                                            statusLabel = "$resolvedModelId · Streaming...",
+                                        )
+                                    }
+                                }
                                 is GatewayStreamEvent.Usage -> {
                                     latestUsage = mergeUsage(latestUsage, ev.usage)
                                     cloudStreamingDraftMutable.value = cloudStreamingDraftMutable.value?.copy(
@@ -1160,18 +1273,32 @@ internal class SypherWorkspaceCoordinator(
                                 }
                                 is GatewayStreamEvent.Completed -> {
                                     ev.usage?.let { latestUsage = mergeUsage(latestUsage, it) }
+                                    val finalBillingTier = if (ev.billingTier != BillingTier.UNKNOWN) {
+                                        ev.billingTier
+                                    } else {
+                                        initialBillingTier
+                                    }
+                                    val completedLabel = if (ev.fallbackUsed) {
+                                        "$resolvedModelId · Completed (fallback)"
+                                    } else {
+                                        "$resolvedModelId · Completed"
+                                    }
                                     val completed = ChatMessage(
                                         id = assistantId,
                                         role = ChatRole.ASSISTANT,
                                         content = buffer.toString(),
                                         status = ChatMessageStatus.COMPLETED,
-                                        statusLabel = "$modelId · Completed",
+                                        statusLabel = completedLabel,
                                         timestampEpochMs = clock(),
-                                        modelId = modelId,
+                                        modelId = resolvedModelId,
                                         connectionId = ModelDescriptor.SYPHER_CLOUD_CONNECTION_ID,
                                         inputTokens = latestUsage?.inputTokens,
                                         outputTokens = latestUsage?.outputTokens,
                                         totalTokens = latestUsage?.resolvedTotalTokens,
+                                        sourceId = ev.sourceId ?: initialSourceId,
+                                        billingTier = finalBillingTier,
+                                        upstreamModelId = ev.upstreamModelId ?: initialUpstreamModelId,
+                                        fallbackUsed = ev.fallbackUsed,
                                     )
                                     finalized = true
                                     finalizeStreamMessage(signedInUserIdAtStart, conversationId, completed)
@@ -1183,15 +1310,18 @@ internal class SypherWorkspaceCoordinator(
                                         role = if (partial.isEmpty()) ChatRole.ERROR else ChatRole.ASSISTANT,
                                         content = if (partial.isEmpty()) ev.failure.userMessage else partial,
                                         status = ChatMessageStatus.FAILED,
-                                        statusLabel = "$modelId · ${failureLabel(ev.failure)}",
+                                        statusLabel = "$resolvedModelId · ${failureLabel(ev.failure)}",
                                         timestampEpochMs = clock(),
-                                        modelId = modelId,
+                                        modelId = resolvedModelId,
                                         connectionId = ModelDescriptor.SYPHER_CLOUD_CONNECTION_ID,
                                         errorDetail = if (partial.isEmpty()) null else ev.failure.userMessage,
                                         retryable = ev.failure.isRetryable,
                                         inputTokens = latestUsage?.inputTokens,
                                         outputTokens = latestUsage?.outputTokens,
                                         totalTokens = latestUsage?.resolvedTotalTokens,
+                                        sourceId = initialSourceId,
+                                        billingTier = initialBillingTier,
+                                        upstreamModelId = initialUpstreamModelId,
                                     )
                                     finalized = true
                                     finalizeStreamMessage(signedInUserIdAtStart, conversationId, failed)

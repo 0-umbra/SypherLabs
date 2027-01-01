@@ -3,6 +3,7 @@ package labs.sypher.app.data.gateway
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flowOf
 import labs.sypher.app.data.network.GatewayResponseLimits
 import labs.sypher.app.data.network.HardenedProviderTransport
 import labs.sypher.app.data.network.OpenAiChatCompletionRequestDto
@@ -14,7 +15,9 @@ import labs.sypher.app.data.network.OpenAiModelsResponse
 import labs.sypher.app.data.network.ProviderHttpClientFactory
 import labs.sypher.app.data.network.SseStreamParser
 import labs.sypher.app.domain.gateway.CredentialVault
+import labs.sypher.app.domain.gateway.FreeBillingPolicy
 import labs.sypher.app.domain.gateway.ProviderGateway
+import labs.sypher.app.domain.model.BillingMode
 import labs.sypher.app.domain.model.DiscoveryCategory
 import labs.sypher.app.domain.model.GatewayChatRequest
 import labs.sypher.app.domain.model.GatewayChatResponse
@@ -102,6 +105,9 @@ class OpenAiCompatibleGateway(
         profile: ProviderConnectionProfile,
         request: GatewayChatRequest,
     ): Flow<GatewayStreamEvent> {
+        FreeBillingPolicy.assertDispatchEligible(profile, request.modelId, clock())?.let { failure ->
+            return flowOf(GatewayStreamEvent.Failed(failure))
+        }
         val payloadJson = serializeChatRequest(request.copy(stream = true))
         return transport.streamPost(
             profile = profile,
@@ -129,6 +135,9 @@ class OpenAiCompatibleGateway(
         profile: ProviderConnectionProfile,
         request: GatewayChatRequest,
     ): GatewayChatResponse {
+        FreeBillingPolicy.assertDispatchEligible(profile, request.modelId, clock())?.let { failure ->
+            return GatewayChatResponse.Failed(failure)
+        }
         val prepared = when (val prep = transport.prepareEndpoint(profile)) {
             is HardenedProviderTransport.EndpointPrep.Invalid -> return GatewayChatResponse.Failed(
                 GatewayFailure.SecurityBlocked(prep.errors.joinToString(" ")),
@@ -252,9 +261,27 @@ class OpenAiCompatibleGateway(
             -> DiscoveryCategory.CLOUD
         }
 
+        val sourceId = FreeBillingPolicy.resolveSourceId(profile)
         val models = rawItems.mapNotNull { item ->
             val id = item.id?.trim()?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
-            val contextWindow = item.contextLength ?: item.contextWindow ?: item.maxContextLength
+            val eval = FreeBillingPolicy.evaluateOpenAiCompatibleModel(
+                profile = profile,
+                modelId = id,
+                pricingFields = item.pricingFieldsMap(),
+                outputModalities = item.architecture?.outputModalities,
+                paidOnly = item.paidOnly,
+                active = item.active,
+            )
+            if (!eval.eligible && profile.billingMode == BillingMode.FREE_ONLY) {
+                return@mapNotNull null
+            }
+            val contextWindow = item.contextLength
+                ?: item.contextWindow
+                ?: item.maxContextLength
+                ?: item.topProvider?.contextLength
+            val supportsText = item.architecture?.outputModalities?.any {
+                it.equals("text", ignoreCase = true)
+            } ?: true
             ModelDescriptor(
                 id = id,
                 displayName = item.name?.trim()?.takeIf { it.isNotEmpty() } ?: id,
@@ -265,6 +292,12 @@ class OpenAiCompatibleGateway(
                 contextWindowTokens = contextWindow,
                 supportsStreaming = true,
                 supportsTools = false,
+                sourceId = sourceId,
+                upstreamModelId = id,
+                billingTier = eval.billingTier,
+                billingConfidence = eval.billingConfidence,
+                billingAssertionNote = eval.note,
+                supportsTextOutput = supportsText,
             )
         }.distinctBy { it.id }
 

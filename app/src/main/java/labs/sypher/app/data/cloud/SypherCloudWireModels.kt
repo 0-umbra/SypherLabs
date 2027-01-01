@@ -69,6 +69,18 @@ internal data class SessionInfoDto(
 )
 
 @Serializable
+internal data class CloudSourceStatusDto(
+    val sourceId: String,
+    val enabled: Boolean = false,
+    val availabilityState: String? = null,
+    val cooldownUntilEpochMs: Long? = null,
+    val cooldownReason: String? = null,
+    val dailyRemainingHint: Int? = null,
+    val billingTier: String? = null,
+    val billingConfidence: String? = null,
+)
+
+@Serializable
 internal data class CloudModelDto(
     val id: String,
     val displayName: String? = null,
@@ -76,14 +88,25 @@ internal data class CloudModelDto(
     val ownedBy: String? = null,
     val contextWindowTokens: Int? = null,
     val supportsStreaming: Boolean = true,
+    val sourceId: String? = null,
+    val upstreamModelId: String? = null,
+    val billingTier: String? = null,
+    val billingConfidence: String? = null,
+    val billingAssertionNote: String? = null,
+    val availabilityState: String? = null,
+    val cooldownUntilEpochMs: Long? = null,
+    val dailyRemainingHint: Int? = null,
 )
 
 @Serializable
 internal data class CloudModelsResponseDto(
     val status: String = "",
+    val billingMode: String? = null,
     val configuredProviders: List<String> = emptyList(),
+    val sources: List<CloudSourceStatusDto> = emptyList(),
     val models: List<CloudModelDto> = emptyList(),
     val warnings: List<String> = emptyList(),
+    val refreshedAtEpochMs: Long? = null,
     val quota: CloudQuotaDto? = null,
 )
 
@@ -132,6 +155,10 @@ internal data class CloudMessageDto(
     val statusLabel: String = "",
     val modelId: String? = null,
     val providerId: String? = null,
+    val sourceId: String? = null,
+    val billingTier: String? = null,
+    val upstreamModelId: String? = null,
+    val fallbackUsed: Boolean = false,
     val errorDetail: String? = null,
     val retryable: Boolean = false,
     val inputTokens: Int? = null,
@@ -187,6 +214,8 @@ internal data class CloudChatStreamRequestDto(
     val conversationId: String? = null,
     val userMessageId: String? = null,
     val assistantMessageId: String? = null,
+    val sourceId: String? = null,
+    val allowFallback: Boolean = true,
 )
 
 @Serializable
@@ -197,12 +226,30 @@ internal data class CloudSseUsageDto(
 )
 
 @Serializable
+internal data class CloudSseStartDto(
+    val requestId: String? = null,
+    val modelId: String? = null,
+    val upstreamModelId: String? = null,
+    val provider: String? = null,
+    val sourceId: String? = null,
+    val billingTier: String? = null,
+    val fallbackUsed: Boolean = false,
+)
+
+@Serializable
 internal data class CloudSseDeltaDto(
     val text: String? = null,
 )
 
 @Serializable
 internal data class CloudSseDoneDto(
+    val requestId: String? = null,
+    val modelId: String? = null,
+    val upstreamModelId: String? = null,
+    val provider: String? = null,
+    val sourceId: String? = null,
+    val billingTier: String? = null,
+    val fallbackUsed: Boolean = false,
     val finishReason: String? = null,
     val usage: CloudSseUsageDto? = null,
     val quota: CloudQuotaDto? = null,
@@ -210,7 +257,12 @@ internal data class CloudSseDoneDto(
 
 @Serializable
 internal data class CloudSseErrorDto(
+    val requestId: String? = null,
     val code: String? = null,
     val message: String? = null,
     val retryable: Boolean = false,
+    val retryAfterSeconds: Int? = null,
+    val modelId: String? = null,
+    val sourceId: String? = null,
+    val billingTier: String? = null,
 )

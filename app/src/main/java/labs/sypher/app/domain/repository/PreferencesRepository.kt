@@ -1,6 +1,7 @@
 package labs.sypher.app.domain.repository
 
 import kotlinx.coroutines.flow.Flow
+import labs.sypher.app.domain.model.BillingMode
 import labs.sypher.app.domain.model.OnboardingStepId
 import labs.sypher.app.domain.model.ThemeMode
 import labs.sypher.app.domain.model.UserPreferences
@@ -25,4 +26,6 @@ interface PreferencesRepository {
     suspend fun setHasChosenAccessMode(chosen: Boolean) = Unit
 
     suspend fun setCloudEndpointOverride(url: String?) = Unit
+
+    suspend fun setDefaultBillingMode(mode: BillingMode) = Unit
 }

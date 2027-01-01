@@ -8,6 +8,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import labs.sypher.app.data.gateway.Phase2ProviderGatewayRegistry
+import labs.sypher.app.domain.model.AvailabilityState
 import labs.sypher.app.domain.model.CloudCatalogState
 import labs.sypher.app.domain.model.DiscoveryCategory
 import labs.sypher.app.domain.model.GatewayProbeResult
@@ -40,9 +41,11 @@ class LiveModelCatalogRepository(
         val cloudModels = (cloudState as? CloudCatalogState.Ready)?.models.orEmpty()
         val verifiedConnections = connections.filter { it.isVerified }
         val byokModels = verifiedConnections.flatMap { connection ->
+            val expired = connection.isAuthExpired()
             connection.discoveredModels.map { model ->
                 model.copy(
                     sourceConnectionName = model.sourceConnectionName.ifBlank { connection.displayName },
+                    availabilityState = if (expired) AvailabilityState.EXPIRED_AUTH else model.availabilityState,
                 )
             }
         }

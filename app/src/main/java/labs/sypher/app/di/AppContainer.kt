@@ -16,6 +16,8 @@ import labs.sypher.app.data.cloud.SypherCloudApiClient
 import labs.sypher.app.data.gateway.AndroidKeystoreCredentialVault
 import labs.sypher.app.data.gateway.DataStoreEncryptedCredentialStore
 import labs.sypher.app.data.gateway.Phase2ProviderGatewayRegistry
+import labs.sypher.app.data.oauth.DataStoreOAuthPendingStore
+import labs.sypher.app.data.oauth.PollinationsOAuthCoordinator
 import labs.sypher.app.data.preferences.DataStorePreferencesRepository
 import labs.sypher.app.data.preferences.WorkspaceDataMigrator
 import labs.sypher.app.data.repository.DataStoreAccountScopedChatCacheStore
@@ -29,6 +31,7 @@ import labs.sypher.app.data.repository.PersistentChatRepository
 import labs.sypher.app.data.repository.SypherWorkspaceCoordinator
 import labs.sypher.app.domain.gateway.CredentialVault
 import labs.sypher.app.domain.gateway.ProviderGatewayRegistry
+import labs.sypher.app.domain.model.BillingMode
 import labs.sypher.app.domain.repository.AgentRepository
 import labs.sypher.app.domain.repository.ChatRepository
 import labs.sypher.app.domain.repository.ConnectionRepository
@@ -49,6 +52,7 @@ interface AppContainer {
     val gatewayRegistry: ProviderGatewayRegistry
     val credentialVault: CredentialVault
     val connectionRepository: ConnectionRepository
+    val pollinationsOAuthCoordinator: PollinationsOAuthCoordinator
     val sypherCloudRepository: SypherCloudRepository
     val modelCatalogRepository: ModelCatalogRepository
     val chatRepository: ChatRepository
@@ -85,6 +89,13 @@ class DefaultAppContainer(context: Context) : AppContainer {
             store = DataStoreConnectionProfileStore(dataStore),
             gatewayRegistry = gatewayRegistry,
             credentialVault = credentialVault,
+        )
+
+    override val pollinationsOAuthCoordinator: PollinationsOAuthCoordinator =
+        PollinationsOAuthCoordinator(
+            credentialVault = credentialVault,
+            pendingStore = DataStoreOAuthPendingStore(dataStore),
+            connectionRepository = connectionRepository,
         )
 
     private val byokChatRepository = PersistentChatRepository(
@@ -124,6 +135,7 @@ class DefaultAppContainer(context: Context) : AppContainer {
         FoundationAgentRepository(DataStoreAgentBlueprintStore(dataStore))
 
     override suspend fun resetAllWorkspaceData() {
+        pollinationsOAuthCoordinator.cancelAuthorization()
         sypherCloudRepository.signOut()
         accountChatCacheStore.clearAll()
         byokChatRepository.clearSession()
@@ -132,6 +144,7 @@ class DefaultAppContainer(context: Context) : AppContainer {
         preferencesRepository.setActiveSelection(connectionId = null, modelId = null)
         preferencesRepository.setCloudEndpointOverride(null)
         preferencesRepository.setHasChosenAccessMode(false)
+        preferencesRepository.setDefaultBillingMode(BillingMode.FREE_ONLY)
         preferencesRepository.resetOnboarding()
     }
 }

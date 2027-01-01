@@ -14,6 +14,17 @@ data class CloudQuotaStatus(
     val rpmLimit: Int = 0,
 )
 
+data class CloudSourceStatus(
+    val sourceId: String,
+    val enabled: Boolean = false,
+    val availabilityState: AvailabilityState = AvailabilityState.UNKNOWN,
+    val cooldownUntilEpochMs: Long? = null,
+    val cooldownReason: String? = null,
+    val dailyRemainingHint: Int? = null,
+    val billingTier: BillingTier = BillingTier.UNKNOWN,
+    val billingConfidence: BillingConfidence = BillingConfidence.UNKNOWN,
+)
+
 sealed interface CloudAuthState {
     data class Guest(
         val sessionId: String? = null,
@@ -39,9 +50,20 @@ sealed interface CloudCatalogState {
     data class Ready(
         val models: List<ModelDescriptor>,
         val warnings: List<String> = emptyList(),
+        val billingMode: BillingMode = BillingMode.UNKNOWN,
+        val configuredProviders: List<String> = emptyList(),
+        val sources: List<CloudSourceStatus> = emptyList(),
+        val refreshedAtEpochMs: Long? = null,
     ) : CloudCatalogState
 
-    data class Empty(val reason: String) : CloudCatalogState
+    data class Empty(
+        val reason: String,
+        val billingMode: BillingMode = BillingMode.UNKNOWN,
+        val configuredProviders: List<String> = emptyList(),
+        val sources: List<CloudSourceStatus> = emptyList(),
+        val warnings: List<String> = emptyList(),
+    ) : CloudCatalogState
+
     data class Error(
         val message: String,
         val isOffline: Boolean = false,

@@ -3,6 +3,8 @@ package labs.sypher.app.data.network
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 
 internal val OpenAiJson: Json = ProviderWireJson
 
@@ -13,6 +15,18 @@ internal data class OpenAiModelsResponse(
 )
 
 @Serializable
+internal data class OpenAiModelArchitectureDto(
+    @SerialName("input_modalities") val inputModalities: List<String>? = null,
+    @SerialName("output_modalities") val outputModalities: List<String>? = null,
+)
+
+@Serializable
+internal data class OpenAiTopProviderDto(
+    @SerialName("context_length") val contextLength: Int? = null,
+    @SerialName("is_moderated") val isModerated: Boolean? = null,
+)
+
+@Serializable
 internal data class OpenAiModelItem(
     val id: String? = null,
     val name: String? = null,
@@ -20,7 +34,27 @@ internal data class OpenAiModelItem(
     @SerialName("context_length") val contextLength: Int? = null,
     @SerialName("context_window") val contextWindow: Int? = null,
     @SerialName("max_context_length") val maxContextLength: Int? = null,
-)
+    @SerialName("top_provider") val topProvider: OpenAiTopProviderDto? = null,
+    val pricing: JsonObject? = null,
+    val architecture: OpenAiModelArchitectureDto? = null,
+    @SerialName("paid_only") val paidOnly: Boolean? = null,
+    val active: Boolean? = null,
+) {
+    fun pricingFieldsMap(): Map<String, String?>? {
+        val raw = pricing ?: return null
+        val mapped = LinkedHashMap<String, String?>(raw.size)
+        for ((k, element) in raw) {
+            when (element) {
+                is JsonPrimitive -> {
+                    val content = if (element.isString) element.content else element.toString()
+                    mapped[k] = if (content == "null") null else content
+                }
+                else -> return null // Fail closed if pricing contains unexpected nested object/array
+            }
+        }
+        return mapped
+    }
+}
 
 @Serializable
 internal data class OpenAiChatCompletionRequestDto(

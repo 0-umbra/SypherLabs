@@ -20,6 +20,8 @@ import labs.sypher.app.data.gateway.DataStoreEncryptedCredentialStore
 import labs.sypher.app.data.gateway.KeyMaterialProvider
 import labs.sypher.app.data.preferences.DataStorePreferencesRepository
 import labs.sypher.app.data.preferences.WorkspaceDataMigrator
+import labs.sypher.app.domain.model.BillingMode
+import labs.sypher.app.domain.model.BillingTier
 import labs.sypher.app.domain.model.ChatMessage
 import labs.sypher.app.domain.model.ChatMessageStatus
 import labs.sypher.app.domain.model.ChatRole
@@ -118,11 +120,15 @@ class WorkspaceMigrationAndCacheTest {
             )
             val msgA = ChatMessage(
                 id = "msg-a1",
-                role = ChatRole.USER,
+                role = ChatRole.ASSISTANT,
                 content = "Secret Alice",
                 status = ChatMessageStatus.COMPLETED,
-                statusLabel = "You",
+                statusLabel = "llama · Completed (fallback)",
                 timestampEpochMs = 100L,
+                sourceId = "groq-free",
+                billingTier = BillingTier.FREE,
+                upstreamModelId = "llama-3.3-70b-versatile",
+                fallbackUsed = true,
             )
             val convB = CloudConversationSummary(
                 id = "conv-b1",
@@ -141,7 +147,12 @@ class WorkspaceMigrationAndCacheTest {
             val snapAlice = cache.loadSnapshot("user-alice")
             val snapBob = cache.loadSnapshot("user-bob")
             assertEquals(listOf("conv-a1"), snapAlice.conversations.map { it.id })
-            assertEquals("Secret Alice", snapAlice.messagesByConversation["conv-a1"]?.single()?.content)
+            val restoredMsgA = snapAlice.messagesByConversation["conv-a1"]?.single()
+            assertEquals("Secret Alice", restoredMsgA?.content)
+            assertEquals("groq-free", restoredMsgA?.sourceId)
+            assertEquals(BillingTier.FREE, restoredMsgA?.billingTier)
+            assertEquals("llama-3.3-70b-versatile", restoredMsgA?.upstreamModelId)
+            assertEquals(true, restoredMsgA?.fallbackUsed)
             assertEquals(listOf("conv-b1"), snapBob.conversations.map { it.id })
             assertNull(snapBob.messagesByConversation["conv-a1"])
 
@@ -232,10 +243,42 @@ class WorkspaceMigrationAndCacheTest {
             WorkspaceDataMigrator.migrateIfNeeded(ds)
 
             val raw = ds.data.first()
-            assertEquals(5, raw[intPreferencesKey("workspace_schema_version")])
+            assertEquals(6, raw[intPreferencesKey("workspace_schema_version")])
+            assertEquals(BillingMode.FREE_ONLY.name, raw[stringPreferencesKey("default_billing_mode_v6")])
             assertEquals("https://cloud.sypherlabs.example", raw[stringPreferencesKey("cloud_endpoint_override_v4")])
             assertEquals("""[{"id":"byok-1"}]""", raw[stringPreferencesKey("connection_profiles_v1")])
             assertEquals("""[{"id":"old-1"}]""", raw[stringPreferencesKey("chat_session_messages_v1")])
+        } finally {
+            dsScope.cancel()
+        }
+    }
+
+    @Test
+    fun `workspace migrator v6 upgrades v5 datastore non-destructively and defaults billing mode`() = runTest {
+        val dsScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val ds = createDataStore("upgrade_v5_to_v6", dsScope)
+            ds.edit { prefs ->
+                prefs[intPreferencesKey("workspace_schema_version")] = 5
+                prefs[stringPreferencesKey("theme_mode")] = "DARK"
+                prefs[stringPreferencesKey("active_connection_id")] = "conn-v5"
+                prefs[stringPreferencesKey("connection_profiles_v2")] = """[{"id":"conn-v5"}]"""
+                prefs[stringPreferencesKey("account_chat_cache_v4_u1")] = """{"userId":"u1"}"""
+            }
+
+            WorkspaceDataMigrator.migrateIfNeeded(ds)
+            WorkspaceDataMigrator.migrateIfNeeded(ds)
+
+            val raw = ds.data.first()
+            assertEquals(6, raw[intPreferencesKey("workspace_schema_version")])
+            assertEquals(BillingMode.FREE_ONLY.name, raw[stringPreferencesKey("default_billing_mode_v6")])
+            assertEquals("""[{"id":"conn-v5"}]""", raw[stringPreferencesKey("connection_profiles_v2")])
+            assertEquals("""{"userId":"u1"}""", raw[stringPreferencesKey("account_chat_cache_v4_u1")])
+
+            val prefsRepo = DataStorePreferencesRepository(ds)
+            assertEquals(BillingMode.FREE_ONLY, prefsRepo.preferences.first().defaultBillingMode)
+            prefsRepo.setDefaultBillingMode(BillingMode.ALLOW_PAID)
+            assertEquals(BillingMode.ALLOW_PAID, prefsRepo.preferences.first().defaultBillingMode)
         } finally {
             dsScope.cancel()
         }

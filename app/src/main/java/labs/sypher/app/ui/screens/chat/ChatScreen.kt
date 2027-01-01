@@ -746,6 +746,23 @@ private fun ChatMessageBubble(
                     )
                 }
 
+                if (!isUser && (message.sourceId != null || message.fallbackUsed)) {
+                    val routingMeta = buildList {
+                        message.sourceId?.let { add("src:$it") }
+                        if (message.billingTier != labs.sypher.app.domain.model.BillingTier.UNKNOWN) {
+                            add(message.billingTier.name.lowercase())
+                        }
+                        if (message.fallbackUsed) add("fallback")
+                    }.joinToString(" · ")
+                    if (routingMeta.isNotEmpty()) {
+                        Text(
+                            text = routingMeta,
+                            style = MonoCodeStyle,
+                            color = tokens.subtleText,
+                        )
+                    }
+                }
+
                 message.formattedUsageSummary()?.let { usageSummary ->
                     Text(
                         text = usageSummary,

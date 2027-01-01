@@ -39,6 +39,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import labs.sypher.app.domain.model.AvailabilityState
+import labs.sypher.app.domain.model.BillingConfidence
+import labs.sypher.app.domain.model.BillingTier
 import labs.sypher.app.domain.model.DiscoveryCategory
 import labs.sypher.app.domain.model.ModelCatalogState
 import labs.sypher.app.domain.model.ModelDescriptor
@@ -390,13 +393,21 @@ private fun DiscoveredModelCard(
         Spacer(modifier = Modifier.height(8.dp))
 
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             if (model.isManagedCloud) {
                 StatusPill(text = "Sypher Cloud", inverted = false, leadingDot = true)
             } else if (model.sourceConnectionName.isNotBlank()) {
                 StatusPill(text = "BYOK · ${model.sourceConnectionName}", leadingDot = false)
+            }
+            discoverBillingPill(model)?.let { pill ->
+                StatusPill(text = pill, leadingDot = false)
+            }
+            discoverAvailabilityPill(model.availabilityState)?.let { pill ->
+                StatusPill(text = pill, leadingDot = false)
             }
             model.ownedBy?.let { owner ->
                 StatusPill(text = owner, leadingDot = false)
@@ -437,4 +448,29 @@ private fun DiscoveredModelCard(
             }
         }
     }
+}
+
+private fun discoverBillingPill(model: ModelDescriptor): String? = when (model.billingConfidence) {
+    BillingConfidence.VERIFIED_ZERO_PRICE -> "Free · $0.00"
+    BillingConfidence.OPERATOR_ASSERTED_FREE -> "Free · Asserted"
+    BillingConfidence.USER_AUTHORIZED_BYOP -> "BYOP Budget"
+    BillingConfidence.PAID_ALLOWED -> "Paid Allowed"
+    BillingConfidence.UNKNOWN -> when (model.billingTier) {
+        BillingTier.FREE -> "Free"
+        BillingTier.PAID -> "Paid"
+        BillingTier.MIXED -> "Mixed"
+        BillingTier.BLOCKED -> "Blocked"
+        BillingTier.UNKNOWN -> null
+    }
+}
+
+private fun discoverAvailabilityPill(state: AvailabilityState): String? = when (state) {
+    AvailabilityState.COOLDOWN -> "Cooling down"
+    AvailabilityState.DAILY_EXHAUSTED -> "Daily limit"
+    AvailabilityState.EXPIRED_AUTH -> "Auth Expired"
+    AvailabilityState.BILLING_BLOCKED -> "Billing Blocked"
+    AvailabilityState.UNCONFIGURED -> "Unconfigured"
+    AvailabilityState.AVAILABLE,
+    AvailabilityState.UNKNOWN,
+    -> null
 }
