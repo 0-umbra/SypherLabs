@@ -220,7 +220,7 @@ class PollinationsOAuthCoordinatorTest {
         assertEquals(ConnectionStatus.VERIFIED, profile.status)
         assertEquals(AuthScheme.OAUTH_PKCE_KEYSTORE, profile.authScheme)
         assertEquals(BillingMode.ALLOW_PAID, profile.billingMode)
-        assertEquals(BillingTier.MIXED, profile.billingTier)
+        assertEquals(BillingTier.UNKNOWN, profile.billingTier)
         assertEquals(FreeProviderPresetId.POLLINATIONS_BYOP.wireId, profile.presetId)
         assertEquals("pollen_dev", profile.oauthMetadata?.username)
         assertEquals("user-42", profile.oauthMetadata?.subject)
