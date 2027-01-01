@@ -62,6 +62,9 @@ android {
         buildConfigField("String", "SYPHER_CLOUD_BASE_URL", "\"$escapedCloudUrl\"")
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        if ((project.findProperty("sypher.litertlm.smoke.required") as String?)?.equals("true", ignoreCase = true) == true) {
+            testInstrumentationRunnerArguments["sypher_litertlm_smoke_required"] = "true"
+        }
     }
 
     val releaseKeystorePath = (

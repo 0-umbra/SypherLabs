@@ -128,10 +128,18 @@ class LiteRtLmRuntimeSmokeTest {
             assertTrue("Unexpected LiteRT-LM failure events: $failed", failed.isEmpty())
             val completed = events.filterIsInstance<LocalInferenceEngineEvent.Completed>().singleOrNull()
             assertTrue("Expected Completed event, got $events", completed != null)
+            assertTrue(
+                "Expected non-blank Completed.fullText, got '${completed!!.fullText}', events=$events",
+                completed.fullText.isNotBlank(),
+            )
             val deltas = events.filterIsInstance<LocalInferenceEngineEvent.TokenDelta>()
             assertTrue(
-                "Expected streamed token deltas or non-empty response, got events=$events",
-                deltas.isNotEmpty() || completed!!.fullText.isNotEmpty(),
+                "Expected streamed token deltas alongside non-blank Completed.fullText, got events=$events",
+                deltas.isNotEmpty(),
+            )
+            assertTrue(
+                "Expected positive output token count in Completed event, got $completed",
+                completed.outputTokens > 0,
             )
         } finally {
             engine.unloadModel()
@@ -201,8 +209,14 @@ class LiteRtLmRuntimeSmokeTest {
                     ),
                 ).toList()
             }
-            assertFalse(secondTurnEvents.any { it is LocalInferenceEngineEvent.Failed })
-            assertTrue(secondTurnEvents.any { it is LocalInferenceEngineEvent.Completed })
+            assertTrue("Expected Started event on follow-up turn, got $secondTurnEvents", secondTurnEvents.firstOrNull() is LocalInferenceEngineEvent.Started)
+            assertFalse("Unexpected failure on follow-up turn: $secondTurnEvents", secondTurnEvents.any { it is LocalInferenceEngineEvent.Failed })
+            val secondCompleted = secondTurnEvents.filterIsInstance<LocalInferenceEngineEvent.Completed>().singleOrNull()
+            assertTrue("Expected Completed event on follow-up turn, got $secondTurnEvents", secondCompleted != null)
+            assertTrue(
+                "Expected non-blank Completed.fullText on follow-up turn, got '${secondCompleted!!.fullText}', events=$secondTurnEvents",
+                secondCompleted.fullText.isNotBlank(),
+            )
         } finally {
             engine.unloadModel()
         }
