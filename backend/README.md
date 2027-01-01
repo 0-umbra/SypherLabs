@@ -64,7 +64,8 @@ npm test           # SQLite unit, integration, and concurrency tests
 npm run security-check
 # Bounded real-provider verification (reports BLOCKED per provider if API key/confirmations are missing):
 OPENROUTER_API_KEY=... GROQ_API_KEY=... GEMINI_API_KEY=... CLOUDFLARE_ACCOUNT_ID=... CLOUDFLARE_API_TOKEN=... OPENAI_API_KEY=... ANTHROPIC_API_KEY=... npm run test:live
-# Live deployed HTTPS gateway E2E verification (Checks A-G; exits BLOCKED if SYPHER_CLOUD_URL is unset):
+# Live deployed HTTPS gateway E2E verification (exits BLOCKED if SYPHER_CLOUD_URL is unset;
+# D-G require pre-provisioned SYPHER_TEST_USER_A_* / SYPHER_TEST_USER_B_* or explicit --allow-ephemeral-register):
 SYPHER_CLOUD_URL=https://your-gateway.example.com npm run verify:deployed
 # With a live temporary PostgreSQL database & `npm install` (for `pg`):
 DATABASE_URL=postgresql://user:pass@127.0.0.1:5432/sypher_test npm run migrate

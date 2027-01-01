@@ -151,6 +151,7 @@ Keep all secret values out of source control and Android APK assets. Supply serv
 | `SYPHER_MODEL_CACHE_TTL_SECONDS`, `SYPHER_SOURCE_COOLDOWN_DEFAULT_SEC`, `SYPHER_TRANSIENT_COOLDOWN_SEC`, `SYPHER_BILLING_BLOCKED_COOLDOWN_SEC` | `60`, `60`, `15`, `86400` | Discovery TTL and monotonic cooldown windows. |
 | `SYPHER_ACCESS_TTL_SECONDS`, `SYPHER_USER_REFRESH_TTL_SECONDS`, `SYPHER_GUEST_REFRESH_TTL_SECONDS` | `900`, `2592000`, `604800` | Access JWT and session refresh token lifetimes. |
 | `SYPHER_GUEST_*`, `SYPHER_USER_*`, `SYPHER_AUTH_IP_RPM`, `SYPHER_INTERRUPTED_OUTPUT_BUFFER_TOKENS` | See Section 5 | Daily request/token quotas, per-minute rate limits, and token reservation sizing. |
+| `SYPHER_TEST_USER_A_USERNAME`, `SYPHER_TEST_USER_A_PASSWORD`, `SYPHER_TEST_USER_B_USERNAME`, `SYPHER_TEST_USER_B_PASSWORD`, `SYPHER_ALLOW_EPHEMERAL_REGISTER` | Verification-only (`false` default) | Optional pre-provisioned operator probe login credentials for `npm run verify:deployed` (`SYPHER_ALLOW_EPHEMERAL_REGISTER=true` explicitly opts in to creating probe users when pre-provisioned logins are omitted). |
 
 ---
 
@@ -179,9 +180,16 @@ Run these 9 verification checks against the deployed public gateway URL (`CLOUD_
 2. **Automated deployed gateway E2E verification (`verify:deployed` — Checks A–G)**:
    ```bash
    cd backend
+   # Default (non-mutating user check: verifies A-C + revokes guest session; reports D-G as BLOCKED):
    SYPHER_CLOUD_URL="$CLOUD_URL" npm run verify:deployed
+
+   # Full A-G verification using pre-provisioned operator test accounts (preferred; never creates permanent accounts):
+   SYPHER_CLOUD_URL="$CLOUD_URL" \
+   SYPHER_TEST_USER_A_USERNAME=probe_user_a SYPHER_TEST_USER_A_PASSWORD=... \
+   SYPHER_TEST_USER_B_USERNAME=probe_user_b SYPHER_TEST_USER_B_PASSWORD=... \
+   npm run verify:deployed
    ```
-   Verifies `/health`, `/ready`, live model discovery, guest auth + billing guards (`403`), guest streaming, disposable registered-user persistence/retrieval, cross-user isolation (`404`), and logout revocation (`401`). Exits cleanly as `BLOCKED` if `SYPHER_CLOUD_URL` is unset or has zero configured providers.
+   Verifies `/health`, `/ready` (`database.ok` & `inferenceReady` consistency), live model discovery, guest auth + billing guards (`403`), bounded SSE streaming (`requestTimeoutMs`, `sseIdleTimeoutMs`, `sseTotalTimeoutMs`, size caps), disposable conversation persistence/retrieval, cross-user isolation (`404`), and revocation (`401`) for both registered and guest sessions. Registered-account checks skip as `BLOCKED` by default unless pre-provisioned credentials (`SYPHER_TEST_USER_A_*`, `SYPHER_TEST_USER_B_*`) or explicit `--allow-ephemeral-register` / `SYPHER_ALLOW_EPHEMERAL_REGISTER=true` are supplied.
 3. **Model catalog honesty & transient error non-caching (`/v1/models`)**:
    - Confirm `/v1/models` returns only billing-eligible verified models (`billingTier: "free"` in `FREE_ONLY`) or `status: "no_upstream_providers_configured"` when unconfigured — never fabricated models.
    - Confirm transient upstream outages do not poison the catalog cache once the upstream recovers.
