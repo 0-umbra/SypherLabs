@@ -595,13 +595,14 @@ class LocalInferenceGatewayAndRepositoryTest {
             filePath = modelFile.absolutePath,
             sizeBytes = size,
             sha256 = sha,
-            promptFormat = LocalPromptFormat.CHATML,
             contextLengthTokens = 2048,
-            recommendedMinDeviceRamMb = 2048L,
+            estimatedRamMb = 2048,
+            supportsGpu = false,
+            promptFormat = LocalPromptFormat.CHAT_ML,
             sourceType = LocalModelSourceType.CUSTOM_IMPORT,
-            trustState = LocalModelTrustState.UNVERIFIED_CUSTOM_IMPORT,
-            status = LocalDownloadStatus.READY,
+            licenseLabel = "Custom .litertlm (Unverified)",
             installedAtEpochMs = 1L,
+            trustState = LocalModelTrustState.UNVERIFIED_CUSTOM_IMPORT,
         )
         val localRepo = InMemoryLocalModelRepository(
             initialModels = listOf(installed),
