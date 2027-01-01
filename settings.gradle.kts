@@ -7,6 +7,9 @@ pluginManagement {
                 includeGroupByRegex("androidx.*")
             }
         }
+        maven {
+            url = uri("https://maven-central.storage-download.googleapis.com/maven2/")
+        }
         mavenCentral()
         gradlePluginPortal()
     }
@@ -21,6 +24,7 @@ dependencyResolutionManagement {
             content {
                 includeModule("org.robolectric", "android-all-instrumented")
                 includeModule("org.robolectric", "nativeruntime-dist-compat")
+                includeGroupByRegex("org\\.jetbrains\\.kotlin.*")
             }
         }
         mavenCentral()
