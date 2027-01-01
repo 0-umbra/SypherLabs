@@ -95,7 +95,10 @@ class LocalModelDownloader(
             if (partFile.isFile && expectedSizeBytes > 0L && partFile.length() == expectedSizeBytes) {
                 onProgress(ModelDownloadProgress(expectedSizeBytes, expectedSizeBytes, isVerifying = true))
                 val actualHash = computeSha256Hex(partFile)
-                if (actualHash.equals(normalizedExpectedHash, ignoreCase = true)) {
+                val formatCheck = LocalModelIntegrity.verifyFileFormat(partFile)
+                if (actualHash.equals(normalizedExpectedHash, ignoreCase = true) &&
+                    formatCheck is LocalModelFormatCheck.ValidLiteRtLm
+                ) {
                     promotePartFile(partFile, destinationFile)
                     return@withContext ModelDownloadResult.Success(destinationFile, expectedSizeBytes, actualHash)
                 } else {
@@ -129,7 +132,10 @@ class LocalModelDownloader(
                         if (partFile.isFile && expectedSizeBytes > 0L && partFile.length() == expectedSizeBytes) {
                             onProgress(ModelDownloadProgress(expectedSizeBytes, expectedSizeBytes, isVerifying = true))
                             val actualHash = computeSha256Hex(partFile)
-                            if (actualHash.equals(normalizedExpectedHash, ignoreCase = true)) {
+                            val formatCheck = LocalModelIntegrity.verifyFileFormat(partFile)
+                            if (actualHash.equals(normalizedExpectedHash, ignoreCase = true) &&
+                                formatCheck is LocalModelFormatCheck.ValidLiteRtLm
+                            ) {
                                 promotePartFile(partFile, destinationFile)
                                 return@withContext ModelDownloadResult.Success(destinationFile, expectedSizeBytes, actualHash)
                             }
@@ -153,7 +159,7 @@ class LocalModelDownloader(
                     val contentType = res.header("Content-Type")?.lowercase(Locale.ROOT).orEmpty()
                     if (contentType.contains("text/html") || contentType.contains("application/xhtml")) {
                         return@withContext ModelDownloadResult.Failed(
-                            message = "Model endpoint returned an HTML page instead of a binary .task file.",
+                            message = "Model endpoint returned an HTML page instead of a binary .litertlm file.",
                             partialRetained = partFile.isFile && partFile.length() > 0L,
                         )
                     }
@@ -234,6 +240,15 @@ class LocalModelDownloader(
                         partFile.delete()
                         return@withContext ModelDownloadResult.Failed(
                             message = "SHA-256 verification failed; corrupted partial download was removed.",
+                            partialRetained = false,
+                        )
+                    }
+
+                    val formatCheck = LocalModelIntegrity.verifyFileFormat(partFile)
+                    if (formatCheck is LocalModelFormatCheck.Invalid) {
+                        partFile.delete()
+                        return@withContext ModelDownloadResult.Failed(
+                            message = formatCheck.userMessage,
                             partialRetained = false,
                         )
                     }

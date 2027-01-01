@@ -19,8 +19,8 @@ import labs.sypher.app.data.gateway.DataStoreEncryptedCredentialStore
 import labs.sypher.app.data.gateway.Phase2ProviderGatewayRegistry
 import labs.sypher.app.data.local.DataStoreLocalModelStore
 import labs.sypher.app.data.local.DefaultLocalModelRepository
+import labs.sypher.app.data.local.LiteRtLmLocalInferenceEngine
 import labs.sypher.app.data.local.LocalModelDownloader
-import labs.sypher.app.data.local.MediaPipeLocalInferenceEngine
 import labs.sypher.app.data.oauth.DataStoreOAuthPendingStore
 import labs.sypher.app.data.oauth.PollinationsOAuthCoordinator
 import labs.sypher.app.data.preferences.DataStorePreferencesRepository
@@ -90,8 +90,8 @@ class DefaultAppContainer(context: Context) : AppContainer {
             encryptedStore = DataStoreEncryptedCredentialStore(vaultDataStore),
         )
 
-    private val mediaPipeEngine = MediaPipeLocalInferenceEngine(appContext)
-    override val localInferenceEngine: LocalInferenceEngine = mediaPipeEngine
+    private val liteRtLmEngine = LiteRtLmLocalInferenceEngine(appContext)
+    override val localInferenceEngine: LocalInferenceEngine = liteRtLmEngine
 
     override val localModelRepository: LocalModelRepository =
         DefaultLocalModelRepository(
@@ -162,7 +162,7 @@ class DefaultAppContainer(context: Context) : AppContainer {
                                 }
                             }
                         }
-                    } else if (changed && currentIds.isNotEmpty()) {
+                    } else if ((changed || firstLoadWithModels) && currentIds.isNotEmpty()) {
                         val saved = connectionRepository.saveConnection(
                             draft = ProviderConnectionDraft(
                                 displayName = "On-Device Local AI",
@@ -170,7 +170,7 @@ class DefaultAppContainer(context: Context) : AppContainer {
                                 baseUrl = ProviderKind.LOCAL_INFERENCE.defaultEndpointExample,
                                 authScheme = AuthScheme.NONE_LOCAL,
                                 billingMode = BillingMode.FREE_ONLY,
-                                notes = "Private offline execution via MediaPipe Tasks GenAI ($0.00 offline).",
+                                notes = "Private offline execution via LiteRT-LM ($0.00 offline).",
                             ),
                         )
                         if (saved is ConnectionMutationResult.Saved) {
@@ -219,7 +219,7 @@ class DefaultAppContainer(context: Context) : AppContainer {
         FoundationAgentRepository(DataStoreAgentBlueprintStore(dataStore))
 
     override fun onTrimMemory(level: Int) {
-        mediaPipeEngine.onTrimMemory(level)
+        liteRtLmEngine.onTrimMemory(level)
     }
 
     override suspend fun resetAllWorkspaceData() {

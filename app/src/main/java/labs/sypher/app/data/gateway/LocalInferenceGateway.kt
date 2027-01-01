@@ -4,6 +4,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
+import labs.sypher.app.data.local.LocalModelIntegrity
 import labs.sypher.app.domain.gateway.EndpointValidationResult
 import labs.sypher.app.domain.gateway.EndpointValidator
 import labs.sypher.app.domain.gateway.FreeBillingPolicy
@@ -21,14 +22,15 @@ import labs.sypher.app.domain.model.GatewayFailure
 import labs.sypher.app.domain.model.GatewayProbeResult
 import labs.sypher.app.domain.model.GatewayStreamEvent
 import labs.sypher.app.domain.model.GatewayUsage
+import labs.sypher.app.domain.model.LocalInstalledModel
 import labs.sypher.app.domain.model.LocalModelSourceType
+import labs.sypher.app.domain.model.LocalModelTrustState
 import labs.sypher.app.domain.model.ModelCatalogState
 import labs.sypher.app.domain.model.ModelDescriptor
 import labs.sypher.app.domain.model.ProviderConnectionDraft
 import labs.sypher.app.domain.model.ProviderConnectionProfile
 import labs.sypher.app.domain.model.ProviderDescriptor
 import labs.sypher.app.domain.repository.LocalModelRepository
-import java.io.File
 
 class LocalInferenceGateway(
     override val descriptor: ProviderDescriptor,
@@ -50,59 +52,80 @@ class LocalInferenceGateway(
         }
 
         val hw = localInferenceEngine.hardwareProfile()
-        if (!hw.isAbiSupportedForMediaPipe) {
+        if (!hw.isAbiSupported) {
             return GatewayProbeResult.Failed(
                 failure = GatewayFailure.UnsupportedProvider(
-                    "On-device inference requires arm64-v8a, armeabi-v7a, or x86_64 CPU architecture (detected: ${hw.supportedAbis.joinToString().ifEmpty { "none" }}).",
+                    "LiteRT-LM requires a 64-bit CPU ABI (arm64-v8a or x86_64; detected: ${
+                        hw.supportedAbis.joinToString().ifEmpty { "none" }
+                    }).",
+                ),
+                latencyMs = (clock() - startedMs).coerceAtLeast(0L),
+            )
+        }
+        if (hw.isLowRamDevice) {
+            return GatewayProbeResult.Failed(
+                failure = GatewayFailure.UnsupportedProvider(
+                    "Android reported a low-memory device profile; on-device inference is disabled to protect app stability.",
                 ),
                 latencyMs = (clock() - startedMs).coerceAtLeast(0L),
             )
         }
 
-        val installed = localModelRepository.installedModels.first().filter { model ->
-            !verifyModelFileOnDisk || File(model.filePath).let { it.isFile && it.length() > 0L }
-        }
-        if (installed.isEmpty()) {
+        val allInstalled = localModelRepository.installedModels.first()
+        if (allInstalled.isEmpty()) {
             return GatewayProbeResult.Failed(
                 failure = GatewayFailure.UnsupportedProvider(
-                    "No local .task models are installed on this device yet. Download a curated model or import a .task file in Connections.",
+                    "No local .litertlm models are installed on this device yet. Download a curated model or import a .litertlm bundle in Connections.",
                 ),
                 latencyMs = (clock() - startedMs).coerceAtLeast(0L),
             )
         }
 
-        val descriptors = installed.map { model ->
-            ModelDescriptor(
-                id = model.id,
-                displayName = model.displayName,
-                sourceConnectionId = profile.id,
-                sourceConnectionName = profile.displayName,
-                ownedBy = model.licenseLabel ?: if (model.sourceType == LocalModelSourceType.CURATED_DOWNLOAD) {
-                    "Apache-2.0 · On-Device"
+        val eligible = allInstalled.filter { model ->
+            val integrityOk = !verifyModelFileOnDisk ||
+                LocalModelIntegrity.verifyInstalledModelOnDisk(
+                    model = model,
+                    verifySha256 = false,
+                ).isSuccess
+            val hardwareOk = hw.evaluateDownloadEligibility(
+                modelDisplayName = model.displayName,
+                estimatedRamMb = model.estimatedRamMb,
+                recommendedMinDeviceRamMb = model.recommendedMinDeviceRamMb,
+                requiredStorageBytes = 0L,
+            ).isEligible
+            integrityOk && hardwareOk
+        }
+
+        if (eligible.isEmpty()) {
+            val firstProblem = allInstalled.firstNotNullOfOrNull { model ->
+                val integrityMsg = if (verifyModelFileOnDisk) {
+                    LocalModelIntegrity.verifyInstalledModelOnDisk(model, verifySha256 = false)
+                        .exceptionOrNull()?.message
                 } else {
-                    "Custom .task"
-                },
-                category = DiscoveryCategory.ON_DEVICE,
-                contextWindowTokens = model.contextLengthTokens,
-                supportsStreaming = true,
-                supportsTools = false,
-                isManagedCloud = false,
-                cloudProviderName = null,
-                sourceId = "local",
-                upstreamModelId = model.id,
-                billingTier = BillingTier.FREE,
-                billingConfidence = BillingConfidence.VERIFIED_ZERO_PRICE,
-                billingAssertionNote = "On-device offline execution (${model.filename}); $0.00 remote API billing.",
-                availabilityState = AvailabilityState.AVAILABLE,
-                supportsTextOutput = true,
+                    null
+                }
+                integrityMsg ?: hw.evaluateDownloadEligibility(
+                    modelDisplayName = model.displayName,
+                    estimatedRamMb = model.estimatedRamMb,
+                    recommendedMinDeviceRamMb = model.recommendedMinDeviceRamMb,
+                    requiredStorageBytes = 0L,
+                ).primaryReason
+            }
+            return GatewayProbeResult.Failed(
+                failure = GatewayFailure.UnsupportedProvider(
+                    firstProblem
+                        ?: "Installed local model bundles are invalid or exceed this device's RAM limits.",
+                ),
+                latencyMs = (clock() - startedMs).coerceAtLeast(0L),
             )
         }
 
+        val descriptors = eligible.map { it.toDescriptor(profile) }
         val elapsedMs = (clock() - startedMs).coerceAtLeast(1L)
         val primaryAbi = hw.supportedAbis.firstOrNull() ?: "on-device"
         return GatewayProbeResult.Verified(
             summary = "Verified · ${descriptors.size} local model(s) ready",
-            detail = "MediaPipe Tasks GenAI ready on $primaryAbi with ${descriptors.size} installed .task bundle(s).",
+            detail = "LiteRT-LM ready on $primaryAbi with ${descriptors.size} verified .litertlm bundle(s).",
             latencyMs = elapsedMs,
             models = descriptors,
         )
@@ -150,21 +173,28 @@ class LocalInferenceGateway(
                 emit(
                     GatewayStreamEvent.Failed(
                         GatewayFailure.UnsupportedProvider(
-                            "Local model \"${request.modelId}\" is not installed. Download or import it in Connections.",
+                            "Local model \"${request.modelId}\" is not installed. Download or import a .litertlm model in Connections.",
                         ),
                     ),
                 )
                 return@flow
             }
-            if (verifyModelFileOnDisk && !File(installedModel.filePath).let { it.isFile && it.length() > 0L }) {
-                emit(
-                    GatewayStreamEvent.Failed(
-                        GatewayFailure.UnsupportedProvider(
-                            "Local model file for \"${installedModel.displayName}\" is missing on disk. Re-download or delete it in Connections.",
-                        ),
-                    ),
+            if (verifyModelFileOnDisk) {
+                val integrity = LocalModelIntegrity.verifyInstalledModelOnDisk(
+                    model = installedModel,
+                    verifySha256 = true,
                 )
-                return@flow
+                if (integrity.isFailure) {
+                    emit(
+                        GatewayStreamEvent.Failed(
+                            GatewayFailure.InvalidConfiguration(
+                                integrity.exceptionOrNull()?.message
+                                    ?: "Local model \"${installedModel.displayName}\" failed integrity verification.",
+                            ),
+                        ),
+                    )
+                    return@flow
+                }
             }
 
             val preferredBackend = localModelRepository.runtimeBackend.first()
@@ -175,6 +205,7 @@ class LocalInferenceGateway(
                     systemDirective = request.systemDirective,
                     preferredBackend = preferredBackend,
                     temperature = request.temperature?.toFloat() ?: 0.7f,
+                    maxOutputTokens = request.maxOutputTokens,
                 ),
             ).collect { event ->
                 when (event) {
@@ -248,6 +279,44 @@ class LocalInferenceGateway(
             content = completedText ?: text.toString(),
             finishReason = "stop",
             usage = latestUsage,
+        )
+    }
+
+    private fun LocalInstalledModel.toDescriptor(profile: ProviderConnectionProfile): ModelDescriptor {
+        val isVerifiedCatalog = trustState == LocalModelTrustState.VERIFIED_CATALOG &&
+            sourceType == LocalModelSourceType.CURATED_DOWNLOAD
+        return ModelDescriptor(
+            id = id,
+            displayName = displayName,
+            sourceConnectionId = profile.id,
+            sourceConnectionName = profile.displayName,
+            ownedBy = if (isVerifiedCatalog) {
+                "${licenseLabel ?: "Apache-2.0"} · Verified Catalog"
+            } else {
+                "Unverified Custom Import"
+            },
+            category = DiscoveryCategory.ON_DEVICE,
+            contextWindowTokens = contextLengthTokens,
+            supportsStreaming = true,
+            supportsTools = false,
+            isManagedCloud = false,
+            cloudProviderName = null,
+            sourceId = "local",
+            upstreamModelId = id,
+            billingTier = BillingTier.FREE,
+            billingConfidence = if (isVerifiedCatalog) {
+                BillingConfidence.VERIFIED_ZERO_PRICE
+            } else {
+                BillingConfidence.OPERATOR_ASSERTED_FREE
+            },
+            billingAssertionNote = if (isVerifiedCatalog) {
+                "Verified catalog LiteRT-LM bundle ($filename); $0.00 remote API billing."
+            } else {
+                "Unverified user-imported .litertlm bundle ($filename); executes offline with $0.00 remote API billing."
+            },
+            availabilityState = AvailabilityState.AVAILABLE,
+            supportsTextOutput = true,
+            localTrustState = trustState,
         )
     }
 

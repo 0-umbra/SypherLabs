@@ -85,7 +85,7 @@ class LiveModelCatalogRepository(
 
             val reason = when {
                 cloudState is CloudCatalogState.Unconfigured && connections.isEmpty() ->
-                    "No Sypher Cloud endpoint is configured and no BYOK or On-Device models are verified yet. Download a local .task model in Connections or add a BYOK API key."
+                    "No Sypher Cloud endpoint is configured and no BYOK or On-Device models are verified yet. Download a local .litertlm model in Connections or add a BYOK API key."
                 connections.isNotEmpty() ->
                     "You have ${connections.size} connection(s) saved, but none are verified yet. Run Test Connection or install a local model in Connections."
                 else ->

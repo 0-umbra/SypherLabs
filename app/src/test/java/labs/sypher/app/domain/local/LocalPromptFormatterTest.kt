@@ -65,7 +65,7 @@ class LocalPromptFormatterTest {
     }
 
     @Test
-    fun `formatWithinBudget drops oldest pairs first and keeps system plus latest turn`() {
+    fun `selectTurnsWithinBudget drops oldest pairs first and keeps system plus latest turn`() {
         val history = listOf(
             GatewayChatMessage(GatewayMessageRole.USER, "OLD_TURN_ONE " + "alpha ".repeat(40)),
             GatewayChatMessage(GatewayMessageRole.ASSISTANT, "OLD_REPLY_ONE " + "beta ".repeat(40)),
@@ -74,7 +74,7 @@ class LocalPromptFormatterTest {
             GatewayChatMessage(GatewayMessageRole.USER, "FINAL_QUESTION"),
         )
 
-        val formatted = LocalPromptFormatter.formatWithinBudget(
+        val selected = LocalPromptFormatter.selectTurnsWithinBudget(
             format = LocalPromptFormat.CHAT_ML,
             systemDirective = "SYS_PINNED",
             messages = history,
@@ -83,10 +83,10 @@ class LocalPromptFormatterTest {
             tokenCounter = { it.split(Regex("\\s+")).filter(String::isNotBlank).size },
         )
 
-        assertTrue(formatted.contains("SYS_PINNED"))
-        assertTrue(formatted.contains("FINAL_QUESTION"))
-        assertFalse(formatted.contains("OLD_TURN_ONE"))
-        assertFalse(formatted.contains("OLD_REPLY_ONE"))
+        assertEquals("SYS_PINNED", selected.effectiveSystemPrompt)
+        assertEquals("FINAL_QUESTION", selected.latestUserMessage?.content)
+        assertFalse(selected.initialHistory.any { it.content.contains("OLD_TURN_ONE") })
+        assertFalse(selected.initialHistory.any { it.content.contains("OLD_REPLY_ONE") })
     }
 
     @Test
@@ -119,15 +119,19 @@ class LocalPromptFormatterTest {
     }
 
     @Test
-    fun `curated catalog metadata is pinned to verified https sha256 bundles`() {
+    fun `curated litertlm catalog metadata is commit pinned with realistic ram requirements`() {
         assertEquals(3, CuratedLocalModels.ALL.size)
         val shaRegex = Regex("^[0-9a-f]{64}$")
+        val commitUrlRegex = Regex("^https://huggingface\\.co/litert-community/[^/]+/resolve/[0-9a-f]{40}/.+\\.litertlm$")
         CuratedLocalModels.ALL.forEach { spec ->
-            assertTrue("Expected https:// URL for ${spec.id}", spec.downloadUrl.startsWith("https://huggingface.co/litert-community/"))
-            assertTrue("Expected .task extension for ${spec.id}", spec.filename.endsWith(".task"))
+            assertTrue("Expected commit-pinned https:// URL for ${spec.id}: ${spec.downloadUrl}", commitUrlRegex.matches(spec.downloadUrl))
+            assertTrue("Expected .litertlm extension for ${spec.id}", spec.filename.endsWith(".litertlm"))
             assertTrue("Expected 64-char sha256 for ${spec.id}", shaRegex.matches(spec.sha256))
             assertTrue("Expected positive byte size for ${spec.id}", spec.sizeBytes > 100_000_000L)
-            assertTrue("Expected valid context for ${spec.id}", spec.contextLengthTokens >= 1280)
+            assertTrue("Expected valid context for ${spec.id}", spec.contextLengthTokens >= 4096)
+            assertTrue("Expected realistic device RAM floor (>= 3584 MB) for ${spec.id}", spec.recommendedMinDeviceRamMb >= 3584)
+            assertTrue("Expected realistic estimated RAM (>= 1500 MB) for ${spec.id}", spec.estimatedRamMb >= 1500)
+            assertFalse("Summary must not claim 2 GB RAM support for ${spec.id}", spec.summary.contains("2 GB"))
         }
     }
 }

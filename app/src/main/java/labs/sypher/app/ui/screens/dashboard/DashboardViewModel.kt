@@ -67,8 +67,8 @@ class DashboardViewModel(
         ),
         RoadmapMilestone(
             phase = "v0.5.0+",
-            title = "On-Device Local AI (MediaPipe Tasks GenAI)",
-            summary = "Offline .task model catalog, verified SHA-256 resumable downloads, custom .task import, and CPU/GPU on-device streaming.",
+            title = "On-Device Local AI (LiteRT-LM)",
+            summary = "Offline .litertlm model catalog, verified SHA-256 resumable downloads, custom .litertlm import, and YNNPACK/GPU on-device streaming.",
             statusLabel = "Active",
         ),
     )

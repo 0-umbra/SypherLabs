@@ -591,18 +591,18 @@ class ConnectionsViewModel(
         localModelRepository?.cancelDownload(modelId, discardPartial)
     }
 
-    fun importLocalTaskUri(
+    fun importLocalModelUri(
         uri: Uri,
         displayNameOverride: String? = null,
         promptFormat: LocalPromptFormat? = null,
     ) {
         val repo = localModelRepository ?: return
         viewModelScope.launch {
-            val result = repo.importLocalTaskFile(uri, displayNameOverride, promptFormat)
+            val result = repo.importLocalModelFile(uri, displayNameOverride, promptFormat)
             result.onSuccess { imported ->
-                statusNotice.value = "Imported local model \"${imported.displayName}\" (${imported.promptFormat.label} template)."
+                statusNotice.value = "Imported local model \"${imported.displayName}\" (${imported.promptFormat.label} · ${imported.trustState.label})."
             }.onFailure { err ->
-                statusNotice.value = err.message ?: "Failed to import .task file."
+                statusNotice.value = err.message ?: "Failed to import .litertlm file."
             }
         }
     }
@@ -642,7 +642,7 @@ class ConnectionsViewModel(
                         baseUrl = ProviderKind.LOCAL_INFERENCE.defaultEndpointExample,
                         authScheme = AuthScheme.NONE_LOCAL,
                         billingMode = BillingMode.FREE_ONLY,
-                        notes = "Private offline execution via MediaPipe Tasks GenAI ($0.00 offline).",
+                        notes = "Private offline execution via LiteRT-LM ($0.00 offline).",
                     ),
                 )
                 if (created is ConnectionMutationResult.Saved) {

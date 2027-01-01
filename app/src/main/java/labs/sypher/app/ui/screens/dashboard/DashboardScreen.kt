@@ -583,7 +583,7 @@ private fun WorkspaceModulesSection(
         ModuleShortcut(
             destination = SypherDestination.Connections,
             title = "Connections",
-            subtitle = "On-Device .task models plus BYOK Claude, Gemini, and OpenAI-compatible Keystore profiles.",
+            subtitle = "On-Device .litertlm models plus BYOK Claude, Gemini, and OpenAI-compatible Keystore profiles.",
             status = "${data.readiness.activeVerifiedConnections}/${data.readiness.configuredDraftConnections} Verified",
             icon = Icons.Outlined.Hub,
         ),

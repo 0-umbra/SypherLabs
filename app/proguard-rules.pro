@@ -19,8 +19,7 @@
 -dontwarn okhttp3.**
 -dontwarn okio.**
 
-# MediaPipe Tasks GenAI (JNI & model runner classes)
--keep class com.google.mediapipe.tasks.genai.llminference.** { *; }
--keep class com.google.mediapipe.tasks.core.** { *; }
--keep class com.google.mediapipe.framework.** { *; }
--dontwarn com.google.mediapipe.**
+# LiteRT-LM (JNI callbacks, Conversation / Message / ExecutorStats Gson converters)
+-keep class com.google.ai.edge.litertlm.** { *; }
+-keepclassmembers class com.google.ai.edge.litertlm.** { *; }
+-dontwarn com.google.ai.edge.litertlm.**

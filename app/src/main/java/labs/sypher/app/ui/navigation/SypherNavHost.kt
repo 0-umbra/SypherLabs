@@ -453,7 +453,7 @@ private fun SypherNavHost(
                 contract = ActivityResultContracts.OpenDocument(),
             ) { uri ->
                 if (uri != null) {
-                    viewModel.importLocalTaskUri(uri)
+                    viewModel.importLocalModelUri(uri)
                 }
             }
             val uiState by viewModel.uiState.collectAsStateWithLifecycle()
@@ -486,7 +486,7 @@ private fun SypherNavHost(
                 onDismissOAuthNotice = viewModel::dismissOAuthState,
                 onDownloadLocalModel = viewModel::downloadCuratedLocalModel,
                 onCancelLocalDownload = viewModel::cancelLocalDownload,
-                onImportLocalTask = {
+                onImportLocalModel = {
                     localFilePicker.launch(arrayOf("application/octet-stream", "*/*"))
                 },
                 onDeleteLocalModel = viewModel::deleteInstalledLocalModel,

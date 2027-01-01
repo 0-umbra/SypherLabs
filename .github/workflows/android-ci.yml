@@ -24,21 +24,21 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v6
 
-      - name: Set up JDK 21
+      - name: Set up JDK 25
         uses: actions/setup-java@v5
         with:
           distribution: temurin
-          java-version: '21'
+          java-version: '25'
 
       - name: Set up Android SDK 35
         uses: android-actions/setup-android@v4
         with:
-          packages: 'platform-tools platforms;android-35 build-tools;35.0.0'
+          packages: 'platform-tools platforms;android-35 build-tools;35.0.0 build-tools;36.0.0'
 
-      - name: Set up Gradle 8.11.1
+      - name: Set up Gradle 9.9.4
         uses: gradle/actions/setup-gradle@v6
         with:
-          gradle-version: '8.11.1'
+          gradle-version: '9.9.4'
           cache-provider: basic
 
       - name: Ensure Gradle wrapper is executable
@@ -47,12 +47,59 @@ jobs:
       - name: Verify Gradle version
         run: ./gradlew --version --no-daemon
 
-      - name: Run unit tests, lint, and debug build
+      - name: Fetch and cryptographically verify LiteRT-LM test model fixture
         env:
-          SYPHER_CLOUD_BASE_URL: ${{ vars.SYPHER_CLOUD_BASE_URL }}
+          SMOKE_MODEL_PATH: ${{ runner.temp }}/litertlm-smoke/test_lm.litertlm
+        run: |
+          set -e
+          mkdir -p "$(dirname "$SMOKE_MODEL_PATH")"
+          curl --fail --silent --show-error --retry 3 -L \
+            "https://github.com/google-ai-edge/LiteRT-LM/raw/v0.21.0/runtime/testdata/test_lm.litertlm" \
+            -o "$SMOKE_MODEL_PATH"
+          python3 - <<'PY'
+          import hashlib, os
+
+          path = os.environ["SMOKE_MODEL_PATH"]
+          data = open(path, "rb").read()
+          assert len(data) == 48696498, f"Unexpected byte length: {len(data)}"
+          assert data[:8] == b"LITERTLM", f"Unexpected header: {data[:16]!r}"
+          git_blob_sha1 = hashlib.sha1(f"blob {len(data)}\0".encode() + data).hexdigest()
+          assert git_blob_sha1 == "e4e3ebcee75da6b73638973c664bec093bdcbafc", (
+              f"Unexpected git blob sha1: {git_blob_sha1}"
+          )
+          sha256 = hashlib.sha256(data).hexdigest()
+          print(f"Verified test_lm.litertlm: bytes={len(data)} git_sha1={git_blob_sha1} sha256={sha256}")
+          PY
+
+      - name: Run LiteRT-LM native runtime smoke test (JVM x86_64)
+        env:
+          SYPHER_LITERTLM_SMOKE_MODEL: ${{ runner.temp }}/litertlm-smoke/test_lm.litertlm
         run: |
           set -o pipefail
-          ./gradlew testDebugUnitTest lintDebug assembleDebug --no-daemon --stacktrace 2>&1 | tee gradle-ci.log
+          ./gradlew testDebugUnitTest \
+            --tests "labs.sypher.app.data.local.LiteRtLmRuntimeSmokeTest" \
+            -Dsypher.litertlm.smoke.required=true \
+            --no-daemon --stacktrace 2>&1 | tee gradle-smoke.log
+          python3 - <<'PY'
+          import xml.etree.ElementTree as ET
+          root = ET.parse("app/build/test-results/testDebugUnitTest/TEST-labs.sypher.app.data.local.LiteRtLmRuntimeSmokeTest.xml").getroot()
+          tests = int(root.attrib.get("tests", 0))
+          failures = int(root.attrib.get("failures", 0))
+          errors = int(root.attrib.get("errors", 0))
+          skipped = int(root.attrib.get("skipped", 0))
+          print(f"SMOKE TEST RESULT: tests={tests} failures={failures} errors={errors} skipped={skipped}")
+          assert tests >= 3 and failures == 0 and errors == 0 and skipped == 0
+          PY
+
+      - name: Run full unit tests, AndroidTest compilation, lint, and debug build
+        env:
+          SYPHER_CLOUD_BASE_URL: ${{ vars.SYPHER_CLOUD_BASE_URL }}
+          SYPHER_LITERTLM_SMOKE_MODEL: ${{ runner.temp }}/litertlm-smoke/test_lm.litertlm
+        run: |
+          set -o pipefail
+          ./gradlew testDebugUnitTest compileDebugAndroidTestKotlin lintDebug assembleDebug \
+            -Dsypher.litertlm.smoke.required=true \
+            --no-daemon --stacktrace 2>&1 | tee gradle-ci.log
 
       - name: Verify APK signature and package metadata
         if: success()
@@ -109,22 +156,23 @@ jobs:
               except Exception as exc:
                   messages.append(f"Lint parse err: {exc}")
 
-          if not messages and os.path.exists("gradle-ci.log"):
-              lines = open("gradle-ci.log", errors="replace").read().splitlines()
-              for idx, ln in enumerate(lines):
-                  s = ln.strip()
-                  if s.startswith("e:") or "Unresolved reference" in s or s.startswith("> Task ") and "FAILED" in s:
-                      nxt = lines[idx + 1].strip() if idx + 1 < len(lines) else ""
-                      messages.append(f"{s} | {nxt}" if nxt and not nxt.startswith("at ") else s)
-              if "* What went wrong:" in lines:
-                  pos = lines.index("* What went wrong:")
-                  for ln in lines[pos + 1:pos + 10]:
-                      st = ln.strip()
-                      if st and not st.startswith("* Try:"):
-                          messages.append(st)
-              if not messages:
-                  for ln in lines[-15:]:
-                      messages.append(ln.strip())
+          for log_name in ("gradle-smoke.log", "gradle-ci.log"):
+              if not messages and os.path.exists(log_name):
+                  lines = open(log_name, errors="replace").read().splitlines()
+                  for idx, ln in enumerate(lines):
+                      s = ln.strip()
+                      if s.startswith("e:") or "Unresolved reference" in s or s.startswith("> Task ") and "FAILED" in s:
+                          nxt = lines[idx + 1].strip() if idx + 1 < len(lines) else ""
+                          messages.append(f"{s} | {nxt}" if nxt and not nxt.startswith("at ") else s)
+                  if "* What went wrong:" in lines:
+                      pos = lines.index("* What went wrong:")
+                      for ln in lines[pos + 1:pos + 10]:
+                          st = ln.strip()
+                          if st and not st.startswith("* Try:"):
+                              messages.append(st)
+                  if not messages:
+                      for ln in lines[-15:]:
+                          messages.append(ln.strip())
 
           for msg in messages[:10]:
               clean = msg.replace("%", "%25").replace("\r", "").replace("\n", " ")[:400]

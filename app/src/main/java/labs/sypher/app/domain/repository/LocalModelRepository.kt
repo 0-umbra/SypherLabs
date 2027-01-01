@@ -5,7 +5,6 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.update
 import labs.sypher.app.domain.model.CuratedLocalModelSpec
 import labs.sypher.app.domain.model.CuratedLocalModels
@@ -27,7 +26,9 @@ interface LocalModelRepository {
 
     fun cancelDownload(modelId: String, discardPartial: Boolean = false)
 
-    suspend fun importLocalTaskFile(
+    suspend fun cancelDownloadAndAwait(modelId: String, discardPartial: Boolean = false)
+
+    suspend fun importLocalModelFile(
         uri: Uri,
         displayNameOverride: String? = null,
         promptFormat: LocalPromptFormat? = null,
@@ -45,9 +46,9 @@ class InMemoryLocalModelRepository(
     initialBackend: LocalRuntimeBackend = LocalRuntimeBackend.AUTO,
     private val hardware: DeviceHardwareProfile = DeviceHardwareProfile(
         supportedAbis = listOf("arm64-v8a"),
-        isAbiSupportedForMediaPipe = true,
-        totalRamMb = 4096L,
-        availableRamMb = 2048L,
+        isAbiSupported = true,
+        totalRamMb = 6144L,
+        availableRamMb = 3072L,
         availableDiskBytes = 8L * 1024L * 1024L * 1024L,
     ),
 ) : LocalModelRepository {
@@ -77,7 +78,11 @@ class InMemoryLocalModelRepository(
         transfersFlow.update { it - modelId }
     }
 
-    override suspend fun importLocalTaskFile(
+    override suspend fun cancelDownloadAndAwait(modelId: String, discardPartial: Boolean) {
+        cancelDownload(modelId, discardPartial)
+    }
+
+    override suspend fun importLocalModelFile(
         uri: Uri,
         displayNameOverride: String?,
         promptFormat: LocalPromptFormat?,

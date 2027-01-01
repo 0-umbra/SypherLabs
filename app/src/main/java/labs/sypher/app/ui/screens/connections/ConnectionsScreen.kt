@@ -69,6 +69,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import labs.sypher.app.data.local.LocalModelDownloader
 import labs.sypher.app.data.oauth.OAuthAuthorizationState
 import labs.sypher.app.domain.gateway.FreeBillingPolicy
 import labs.sypher.app.domain.model.AuthScheme
@@ -80,12 +81,14 @@ import labs.sypher.app.domain.model.ConnectionStatus
 import labs.sypher.app.domain.model.CredentialStorageState
 import labs.sypher.app.domain.model.CuratedLocalModelSpec
 import labs.sypher.app.domain.model.CuratedLocalModels
+import labs.sypher.app.domain.model.DeviceHardwareProfile
 import labs.sypher.app.domain.model.FreeProviderPreset
 import labs.sypher.app.domain.model.GatewayProbeResult
 import labs.sypher.app.domain.model.LocalDownloadStatus
 import labs.sypher.app.domain.model.LocalInstalledModel
 import labs.sypher.app.domain.model.LocalModelSourceType
 import labs.sypher.app.domain.model.LocalModelTransferState
+import labs.sypher.app.domain.model.LocalModelTrustState
 import labs.sypher.app.domain.model.LocalRuntimeBackend
 import labs.sypher.app.domain.model.ProviderConnectionProfile
 import labs.sypher.app.domain.model.ProviderDescriptor
@@ -127,7 +130,7 @@ fun ConnectionsScreen(
     onDismissOAuthNotice: () -> Unit = {},
     onDownloadLocalModel: (CuratedLocalModelSpec) -> Unit = {},
     onCancelLocalDownload: (String, Boolean) -> Unit = { _, _ -> },
-    onImportLocalTask: () -> Unit = {},
+    onImportLocalModel: () -> Unit = {},
     onDeleteLocalModel: (String) -> Unit = {},
     onSelectLocalRuntimeBackend: (LocalRuntimeBackend) -> Unit = {},
     onUseLocalModelInChat: (String) -> Unit = {},
@@ -310,7 +313,7 @@ fun ConnectionsScreen(
                             onClick = { onNewConnection(ProviderKind.CUSTOM_BASE_URL) },
                         )
                         OutlinedMonoButton(
-                            text = "On-Device (.task)",
+                            text = "On-Device (.litertlm)",
                             onClick = { onNewConnection(ProviderKind.LOCAL_INFERENCE) },
                         )
                     }
@@ -377,7 +380,7 @@ fun ConnectionsScreen(
                 state = uiState.localModels,
                 onDownloadModel = onDownloadLocalModel,
                 onCancelDownload = onCancelLocalDownload,
-                onImportTask = onImportLocalTask,
+                onImportModel = onImportLocalModel,
                 onDeleteModel = onDeleteLocalModel,
                 onSelectBackend = onSelectLocalRuntimeBackend,
                 onUseInChat = onUseLocalModelInChat,
@@ -721,7 +724,7 @@ private fun LazyListScope.onDeviceModelsItems(
     state: LocalModelsUiState,
     onDownloadModel: (CuratedLocalModelSpec) -> Unit,
     onCancelDownload: (String, Boolean) -> Unit,
-    onImportTask: () -> Unit,
+    onImportModel: () -> Unit,
     onDeleteModel: (String) -> Unit,
     onSelectBackend: (LocalRuntimeBackend) -> Unit,
     onUseInChat: (String) -> Unit,
@@ -737,14 +740,14 @@ private fun LazyListScope.onDeviceModelsItems(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             SectionHeader(
-                title = "On-Device Models (.task)",
+                title = "On-Device Models (.litertlm)",
                 trailing = "${state.installedModels.size} ready",
                 modifier = Modifier.weight(1f),
             )
             Spacer(modifier = Modifier.padding(horizontal = 6.dp))
             OutlinedMonoButton(
-                text = "Import .task",
-                onClick = onImportTask,
+                text = "Import .litertlm",
+                onClick = onImportModel,
                 icon = Icons.Outlined.FolderOpen,
             )
         }
@@ -752,6 +755,7 @@ private fun LazyListScope.onDeviceModelsItems(
 
     item(key = "local-runtime-hardware") {
         val tokens = LocalSypherTokens.current
+        val runtimeSupported = hw.isAbiSupported && !hw.isLowRamDevice
         SypherCard {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -770,13 +774,13 @@ private fun LazyListScope.onDeviceModelsItems(
                         modifier = Modifier.size(18.dp),
                     )
                     Text(
-                        text = "MediaPipe Tasks GenAI Runtime",
+                        text = "LiteRT-LM Runtime",
                         style = MaterialTheme.typography.titleSmall,
                         color = tokens.primaryText,
                     )
                 }
                 StatusPill(
-                    text = if (hw.isAbiSupportedForMediaPipe) "Offline Ready" else "Unsupported ABI",
+                    text = if (runtimeSupported) "Offline Ready" else "Unsupported Device",
                     leadingDot = false,
                 )
             }
@@ -802,10 +806,17 @@ private fun LazyListScope.onDeviceModelsItems(
                 color = tokens.secondaryText,
             )
 
-            if (!hw.isAbiSupportedForMediaPipe && hw.supportedAbis.isNotEmpty()) {
+            if (!hw.isAbiSupported) {
                 Spacer(modifier = Modifier.height(6.dp))
                 Text(
-                    text = "Local inference requires arm64-v8a, armeabi-v7a, or x86_64 CPU ABI.",
+                    text = "LiteRT-LM requires a 64-bit CPU ABI (arm64-v8a or x86_64).",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = tokens.primaryText,
+                )
+            } else if (hw.isLowRamDevice) {
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = "Android reported a low-memory device profile; on-device inference is blocked to prevent out-of-memory termination.",
                     style = MaterialTheme.typography.bodySmall,
                     color = tokens.primaryText,
                 )
@@ -846,7 +857,7 @@ private fun LazyListScope.onDeviceModelsItems(
             spec = spec,
             installed = installedById[spec.id],
             transfer = state.transferStates[spec.id],
-            deviceTotalRamMb = hw.totalRamMb,
+            hardware = hw,
             onDownload = { onDownloadModel(spec) },
             onPause = { onCancelDownload(spec.id, false) },
             onDiscardPartial = { onCancelDownload(spec.id, true) },
@@ -872,7 +883,7 @@ private fun CuratedLocalModelCard(
     spec: CuratedLocalModelSpec,
     installed: LocalInstalledModel?,
     transfer: LocalModelTransferState?,
-    deviceTotalRamMb: Long,
+    hardware: DeviceHardwareProfile,
     onDownload: () -> Unit,
     onPause: () -> Unit,
     onDiscardPartial: () -> Unit,
@@ -880,7 +891,12 @@ private fun CuratedLocalModelCard(
     onUseInChat: () -> Unit,
 ) {
     val tokens = LocalSypherTokens.current
-    val lowRamWarning = deviceTotalRamMb in 1L until spec.recommendedMinDeviceRamMb.toLong()
+    val downloadEligibility = hardware.evaluateDownloadEligibility(
+        modelDisplayName = spec.displayName,
+        estimatedRamMb = spec.estimatedRamMb,
+        recommendedMinDeviceRamMb = spec.recommendedMinDeviceRamMb,
+        requiredStorageBytes = spec.sizeBytes + LocalModelDownloader.DISK_SAFETY_MARGIN_BYTES,
+    )
 
     SypherCard {
         Row(
@@ -909,7 +925,7 @@ private fun CuratedLocalModelCard(
                     transfer?.status == LocalDownloadStatus.VERIFYING -> "Verifying"
                     transfer?.status == LocalDownloadStatus.DOWNLOADING -> "Downloading"
                     transfer?.status == LocalDownloadStatus.CANCELLED -> "Paused"
-                    transfer?.status == LocalDownloadStatus.FAILED -> "Retry"
+                    transfer?.status == LocalDownloadStatus.FAILED -> "Blocked / Retry"
                     else -> CuratedLocalModels.formatByteCount(spec.sizeBytes)
                 },
                 inverted = installed != null,
@@ -931,13 +947,14 @@ private fun CuratedLocalModelCard(
                 .horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
+            StatusPill(text = LocalModelTrustState.VERIFIED_CATALOG.label, leadingDot = false)
             StatusPill(text = CuratedLocalModels.formatByteCount(spec.sizeBytes), leadingDot = false)
             StatusPill(text = "${spec.contextLengthTokens} ctx", leadingDot = false)
-            StatusPill(text = "~${spec.estimatedRamMb} MB RAM", leadingDot = false)
+            StatusPill(text = "~${spec.estimatedRamMb} MB peak RAM", leadingDot = false)
             StatusPill(text = if (spec.supportsGpu) "CPU / GPU" else "CPU", leadingDot = false)
         }
 
-        if (lowRamWarning) {
+        if (installed == null && !downloadEligibility.isEligible) {
             Spacer(modifier = Modifier.height(8.dp))
             SypherInsetPanel {
                 Row(
@@ -951,7 +968,8 @@ private fun CuratedLocalModelCard(
                         modifier = Modifier.size(15.dp),
                     )
                     Text(
-                        text = "Recommended ${spec.recommendedMinDeviceRamMb} MB+ RAM (device reports $deviceTotalRamMb MB). Consider SmolLM 135M.",
+                        text = downloadEligibility.primaryReason
+                            ?: "Device does not meet hardware requirements for ${spec.displayName}.",
                         style = MaterialTheme.typography.bodySmall,
                         color = tokens.primaryText,
                     )
@@ -1054,6 +1072,7 @@ private fun CuratedLocalModelCard(
                     PrimaryMonoButton(
                         text = "Resume",
                         onClick = onDownload,
+                        enabled = downloadEligibility.isEligible,
                         icon = Icons.Outlined.PlayArrow,
                         modifier = Modifier.weight(1f),
                     )
@@ -1067,6 +1086,7 @@ private fun CuratedLocalModelCard(
                     PrimaryMonoButton(
                         text = if (transfer?.status == LocalDownloadStatus.FAILED) "Retry Download" else "Download",
                         onClick = onDownload,
+                        enabled = downloadEligibility.isEligible,
                         icon = Icons.Outlined.Download,
                         modifier = Modifier.fillMaxWidth(),
                     )
@@ -1105,6 +1125,16 @@ private fun CustomLocalModelCard(
                 )
             }
             StatusPill(text = "Ready offline", inverted = true, leadingDot = true)
+        }
+        Spacer(modifier = Modifier.height(6.dp))
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            StatusPill(text = model.trustState.label, leadingDot = false)
+            StatusPill(text = "SHA-256 Checked", leadingDot = false)
         }
         Spacer(modifier = Modifier.height(10.dp))
         Row(

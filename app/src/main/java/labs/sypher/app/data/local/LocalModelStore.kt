@@ -16,6 +16,7 @@ import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
 import labs.sypher.app.domain.model.LocalInstalledModel
 import labs.sypher.app.domain.model.LocalModelSourceType
+import labs.sypher.app.domain.model.LocalModelTrustState
 import labs.sypher.app.domain.model.LocalPromptFormat
 import labs.sypher.app.domain.model.LocalRuntimeBackend
 import java.io.File
@@ -75,11 +76,15 @@ private data class PersistedLocalModelRecord(
     val sourceType: String = LocalModelSourceType.CURATED_DOWNLOAD.name,
     val licenseLabel: String? = null,
     val installedAtEpochMs: Long = 0L,
+    val recommendedMinDeviceRamMb: Int = LocalInstalledModel.DEFAULT_MIN_DEVICE_RAM_MB,
+    val minAvailableRamMb: Int = LocalInstalledModel.DEFAULT_MIN_AVAILABLE_RAM_MB,
+    val trustState: String? = null,
 )
 
 class DataStoreLocalModelStore(
     private val dataStore: DataStore<Preferences>,
     private val verifyFilesExistOnDisk: Boolean = true,
+    private val verifySha256OnLoad: Boolean = false,
 ) : LocalModelStore {
 
     private val json = Json {
@@ -93,7 +98,11 @@ class DataStoreLocalModelStore(
         }
         .map { prefs ->
             readModels(prefs).filter { model ->
-                !verifyFilesExistOnDisk || File(model.filePath).let { it.isFile && it.length() > 0L }
+                !verifyFilesExistOnDisk ||
+                    LocalModelIntegrity.verifyInstalledModelOnDisk(
+                        model = model,
+                        verifySha256 = verifySha256OnLoad,
+                    ).isSuccess
             }
         }
 
@@ -169,6 +178,9 @@ class DataStoreLocalModelStore(
             sourceType = sourceType.name,
             licenseLabel = licenseLabel,
             installedAtEpochMs = installedAtEpochMs,
+            recommendedMinDeviceRamMb = recommendedMinDeviceRamMb,
+            minAvailableRamMb = minAvailableRamMb,
+            trustState = trustState.wireName,
         )
 
     private fun PersistedLocalModelRecord.toDomainOrNull(): LocalInstalledModel? =
@@ -176,6 +188,15 @@ class DataStoreLocalModelStore(
             val cleanId = id.trim()
             val cleanPath = filePath.trim()
             if (cleanId.isEmpty() || cleanPath.isEmpty()) return@runCatching null
+            val parsedSource = LocalModelSourceType.entries.firstOrNull { it.name == sourceType }
+                ?: LocalModelSourceType.CURATED_DOWNLOAD
+            val resolvedTrust = LocalModelTrustState.fromWire(trustState, parsedSource)
+            // Custom imports must never masquerade as verified catalog entries.
+            val safeTrust = if (parsedSource == LocalModelSourceType.CUSTOM_IMPORT) {
+                LocalModelTrustState.UNVERIFIED_CUSTOM_IMPORT
+            } else {
+                resolvedTrust
+            }
             LocalInstalledModel(
                 id = cleanId,
                 displayName = displayName.ifBlank { cleanId },
@@ -187,10 +208,12 @@ class DataStoreLocalModelStore(
                 estimatedRamMb = estimatedRamMb.coerceAtLeast(128),
                 supportsGpu = supportsGpu,
                 promptFormat = LocalPromptFormat.fromWire(promptFormat),
-                sourceType = LocalModelSourceType.entries.firstOrNull { it.name == sourceType }
-                    ?: LocalModelSourceType.CURATED_DOWNLOAD,
+                sourceType = parsedSource,
                 licenseLabel = licenseLabel,
                 installedAtEpochMs = installedAtEpochMs,
+                recommendedMinDeviceRamMb = recommendedMinDeviceRamMb.coerceAtLeast(1024),
+                minAvailableRamMb = minAvailableRamMb.coerceAtLeast(512),
+                trustState = safeTrust,
             )
         }.getOrNull()
 

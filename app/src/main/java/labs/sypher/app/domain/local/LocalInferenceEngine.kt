@@ -15,6 +15,7 @@ data class LocalInferenceRunRequest(
     val temperature: Float = 0.7f,
     val topK: Int = 40,
     val topP: Float = 0.95f,
+    val maxOutputTokens: Int? = null,
 )
 
 sealed interface LocalInferenceEngineEvent {
@@ -41,4 +42,6 @@ interface LocalInferenceEngine {
     fun streamChat(request: LocalInferenceRunRequest): Flow<LocalInferenceEngineEvent>
 
     suspend fun unloadModel()
+
+    fun onTrimMemory(level: Int) = Unit
 }

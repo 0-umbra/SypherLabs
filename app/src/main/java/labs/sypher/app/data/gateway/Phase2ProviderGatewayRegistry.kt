@@ -25,8 +25,8 @@ import labs.sypher.app.domain.repository.LocalModelRepository
 
 /**
  * Multi-provider gateway registry supporting OpenAI-compatible endpoints, native Anthropic Claude
- * Messages API, native Google Gemini GenerateContent API, and on-device `local://` MediaPipe
- * Tasks GenAI inference.
+ * Messages API, native Google Gemini GenerateContent API, and on-device `local://` LiteRT-LM
+ * inference.
  */
 class Phase2ProviderGatewayRegistry(
     credentialVault: CredentialVault,
@@ -107,7 +107,7 @@ class Phase2ProviderGatewayRegistry(
 
     private val localDescriptor = ProviderDescriptor(
         kind = ProviderKind.LOCAL_INFERENCE,
-        protocolSummary = "On-device offline .task model execution via MediaPipe Tasks GenAI (CPU/GPU).",
+        protocolSummary = "On-device offline .litertlm model execution via LiteRT-LM (CPU YNNPACK / GPU OpenCL).",
         requiresTlsForRemote = false,
         plannedCapabilities = GatewayCapabilities(
             supportsStreaming = true,
@@ -277,7 +277,7 @@ class Phase2ProviderGatewayRegistry(
             PlannedCatalogSource(
                 id = "src-local",
                 title = "On-Device Inference Runtime",
-                mechanism = "Offline .task execution via MediaPipe Tasks GenAI (download catalog or import .task).",
+                mechanism = "Offline .litertlm execution via LiteRT-LM (download catalog or import .litertlm).",
                 category = DiscoveryCategory.ON_DEVICE,
                 readinessLabel = "Active · Offline",
             ),

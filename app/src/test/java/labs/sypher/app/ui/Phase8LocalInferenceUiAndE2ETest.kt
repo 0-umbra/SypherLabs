@@ -2,13 +2,14 @@ package labs.sypher.app.ui
 
 import android.app.Application
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasScrollToNodeAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
-import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import kotlinx.coroutines.CoroutineStart
@@ -46,6 +47,7 @@ import labs.sypher.app.domain.model.LocalDownloadStatus
 import labs.sypher.app.domain.model.LocalInstalledModel
 import labs.sypher.app.domain.model.LocalModelSourceType
 import labs.sypher.app.domain.model.LocalModelTransferState
+import labs.sypher.app.domain.model.LocalModelTrustState
 import labs.sypher.app.domain.model.LocalPromptFormat
 import labs.sypher.app.domain.model.LocalRuntimeBackend
 import labs.sypher.app.domain.model.ModelCatalogState
@@ -74,6 +76,8 @@ import org.junit.rules.TemporaryFolder
 import org.junit.runner.RunWith
 import org.robolectric.annotation.Config
 import java.io.File
+import java.security.MessageDigest
+import java.util.Locale
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 
@@ -138,40 +142,41 @@ class Phase8LocalInferenceUiAndE2ETest {
         var importedClicked = false
         var selectedBackend: LocalRuntimeBackend? = null
 
-        val installedSmol = LocalInstalledModel(
-            id = CuratedLocalModels.SMOLLM_135M.id,
-            displayName = CuratedLocalModels.SMOLLM_135M.displayName,
-            filename = CuratedLocalModels.SMOLLM_135M.filename,
-            filePath = "/tmp/smol.task",
-            sizeBytes = CuratedLocalModels.SMOLLM_135M.sizeBytes,
-            sha256 = CuratedLocalModels.SMOLLM_135M.sha256,
-            contextLengthTokens = 1280,
-            estimatedRamMb = 579,
-            supportsGpu = false,
+        val installedQwen = LocalInstalledModel(
+            id = CuratedLocalModels.QWEN3_0_6B_INT4.id,
+            displayName = CuratedLocalModels.QWEN3_0_6B_INT4.displayName,
+            filename = CuratedLocalModels.QWEN3_0_6B_INT4.filename,
+            filePath = "/tmp/qwen3.litertlm",
+            sizeBytes = CuratedLocalModels.QWEN3_0_6B_INT4.sizeBytes,
+            sha256 = CuratedLocalModels.QWEN3_0_6B_INT4.sha256,
+            contextLengthTokens = 4096,
+            estimatedRamMb = 2123,
+            supportsGpu = true,
             promptFormat = LocalPromptFormat.CHAT_ML,
             sourceType = LocalModelSourceType.CURATED_DOWNLOAD,
             licenseLabel = "Apache-2.0",
             installedAtEpochMs = 1L,
+            trustState = LocalModelTrustState.VERIFIED_CATALOG,
         )
 
         val localState = LocalModelsUiState(
             isAvailable = true,
             curatedCatalog = CuratedLocalModels.ALL,
-            installedModels = listOf(installedSmol),
+            installedModels = listOf(installedQwen),
             transferStates = mapOf(
-                CuratedLocalModels.QWEN2_5_0_5B.id to LocalModelTransferState(
-                    modelId = CuratedLocalModels.QWEN2_5_0_5B.id,
-                    displayName = CuratedLocalModels.QWEN2_5_0_5B.displayName,
+                CuratedLocalModels.QWEN3_0_6B_INT8.id to LocalModelTransferState(
+                    modelId = CuratedLocalModels.QWEN3_0_6B_INT8.id,
+                    displayName = CuratedLocalModels.QWEN3_0_6B_INT8.displayName,
                     status = LocalDownloadStatus.DOWNLOADING,
                     bytesDownloaded = 150L * 1024L * 1024L,
-                    totalBytes = CuratedLocalModels.QWEN2_5_0_5B.sizeBytes,
+                    totalBytes = CuratedLocalModels.QWEN3_0_6B_INT8.sizeBytes,
                 ),
             ),
             hardwareProfile = DeviceHardwareProfile(
                 supportedAbis = listOf("arm64-v8a"),
-                isAbiSupportedForMediaPipe = true,
-                totalRamMb = 2048L,
-                availableRamMb = 900L,
+                isAbiSupported = true,
+                totalRamMb = 6144L,
+                availableRamMb = 3072L,
                 availableDiskBytes = 8L * 1024L * 1024L * 1024L,
             ),
             runtimeBackend = LocalRuntimeBackend.AUTO,
@@ -202,57 +207,119 @@ class Phase8LocalInferenceUiAndE2ETest {
                     onDismissNotice = {},
                     onDownloadLocalModel = { downloadedSpec = it },
                     onCancelLocalDownload = { id, _ -> pausedId = id },
-                    onImportLocalTask = { importedClicked = true },
+                    onImportLocalModel = { importedClicked = true },
                     onSelectLocalRuntimeBackend = { selectedBackend = it },
                     onUseLocalModelInChat = { usedModelId = it },
                 )
             }
         }
 
-        composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("On-Device Models (.task)"))
-        composeRule.onNodeWithText("On-Device Models (.task)").assertIsDisplayed()
-        composeRule.onNodeWithText("Import .task").performClick()
+        composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("On-Device Models (.litertlm)"))
+        composeRule.onNodeWithText("On-Device Models (.litertlm)").assertIsDisplayed()
+        composeRule.onNodeWithText("Import .litertlm").performClick()
         assertTrue(importedClicked)
 
-        composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("MediaPipe Tasks GenAI Runtime"))
+        composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("LiteRT-LM Runtime"))
         composeRule.onNode(hasText("CPU") and hasClickAction()).performClick()
         assertEquals(LocalRuntimeBackend.CPU, selectedBackend)
 
         composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("Use in Chat"))
-        composeRule.onNodeWithText("SmolLM 135M Instruct").assertIsDisplayed()
+        composeRule.onNodeWithText(CuratedLocalModels.QWEN3_0_6B_INT4.displayName).assertIsDisplayed()
         composeRule.onNodeWithText("Use in Chat").performClick()
-        assertEquals(CuratedLocalModels.SMOLLM_135M.id, usedModelId)
+        assertEquals(CuratedLocalModels.QWEN3_0_6B_INT4.id, usedModelId)
 
         composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("Pause"))
         composeRule.onNodeWithText("Pause").performClick()
-        assertEquals(CuratedLocalModels.QWEN2_5_0_5B.id, pausedId)
+        assertEquals(CuratedLocalModels.QWEN3_0_6B_INT8.id, pausedId)
 
         composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("Download"))
-        composeRule.onNode(hasText("Download") and hasClickAction()).performClick()
+        composeRule.onNode(hasText("Download") and hasClickAction()).assertIsEnabled().performClick()
         assertEquals(CuratedLocalModels.QWEN2_5_1_5B.id, downloadedSpec?.id)
     }
 
     @Test
-    fun discoverScreen_exposesOnDeviceOfflineAndZeroPriceBadges() {
-        val localDescriptor = ModelDescriptor(
-            id = CuratedLocalModels.SMOLLM_135M.id,
-            displayName = CuratedLocalModels.SMOLLM_135M.displayName,
+    fun connectionsScreen_disablesDownloadsOnUnsupported2GbDevice() {
+        val localState = LocalModelsUiState(
+            isAvailable = true,
+            curatedCatalog = listOf(CuratedLocalModels.QWEN3_0_6B_INT4),
+            installedModels = emptyList(),
+            hardwareProfile = DeviceHardwareProfile(
+                supportedAbis = listOf("arm64-v8a"),
+                isAbiSupported = true,
+                totalRamMb = 2048L,
+                availableRamMb = 900L,
+                availableDiskBytes = 8L * 1024L * 1024L * 1024L,
+            ),
+        )
+
+        composeRule.setContent {
+            SypherTheme {
+                ConnectionsScreen(
+                    uiState = ConnectionsUiState(
+                        connections = emptyList(),
+                        descriptors = emptyList(),
+                        vaultPosture = testPosture,
+                        localModels = localState,
+                    ),
+                    onNewConnection = {},
+                    onEditConnection = {},
+                    onDismissEditor = {},
+                    onUpdateEditor = {},
+                    onSelectKind = {},
+                    onFillExampleUrl = {},
+                    onSaveEditor = {},
+                    onProbeConnection = {},
+                    onSetActiveConnection = {},
+                    onClearStoredCredential = {},
+                    onRequestDelete = {},
+                    onDismissDelete = {},
+                    onConfirmDelete = {},
+                    onDismissNotice = {},
+                )
+            }
+        }
+
+        composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("Download"))
+        composeRule.onNode(hasText("Download")).assertIsNotEnabled()
+    }
+
+    @Test
+    fun discoverScreen_exposesOnDeviceTrustAndZeroPriceBadges() {
+        val verifiedLocal = ModelDescriptor(
+            id = CuratedLocalModels.QWEN3_0_6B_INT4.id,
+            displayName = CuratedLocalModels.QWEN3_0_6B_INT4.displayName,
             sourceConnectionId = "conn-local-1",
             sourceConnectionName = "On-Device Local AI",
-            ownedBy = "Apache-2.0 · On-Device",
+            ownedBy = "Apache-2.0",
             category = DiscoveryCategory.ON_DEVICE,
-            contextWindowTokens = 1280,
+            contextWindowTokens = 4096,
             sourceId = "local",
             billingTier = BillingTier.FREE,
             billingConfidence = BillingConfidence.VERIFIED_ZERO_PRICE,
             availabilityState = AvailabilityState.AVAILABLE,
+            localTrustState = LocalModelTrustState.VERIFIED_CATALOG,
+        )
+
+        val unverifiedCustom = ModelDescriptor(
+            id = "custom-local-1",
+            displayName = "Custom Local Bundle",
+            sourceConnectionId = "conn-local-1",
+            sourceConnectionName = "On-Device Local AI",
+            ownedBy = "Custom Import",
+            category = DiscoveryCategory.ON_DEVICE,
+            contextWindowTokens = 2048,
+            sourceId = "local",
+            billingTier = BillingTier.FREE,
+            billingConfidence = BillingConfidence.OPERATOR_ASSERTED_FREE,
+            availabilityState = AvailabilityState.AVAILABLE,
+            localTrustState = LocalModelTrustState.UNVERIFIED_CUSTOM_IMPORT,
         )
 
         composeRule.setContent {
             SypherTheme {
                 DiscoverScreen(
                     uiState = DiscoverUiState(
-                        catalogState = ModelCatalogState.Ready(listOf(localDescriptor)),
+                        catalogState = ModelCatalogState.Ready(listOf(verifiedLocal, unverifiedCustom)),
                     ),
                     onQueryChange = {},
                     onCategorySelected = {},
@@ -264,8 +331,9 @@ class Phase8LocalInferenceUiAndE2ETest {
             }
         }
 
-        composeRule.onNodeWithText("On-Device · Offline").assertIsDisplayed()
+        composeRule.onNodeWithText("Verified Catalog").assertIsDisplayed()
         composeRule.onNodeWithText("Free · $0.00").assertIsDisplayed()
+        composeRule.onNodeWithText("Unverified Custom Import").assertIsDisplayed()
     }
 
     @Test
@@ -278,7 +346,7 @@ class Phase8LocalInferenceUiAndE2ETest {
                     uiState = SettingsUiState(
                         vaultPosture = testPosture,
                         localModelCount = 1,
-                        localModelsDiskBytes = CuratedLocalModels.SMOLLM_135M.sizeBytes,
+                        localModelsDiskBytes = CuratedLocalModels.QWEN3_0_6B_INT4.sizeBytes,
                         localRuntimeBackend = LocalRuntimeBackend.AUTO,
                         hasLocalModelRuntime = true,
                     ),
@@ -300,30 +368,36 @@ class Phase8LocalInferenceUiAndE2ETest {
 
         composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("On-Device Runtime"))
         composeRule.onNodeWithText("On-Device Runtime").assertIsDisplayed()
-        composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("CPU (XNNPACK · Recommended)"))
-        composeRule.onNodeWithText("CPU (XNNPACK · Recommended)").performClick()
+        composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("CPU (YNNPACK/XNNPACK · Recommended)"))
+        composeRule.onNodeWithText("CPU (YNNPACK/XNNPACK · Recommended)").performClick()
         assertEquals(LocalRuntimeBackend.CPU, chosenBackend)
     }
 
     @Test
     fun endToEndLocalModelInstallActivatesDiscoverAndStreamsChatResponse() = runBlocking {
-        val modelFile = File(tempFolder.root, "smollm_e2e.task").apply {
-            writeBytes(ByteArray(4096) { 5 })
+        val bytes = ByteArray(4096) { 5 }.also {
+            System.arraycopy("LITERTLM".toByteArray(Charsets.US_ASCII), 0, it, 0, 8)
+        }
+        val sha = MessageDigest.getInstance("SHA-256").digest(bytes)
+            .joinToString("") { "%02x".format(Locale.ROOT, it) }
+        val modelFile = File(tempFolder.root, "qwen3_e2e.litertlm").apply {
+            writeBytes(bytes)
         }
         val installed = LocalInstalledModel(
-            id = CuratedLocalModels.SMOLLM_135M.id,
-            displayName = CuratedLocalModels.SMOLLM_135M.displayName,
-            filename = "smollm_e2e.task",
+            id = "custom-qwen3-e2e",
+            displayName = "Qwen3 E2E",
+            filename = "qwen3_e2e.litertlm",
             filePath = modelFile.absolutePath,
-            sizeBytes = 4096L,
-            sha256 = CuratedLocalModels.SMOLLM_135M.sha256,
-            contextLengthTokens = 1280,
-            estimatedRamMb = 579,
+            sizeBytes = bytes.size.toLong(),
+            sha256 = sha,
+            contextLengthTokens = 4096,
+            estimatedRamMb = 2123,
             supportsGpu = false,
             promptFormat = LocalPromptFormat.CHAT_ML,
-            sourceType = LocalModelSourceType.CURATED_DOWNLOAD,
-            licenseLabel = "Apache-2.0",
+            sourceType = LocalModelSourceType.CUSTOM_IMPORT,
+            licenseLabel = "Custom .litertlm (Unverified)",
             installedAtEpochMs = 1L,
+            trustState = LocalModelTrustState.UNVERIFIED_CUSTOM_IMPORT,
         )
 
         val localRepo = InMemoryLocalModelRepository(initialModels = listOf(installed))
@@ -389,6 +463,7 @@ class Phase8LocalInferenceUiAndE2ETest {
 
             assertTrue(readyCallbackInvoked)
             assertEquals(DiscoveryCategory.ON_DEVICE, readyCatalog.models.single().category)
+            assertEquals(LocalModelTrustState.UNVERIFIED_CUSTOM_IMPORT, readyCatalog.models.single().localTrustState)
 
             chatVm.onComposerTextChange("Run offline test")
             chatVm.sendPrompt()

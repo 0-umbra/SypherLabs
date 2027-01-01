@@ -5,6 +5,12 @@ import labs.sypher.app.domain.model.GatewayMessageRole
 import labs.sypher.app.domain.model.LocalPromptFormat
 import kotlin.math.ceil
 
+data class BudgetedLocalConversation(
+    val effectiveSystemPrompt: String,
+    val initialHistory: List<GatewayChatMessage>,
+    val latestUserMessage: GatewayChatMessage?,
+)
+
 object LocalPromptFormatter {
 
     const val DEFAULT_ON_DEVICE_SYSTEM_PROMPT =
@@ -32,14 +38,14 @@ object LocalPromptFormatter {
         return ceil(text.length / 3.5).toInt().coerceAtLeast(1)
     }
 
-    fun formatWithinBudget(
+    fun selectTurnsWithinBudget(
         format: LocalPromptFormat,
         systemDirective: String?,
         messages: List<GatewayChatMessage>,
         maxContextTokens: Int,
         reservedReplyTokens: Int = (maxContextTokens / 3).coerceIn(192, 1024),
         tokenCounter: (String) -> Int = ::approximateTokenCount,
-    ): String {
+    ): BudgetedLocalConversation {
         val systemParts = buildList {
             systemDirective?.trim()?.takeIf { it.isNotEmpty() }?.let { add(it) }
             messages.filter { it.role == GatewayMessageRole.SYSTEM }
@@ -57,7 +63,11 @@ object LocalPromptFormatter {
             it.role == GatewayMessageRole.USER || it.role == GatewayMessageRole.ASSISTANT
         }
         if (conversationalTurns.isEmpty()) {
-            return render(format, effectiveSystem, emptyList())
+            return BudgetedLocalConversation(
+                effectiveSystemPrompt = effectiveSystem,
+                initialHistory = emptyList(),
+                latestUserMessage = null,
+            )
         }
 
         val promptTokenBudget = (maxContextTokens - reservedReplyTokens).coerceAtLeast(128)
@@ -66,9 +76,12 @@ object LocalPromptFormatter {
         while (kept.size > 1) {
             val rendered = render(format, effectiveSystem, kept)
             if (tokenCounter(rendered) <= promptTokenBudget) {
-                return rendered
+                return BudgetedLocalConversation(
+                    effectiveSystemPrompt = effectiveSystem,
+                    initialHistory = kept.dropLast(1),
+                    latestUserMessage = kept.last(),
+                )
             }
-            // Drop oldest complete user+assistant pair when available, else drop oldest single turn
             kept = if (kept.size > 2 &&
                 kept[0].role == GatewayMessageRole.USER &&
                 kept[1].role == GatewayMessageRole.ASSISTANT
@@ -79,22 +92,51 @@ object LocalPromptFormatter {
             }
         }
 
-        // Single final message remaining: ensure it still fits within promptTokenBudget
         var lastTurn = kept.single()
         var rendered = render(format, effectiveSystem, listOf(lastTurn))
         if (tokenCounter(rendered) > promptTokenBudget && lastTurn.content.length > 160) {
             var targetChars = (lastTurn.content.length * 0.7).toInt().coerceAtLeast(128)
             while (targetChars >= 128) {
                 val clipped = lastTurn.content.take(targetChars).trimEnd() + "..."
-                val candidate = render(format, effectiveSystem, listOf(lastTurn.copy(content = clipped)))
+                val clippedTurn = lastTurn.copy(content = clipped)
+                val candidate = render(format, effectiveSystem, listOf(clippedTurn))
                 rendered = candidate
+                lastTurn = clippedTurn
                 if (tokenCounter(candidate) <= promptTokenBudget || targetChars == 128) {
                     break
                 }
                 targetChars = (targetChars * 0.7).toInt().coerceAtLeast(128)
             }
         }
-        return rendered
+
+        return BudgetedLocalConversation(
+            effectiveSystemPrompt = effectiveSystem,
+            initialHistory = emptyList(),
+            latestUserMessage = lastTurn,
+        )
+    }
+
+    fun formatWithinBudget(
+        format: LocalPromptFormat,
+        systemDirective: String?,
+        messages: List<GatewayChatMessage>,
+        maxContextTokens: Int,
+        reservedReplyTokens: Int = (maxContextTokens / 3).coerceIn(192, 1024),
+        tokenCounter: (String) -> Int = ::approximateTokenCount,
+    ): String {
+        val selected = selectTurnsWithinBudget(
+            format = format,
+            systemDirective = systemDirective,
+            messages = messages,
+            maxContextTokens = maxContextTokens,
+            reservedReplyTokens = reservedReplyTokens,
+            tokenCounter = tokenCounter,
+        )
+        val turns = buildList {
+            addAll(selected.initialHistory)
+            selected.latestUserMessage?.let { add(it) }
+        }
+        return render(format, selected.effectiveSystemPrompt, turns)
     }
 
     fun render(

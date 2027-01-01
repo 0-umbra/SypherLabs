@@ -153,7 +153,7 @@ fun SettingsScreen(
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     SectionHeader(
                         title = "On-Device Runtime",
-                        trailing = "${uiState.localModelCount} .task",
+                        trailing = "${uiState.localModelCount} .litertlm",
                     )
                     SypherCard {
                         InfoRow(
@@ -466,8 +466,8 @@ fun SettingsScreen(
             title = { Text("Sypher Labs v${uiState.appVersionName} · Phase 8") },
             text = {
                 Text(
-                    "Sypher Labs provides private on-device local AI execution via MediaPipe Tasks GenAI " +
-                        "(.task catalog downloads with SHA-256 verification and custom .task bundle import), " +
+                    "Sypher Labs provides private on-device local AI execution via LiteRT-LM " +
+                        "(.litertlm catalog downloads with SHA-256 verification and custom .litertlm bundle import), " +
                         "Sypher Cloud managed sessions (Guest and Signed-In cross-device sync), and native BYOK " +
                         "Claude, Gemini, and OpenAI-compatible gateways with Keystore AES-256 sealing.",
                 )

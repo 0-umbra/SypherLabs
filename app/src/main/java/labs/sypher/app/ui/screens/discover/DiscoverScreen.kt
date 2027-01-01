@@ -408,6 +408,9 @@ private fun DiscoveredModelCard(
             discoverBillingPill(model)?.let { pill ->
                 StatusPill(text = pill, leadingDot = false)
             }
+            model.localTrustState?.let { trust ->
+                StatusPill(text = trust.label, leadingDot = false)
+            }
             discoverAvailabilityPill(model.availabilityState)?.let { pill ->
                 StatusPill(text = pill, leadingDot = false)
             }

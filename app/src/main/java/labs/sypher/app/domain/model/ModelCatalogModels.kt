@@ -38,6 +38,7 @@ data class ModelDescriptor(
     val cooldownUntilEpochMs: Long? = null,
     val dailyRemainingHint: Int? = null,
     val supportsTextOutput: Boolean? = null,
+    val localTrustState: LocalModelTrustState? = null,
 ) {
     val isSelectableInCatalog: Boolean
         get() = availabilityState == AvailabilityState.AVAILABLE || availabilityState == AvailabilityState.UNKNOWN

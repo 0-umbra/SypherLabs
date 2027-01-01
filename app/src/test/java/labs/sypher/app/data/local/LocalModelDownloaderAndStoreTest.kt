@@ -9,8 +9,10 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
+import labs.sypher.app.domain.model.CuratedLocalModels
 import labs.sypher.app.domain.model.LocalInstalledModel
 import labs.sypher.app.domain.model.LocalModelSourceType
+import labs.sypher.app.domain.model.LocalModelTrustState
 import labs.sypher.app.domain.model.LocalPromptFormat
 import labs.sypher.app.domain.model.LocalRuntimeBackend
 import okhttp3.OkHttpClient
@@ -48,19 +50,25 @@ class LocalModelDownloaderAndStoreTest {
         server.shutdown()
     }
 
+    private fun createLiteRtLmPayload(size: Int, fillSeed: Int = 1): ByteArray =
+        ByteArray(size) { idx -> ((idx * fillSeed + 7) % 251).toByte() }.also { bytes ->
+            val magic = "LITERTLM".toByteArray(Charsets.US_ASCII)
+            System.arraycopy(magic, 0, bytes, 0, magic.size)
+        }
+
     private fun sha256(bytes: ByteArray): String =
         MessageDigest.getInstance("SHA-256").digest(bytes)
             .joinToString("") { "%02x".format(Locale.ROOT, it) }
 
     @Test
-    fun `downloader follows redirect without auth headers verifies sha256 and promotes atomically`() = runTest {
-        val payload = ByteArray(4096) { (it % 251).toByte() }
+    fun `downloader follows redirect without auth headers verifies sha256 and LITERTLM header and promotes atomically`() = runTest {
+        val payload = createLiteRtLmPayload(4096)
         val expectedHash = sha256(payload)
 
         server.enqueue(
             MockResponse()
                 .setResponseCode(302)
-                .setHeader("Location", "/cdn/model.task"),
+                .setHeader("Location", "/cdn/model.litertlm"),
         )
         server.enqueue(
             MockResponse()
@@ -75,10 +83,10 @@ class LocalModelDownloaderAndStoreTest {
             diskSpaceProvider = { 500L * 1024L * 1024L },
         )
 
-        val dest = File(tempFolder.root, "models/smol.task")
+        val dest = File(tempFolder.root, "models/qwen3.litertlm")
         val progressUpdates = mutableListOf<ModelDownloadProgress>()
         val result = downloader.download(
-            url = server.url("/resolve/main/model.task").toString(),
+            url = server.url("/resolve/main/model.litertlm").toString(),
             destinationFile = dest,
             expectedSizeBytes = payload.size.toLong(),
             expectedSha256 = expectedHash,
@@ -87,7 +95,7 @@ class LocalModelDownloaderAndStoreTest {
 
         assertTrue(result is ModelDownloadResult.Success)
         assertTrue(dest.isFile)
-        assertFalse(File(dest.parentFile, "smol.task.part").exists())
+        assertFalse(File(dest.parentFile, "qwen3.litertlm.part").exists())
         assertEquals(payload.size.toLong(), dest.length())
         assertEquals(expectedHash, (result as ModelDownloadResult.Success).sha256)
         assertTrue(progressUpdates.any { it.isVerifying })
@@ -98,12 +106,12 @@ class LocalModelDownloaderAndStoreTest {
         assertNull(req1.getHeader("Cookie"))
         assertNull(req2.getHeader("Authorization"))
         assertNull(req2.getHeader("Cookie"))
-        assertEquals("/cdn/model.task", req2.path)
+        assertEquals("/cdn/model.litertlm", req2.path)
     }
 
     @Test
     fun `downloader rejects sha256 mismatch and deletes corrupted part file`() = runTest {
-        val payload = ByteArray(2048) { 0x42.toByte() }
+        val payload = createLiteRtLmPayload(2048, fillSeed = 3)
         val wrongHash = "0".repeat(64)
 
         server.enqueue(
@@ -117,9 +125,9 @@ class LocalModelDownloaderAndStoreTest {
             allowLoopbackHttpForTesting = true,
             diskSpaceProvider = { 500L * 1024L * 1024L },
         )
-        val dest = File(tempFolder.root, "models/corrupt.task")
+        val dest = File(tempFolder.root, "models/corrupt.litertlm")
         val result = downloader.download(
-            url = server.url("/model.task").toString(),
+            url = server.url("/model.litertlm").toString(),
             destinationFile = dest,
             expectedSizeBytes = payload.size.toLong(),
             expectedSha256 = wrongHash,
@@ -131,19 +139,67 @@ class LocalModelDownloaderAndStoreTest {
         assertFalse(failed.partialRetained)
         assertTrue(failed.message.contains("SHA-256"))
         assertFalse(dest.exists())
-        assertFalse(File(dest.parentFile, "corrupt.task.part").exists())
+        assertFalse(File(dest.parentFile, "corrupt.litertlm.part").exists())
+    }
+
+    @Test
+    fun `downloader rejects legacy mediapipe zip and raw tflite headers even when sha256 matches`() = runTest {
+        val zipPayload = ByteArray(2048) { 0x11.toByte() }.apply {
+            this[0] = 'P'.code.toByte()
+            this[1] = 'K'.code.toByte()
+            this[2] = 0x03
+            this[3] = 0x04
+        }
+        val tflitePayload = ByteArray(2048) { 0x22.toByte() }.apply {
+            this[4] = 'T'.code.toByte()
+            this[5] = 'F'.code.toByte()
+            this[6] = 'L'.code.toByte()
+            this[7] = '3'.code.toByte()
+        }
+
+        val downloader = LocalModelDownloader(
+            baseClient = OkHttpClient(),
+            allowLoopbackHttpForTesting = true,
+            diskSpaceProvider = { 500L * 1024L * 1024L },
+        )
+
+        server.enqueue(MockResponse().setResponseCode(200).setBody(Buffer().write(zipPayload)))
+        val zipDest = File(tempFolder.root, "models/legacy.litertlm")
+        val zipResult = downloader.download(
+            url = server.url("/legacy.litertlm").toString(),
+            destinationFile = zipDest,
+            expectedSizeBytes = zipPayload.size.toLong(),
+            expectedSha256 = sha256(zipPayload),
+            onProgress = {},
+        )
+        assertTrue(zipResult is ModelDownloadResult.Failed)
+        assertTrue((zipResult as ModelDownloadResult.Failed).message.contains(".task"))
+        assertFalse(zipDest.exists())
+
+        server.enqueue(MockResponse().setResponseCode(200).setBody(Buffer().write(tflitePayload)))
+        val tfliteDest = File(tempFolder.root, "models/raw.litertlm")
+        val tfliteResult = downloader.download(
+            url = server.url("/raw.litertlm").toString(),
+            destinationFile = tfliteDest,
+            expectedSizeBytes = tflitePayload.size.toLong(),
+            expectedSha256 = sha256(tflitePayload),
+            onProgress = {},
+        )
+        assertTrue(tfliteResult is ModelDownloadResult.Failed)
+        assertTrue((tfliteResult as ModelDownloadResult.Failed).message.contains(".tflite"))
+        assertFalse(tfliteDest.exists())
     }
 
     @Test
     fun `downloader resumes partial download via HTTP 206 Range header`() = runTest {
-        val fullPayload = ByteArray(4096) { (it * 7 % 256).toByte() }
+        val fullPayload = createLiteRtLmPayload(4096, fillSeed = 7)
         val expectedHash = sha256(fullPayload)
         val firstHalf = fullPayload.copyOfRange(0, 1500)
         val secondHalf = fullPayload.copyOfRange(1500, fullPayload.size)
 
         val modelsDir = File(tempFolder.root, "models_resume").apply { mkdirs() }
-        val dest = File(modelsDir, "resume.task")
-        File(modelsDir, "resume.task.part").writeBytes(firstHalf)
+        val dest = File(modelsDir, "resume.litertlm")
+        File(modelsDir, "resume.litertlm.part").writeBytes(firstHalf)
 
         server.enqueue(
             MockResponse()
@@ -158,7 +214,7 @@ class LocalModelDownloaderAndStoreTest {
             diskSpaceProvider = { 500L * 1024L * 1024L },
         )
         val result = downloader.download(
-            url = server.url("/resume.task").toString(),
+            url = server.url("/resume.litertlm").toString(),
             destinationFile = dest,
             expectedSizeBytes = fullPayload.size.toLong(),
             expectedSha256 = expectedHash,
@@ -178,11 +234,11 @@ class LocalModelDownloaderAndStoreTest {
             allowLoopbackHttpForTesting = false,
             diskSpaceProvider = { 500L * 1024L * 1024L },
         )
-        val dest = File(tempFolder.root, "models_sec/block.task")
+        val dest = File(tempFolder.root, "models_sec/block.litertlm")
         val validSha = "a".repeat(64)
 
         val cleartextRes = prodDownloader.download(
-            url = "http://huggingface.co/model.task",
+            url = "http://huggingface.co/model.litertlm",
             destinationFile = dest,
             expectedSizeBytes = 2048L,
             expectedSha256 = validSha,
@@ -191,7 +247,6 @@ class LocalModelDownloaderAndStoreTest {
         assertTrue(cleartextRes is ModelDownloadResult.Failed)
         assertTrue((cleartextRes as ModelDownloadResult.Failed).message.contains("HTTPS"))
 
-        // Redirect from HTTPS/loopback to unsafe metadata IP must also be rejected
         server.enqueue(
             MockResponse()
                 .setResponseCode(302)
@@ -211,7 +266,6 @@ class LocalModelDownloaderAndStoreTest {
         )
         assertTrue(ssrfRes is ModelDownloadResult.Failed)
 
-        // HTML response rejected before writing payload
         server.enqueue(
             MockResponse()
                 .setResponseCode(200)
@@ -228,7 +282,6 @@ class LocalModelDownloaderAndStoreTest {
         assertTrue(htmlRes is ModelDownloadResult.Failed)
         assertTrue((htmlRes as ModelDownloadResult.Failed).message.contains("HTML"))
 
-        // Insufficient disk space blocked cleanly
         val lowDiskDownloader = LocalModelDownloader(
             baseClient = OkHttpClient(),
             allowLoopbackHttpForTesting = true,
@@ -246,7 +299,7 @@ class LocalModelDownloaderAndStoreTest {
     }
 
     @Test
-    fun `datastore local model store persists verifies disk existence and updates backend`() = runTest {
+    fun `datastore local model store validates LITERTLM header enforces trust state and hides missing or stale records`() = runTest {
         val dsScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         try {
             val ds: DataStore<Preferences> = PreferenceDataStoreFactory.create(
@@ -255,33 +308,79 @@ class LocalModelDownloaderAndStoreTest {
             )
             val store = DataStoreLocalModelStore(ds, verifyFilesExistOnDisk = true)
 
-            val taskFile = File(tempFolder.root, "smollm.task").apply {
-                writeBytes(ByteArray(2048) { 1 })
+            val spec = CuratedLocalModels.QWEN3_0_6B_INT4
+            // Custom import with valid LITERTLM header
+            val customPayload = createLiteRtLmPayload(2048)
+            val customFile = File(tempFolder.root, "custom_qwen.litertlm").apply {
+                writeBytes(customPayload)
             }
-            val model = LocalInstalledModel(
-                id = "smollm-135m-instruct-q8",
-                displayName = "SmolLM 135M Instruct",
-                filename = "smollm.task",
-                filePath = taskFile.absolutePath,
-                sizeBytes = 2048L,
-                sha256 = "a".repeat(64),
-                contextLengthTokens = 1280,
-                estimatedRamMb = 579,
+            val customModel = LocalInstalledModel(
+                id = "custom-1",
+                displayName = "Custom Qwen",
+                filename = "custom_qwen.litertlm",
+                filePath = customFile.absolutePath,
+                sizeBytes = customPayload.size.toLong(),
+                sha256 = sha256(customPayload),
+                contextLengthTokens = 4096,
+                estimatedRamMb = 2123,
                 supportsGpu = false,
                 promptFormat = LocalPromptFormat.CHAT_ML,
-                sourceType = LocalModelSourceType.CURATED_DOWNLOAD,
-                licenseLabel = "Apache-2.0",
+                sourceType = LocalModelSourceType.CUSTOM_IMPORT,
+                licenseLabel = "Custom .litertlm (Unverified)",
                 installedAtEpochMs = 1234L,
+                trustState = LocalModelTrustState.VERIFIED_CATALOG, // must be forced to UNVERIFIED_CUSTOM_IMPORT on read
             )
 
-            store.upsertInstalledModel(model)
+            // Legacy .task ZIP entry must be filtered out on read
+            val legacyZipFile = File(tempFolder.root, "legacy.task").apply {
+                writeBytes(byteArrayOf('P'.code.toByte(), 'K'.code.toByte(), 3, 4, 5, 6, 7, 8, 9, 10))
+            }
+            val legacyModel = LocalInstalledModel(
+                id = "legacy-task",
+                displayName = "Legacy",
+                filename = "legacy.task",
+                filePath = legacyZipFile.absolutePath,
+                sizeBytes = legacyZipFile.length(),
+                sha256 = "b".repeat(64),
+                contextLengthTokens = 1280,
+                estimatedRamMb = 500,
+                supportsGpu = false,
+                promptFormat = LocalPromptFormat.CHAT_ML,
+                sourceType = LocalModelSourceType.CUSTOM_IMPORT,
+                installedAtEpochMs = 1L,
+            )
+
+            // Mismatched catalog size must be rejected
+            val badCatalogFile = File(tempFolder.root, spec.filename).apply {
+                writeBytes(createLiteRtLmPayload(1024))
+            }
+            val badCatalogModel = LocalInstalledModel(
+                id = spec.id,
+                displayName = spec.displayName,
+                filename = spec.filename,
+                filePath = badCatalogFile.absolutePath,
+                sizeBytes = 1024L,
+                sha256 = spec.sha256,
+                contextLengthTokens = spec.contextLengthTokens,
+                estimatedRamMb = spec.estimatedRamMb,
+                supportsGpu = true,
+                promptFormat = LocalPromptFormat.CHAT_ML,
+                sourceType = LocalModelSourceType.CURATED_DOWNLOAD,
+                installedAtEpochMs = 2L,
+            )
+
+            store.upsertInstalledModel(legacyModel)
+            store.upsertInstalledModel(badCatalogModel)
+            store.upsertInstalledModel(customModel)
             store.setRuntimeBackend(LocalRuntimeBackend.CPU)
 
-            assertEquals(listOf(model), store.installedModels.first())
+            val loaded = store.installedModels.first()
+            assertEquals(1, loaded.size)
+            assertEquals("custom-1", loaded.single().id)
+            assertEquals(LocalModelTrustState.UNVERIFIED_CUSTOM_IMPORT, loaded.single().trustState)
             assertEquals(LocalRuntimeBackend.CPU, store.runtimeBackend.first())
 
-            // Deleting underlying file hides phantom entry automatically
-            assertTrue(taskFile.delete())
+            assertTrue(customFile.delete())
             assertTrue(store.installedModels.first().isEmpty())
 
             store.clear()

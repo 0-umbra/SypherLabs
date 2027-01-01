@@ -174,6 +174,7 @@ private data class PersistedModelRecord(
     val cooldownUntilEpochMs: Long? = null,
     val dailyRemainingHint: Int? = null,
     val supportsTextOutput: Boolean? = null,
+    val localTrustState: String? = null,
 )
 
 class DataStoreConnectionProfileStore(
@@ -344,6 +345,7 @@ class DataStoreConnectionProfileStore(
                     cooldownUntilEpochMs = model.cooldownUntilEpochMs,
                     dailyRemainingHint = model.dailyRemainingHint,
                     supportsTextOutput = model.supportsTextOutput,
+                    localTrustState = model.localTrustState?.wireName,
                 )
             },
             presetId = presetId,
@@ -423,6 +425,11 @@ class DataStoreConnectionProfileStore(
                         cooldownUntilEpochMs = model.cooldownUntilEpochMs,
                         dailyRemainingHint = model.dailyRemainingHint,
                         supportsTextOutput = model.supportsTextOutput,
+                        localTrustState = model.localTrustState?.let { rawTrust ->
+                            labs.sypher.app.domain.model.LocalModelTrustState.entries.firstOrNull {
+                                it.wireName == rawTrust || it.name == rawTrust
+                            }
+                        },
                     )
                 },
                 presetId = presetId,
