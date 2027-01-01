@@ -9,6 +9,7 @@ const REDACTION_PATTERNS = [
   /AIza[0-9A-Za-z_-]{12,}/g,
   /nvapi-[A-Za-z0-9_-]{6,}/gi,
   /\b(?:sk|pk)_[A-Za-z0-9_-]{8,}/g,
+  /postgres(?:ql)?:\/\/[^/\s:@]+:[^/\s@]+@/gi,
   /(?:x-api-key|x-goog-api-key|cf-aig-authorization|authorization|api[-_]?key)\s*[:=]\s*[^\s,;]+/gi,
 ];
 
@@ -22,6 +23,17 @@ export function collectKnownSecrets(config) {
   if (config?.upstream?.openrouter?.apiKey) list.push(config.upstream.openrouter.apiKey);
   if (config?.upstream?.groq?.apiKey) list.push(config.upstream.groq.apiKey);
   if (config?.upstream?.cloudflare?.apiToken) list.push(config.upstream.cloudflare.apiToken);
+  if (typeof config?.databaseUrl === 'string' && config.databaseUrl.trim()) {
+    list.push(config.databaseUrl.trim());
+    try {
+      const parsedDb = new URL(config.databaseUrl.trim());
+      if (parsedDb.password) {
+        list.push(parsedDb.password, decodeURIComponent(parsedDb.password));
+      }
+    } catch {
+      // Ignore malformed URL during secret collection
+    }
+  }
   if (Array.isArray(config?._redactedExtraSecrets)) {
     list.push(...config._redactedExtraSecrets);
   }

@@ -737,6 +737,12 @@ internal class SypherWorkspaceCoordinator(
                             warnings = dto.warnings,
                         )
                     }
+                    dto.status == "error" && models.isEmpty() ->
+                        CloudCatalogState.Error(
+                            message = dto.warnings.firstOrNull()
+                                ?: "Configured upstream AI providers are currently unreachable. Please retry shortly.",
+                            isOffline = false,
+                        )
                     models.isEmpty() ->
                         CloudCatalogState.Empty(
                             reason = dto.warnings.firstOrNull()

@@ -23,6 +23,7 @@ import { handleHealth } from './routes/health.mjs';
 import { handleModels } from './routes/models.mjs';
 import { SlidingWindowRateLimiter } from './security/rateLimiter.mjs';
 import { collectKnownSecrets, sanitizeMessage } from './security/sanitize.mjs';
+import { ValidationError } from './security/validation.mjs';
 import { ProviderCatalogService } from './upstream/providerCatalog.mjs';
 import { SourceCooldownRegistry } from './upstream/sourceCooldownRegistry.mjs';
 
@@ -162,6 +163,9 @@ export async function createSypherCloudServer(config, { store: injectedStore } =
         },
       });
     } catch (err) {
+      if (!(err instanceof HttpError) && !(err instanceof ValidationError)) {
+        console.error('[sypher-cloud] Unhandled request error:', sanitizeFn(err?.message ?? 'unknown'));
+      }
       if (!res.headersSent) {
         return sendError(res, err, knownSecrets);
       }

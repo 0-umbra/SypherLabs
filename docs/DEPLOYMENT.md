@@ -9,12 +9,27 @@ This document describes how to deploy the **Sypher Cloud Gateway (`backend/`)** 
 | Area | Status | Notes |
 | --- | --- | --- |
 | Gateway code, DB migrations (`001`–`004`), CORS/HSTS/CSP, live `/health` + `/ready` DB ping, advisory migration locking, `FREE_ONLY` billing guard + cooldowns, quota reservations, and Android integration | **Implemented** | Complete in `backend/` and `app/`. |
-| SQLite unit, gateway, security, Phase 10 readiness, and mock multi-provider tests (`npm run migrate`, `npm test`, `npm run security-check`) | **CI-Tested / Local Pass** | Runs locally (`35/35` gateway/unit/routing/readiness + `9/9` security tests) and in `.github/workflows/backend-ci.yml`. |
+| SQLite unit, gateway, security, Phase 10/11 readiness, and mock multi-provider tests (`npm run migrate`, `npm test`, `npm run security-check`) | **CI-Tested / Local Pass** | Runs locally and in `.github/workflows/backend-ci.yml`. Uses mocked upstream servers and local SQLite; not a substitute for real provider checks. |
 | Live PostgreSQL migration + concurrency + `ping()` + multi-user isolation suite (`npm run test:postgres`) | **CI-Tested** | Runs in `.github/workflows/backend-ci.yml` against `postgres:16-alpine` (requires `DATABASE_URL` locally). |
-| Android unit tests, Robolectric UI tests, Lint, `apksigner` / `aapt2` metadata check, and debug APK build (`sypher-labs-v0.5.0-debug-apk`) | **CI-Tested** | Runs in `.github/workflows/android-ci.yml`. |
+| Android unit tests, Robolectric UI tests, Lint, `apksigner` / `aapt2` metadata check, and debug APK build (`sypher-labs-v0.5.0-debug-apk`) | **CI-Tested** | Runs in `.github/workflows/android-ci.yml`. Uses `MockWebServer` for cloud HTTP/SSE unit tests and real `litertlm` binary for local smoke/emulator tests. |
 | Public HTTPS cloud deployment (Render / Fly.io / Cloud Run) | **Blocked (External Prerequisites Missing)** | No Render API key, cloud deploy credentials, or provisioned production Postgres `DATABASE_URL` exist in this environment. |
 | Real AI provider verification (`OPENROUTER_API_KEY`, `GROQ_API_KEY`, `GEMINI_API_KEY`, `CLOUDFLARE_API_TOKEN`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`) | **Blocked (External Credentials Missing)** | `npm run test:live` reports `BLOCKED` per provider until real API keys and required free-tier confirmations are provided. |
+| Deployed HTTPS gateway E2E verification (`SYPHER_CLOUD_URL` + `npm run verify:deployed`) | **Blocked (External Prerequisites Missing)** | Exits cleanly as `BLOCKED` until a real deployed gateway `SYPHER_CLOUD_URL` with live keys is supplied. |
 | Authorized release APK signing & physical-device install verification | **Blocked (External Prerequisites Missing)** | No release signing keystore exists in the repository; CI never synthesizes a replacement signing key. |
+
+---
+
+## Verification Scope Taxonomy (Mock vs Local vs Live vs Deployed vs Device)
+
+Never treat simulated tests as live AI proof. Every check category verifies a distinct layer:
+
+| Test Layer | Command / Entrypoint | External Dependencies | What It Proves |
+| --- | --- | --- | --- |
+| **1. Mock / Unit Tests** | `cd backend && npm test && npm run security-check`<br>`./gradlew testDebugUnitTest lintDebug` | None (in-memory / `MockWebServer` / SQLite) | Auth, `FREE_ONLY` billing guard, quota transactions, non-cached discovery outage handling, Android reachability UI, and SSRF protections. |
+| **2. Local Integration Tests** | `cd backend && DATABASE_URL=... npm run test:postgres`<br>`bash scripts/ci-android-emulator-test.sh` | Local/CI Postgres 16 container or x86_64 Android emulator | SQL migrations `001`–`004`, `FOR UPDATE` concurrency, cross-user SQL isolation, and on-device LiteRT-LM runtime execution. |
+| **3. Live Provider Tests** | `cd backend && npm run test:live` | Operator-supplied real provider API keys & free-plan confirmations | Local SQLite gateway -> real upstream AI API discovery, Guest + Signed-In streaming, DB persistence, and cross-user isolation. |
+| **4. Production Deployment E2E Tests** | `cd backend && SYPHER_CLOUD_URL=https://... npm run verify:deployed` | Live HTTPS deployed gateway + Postgres + real provider keys | Live `/health` & `/ready`, discovery, `FREE_ONLY` guard, Guest stream, Signed-In persisted stream, cross-user `404`, and logout revocation against the deployed service. |
+| **5. Physical Android Device Tests** | Manual install of APK built with `SYPHER_CLOUD_BASE_URL` (or runtime URL override) | Real Android hardware + live deployed HTTPS gateway | Real network TLS, guest/registered streaming UX, offline/unreachable recovery (`Retry`), and independent local LiteRT-LM fallback. |
 
 ---
 
@@ -84,33 +99,58 @@ Security posture of `backend/Dockerfile`:
 
 ---
 
-## 4. Environment Variables Reference
+## 4. Environment Variables Reference (Names & Purpose)
 
-| Variable | Default / Required | Purpose |
+Keep all secret values out of source control and Android APK assets. Supply server secrets exclusively through Render / cloud runtime environment configuration.
+
+### 4.1 Required Backend Settings
+| Variable Name | Default / Production Requirement | Purpose |
 | --- | --- | --- |
-| `NODE_ENV` | `development` (`production` in cloud) | Production enforces `>=32`-char `SYPHER_ACCESS_TOKEN_SECRET` and emits `Strict-Transport-Security`. |
-| `DATABASE_URL` | Optional (`SQLITE_PATH` fallback) | PostgreSQL connection string (strongly recommended for deployed services). |
-| `SYPHER_PG_SSL_MODE` | `auto` | `auto`, `disable`, `require`, `verify-full`, or `no-verify`. |
-| `SYPHER_DATABASE_STATEMENT_TIMEOUT_MS` | `30000` | PostgreSQL per-statement timeout in ms. |
+| `NODE_ENV` | `production` in cloud | Enforces `>=32`-char `SYPHER_ACCESS_TOKEN_SECRET` and emits `Strict-Transport-Security`. |
+| `HOST` | `0.0.0.0` | Listen address (`0.0.0.0` required for Render/Docker). |
+| `PORT` | `8787` (platform-injected on Render) | HTTP port bound by Node server. |
 | `SYPHER_ACCESS_TOKEN_SECRET` | **Required in prod (`>=32` chars)** | HMAC-SHA256 signing key for short-lived access JWTs. |
-| `SYPHER_ABUSE_HMAC_SECRET` | Derived fallback | Dedicated HMAC-SHA256 secret for guest network signal hashing (never logs or stores raw IPs). |
-| `SYPHER_TRUST_PROXY` | `false` (`true` behind proxy) | Enables right-indexed `X-Forwarded-For` peer resolution (`SYPHER_TRUST_PROXY_HOPS`, default `1`). |
-| `SYPHER_CORS_ALLOWED_ORIGINS` | `""` (deny cross-origin) | Comma-separated exact browser origins permitted via CORS; native Android clients do not send `Origin`. |
-| `SYPHER_BILLING_MODE` | `FREE_ONLY` | `FREE_ONLY` enforces strict free-tier verification & blocks `OPENAI_API_KEY`/`ANTHROPIC_API_KEY`; `ALLOW_PAID` permits paid routes. |
-| `OPENROUTER_API_KEY`, `GROQ_API_KEY`, `GEMINI_API_KEY`, `CLOUDFLARE_*` | Optional (server-only) | Enables live upstream catalog discovery and streaming (`GROQ`, `GEMINI`, and `CLOUDFLARE` require explicit `*_CONFIRMED` + `*_FREE_MODELS` flags under `FREE_ONLY`; Cloudflare Workers AI uses `CLOUDFLARE_ACCOUNT_ID` + `CLOUDFLARE_API_TOKEN`, while `CLOUDFLARE_AI_GATEWAY_ID` is parsed/reserved and currently unused by direct Workers AI routing). |
-| `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` | Optional (server-only, blocked under `FREE_ONLY`) | Enables OpenAI/Anthropic shared-gateway routes only when `SYPHER_BILLING_MODE=ALLOW_PAID`. |
-| `SYPHER_FREE_FALLBACK_GROUPS` | `""` | Optional semicolon-separated cross-source fallback chains (`source::model|source::model`). |
-| `SYPHER_CLOUD_ALLOWED_MODELS` | `""` (all eligible models) | Optional comma-separated allowlist controlling exact exposed models and cost exposure. |
+| `SYPHER_ABUSE_HMAC_SECRET` | Recommended (`>=32` chars) | Dedicated HMAC-SHA256 secret for guest network signal hashing (raw IPs are never stored). |
+| `SYPHER_BILLING_MODE` | `FREE_ONLY` | Enforces strict free-tier verification & blocks paid `OPENAI_API_KEY`/`ANTHROPIC_API_KEY` routes. |
+| `SYPHER_TRUST_PROXY` | `true` behind Render/Cloud proxy | Enables right-indexed `X-Forwarded-For` peer resolution (`SYPHER_TRUST_PROXY_HOPS`). |
+| `SYPHER_TRUST_PROXY_HOPS` | `1` | Exact count of trusted reverse proxies appending to `X-Forwarded-For`. |
+| `SYPHER_CORS_ALLOWED_ORIGINS` | `""` (default-deny cross-origin) | Comma-separated exact HTTPS browser origins if web clients call the API; native Android sends no `Origin`. |
 
-### Free-Tier Provider & Billing Guard Matrix (`SYPHER_BILLING_MODE=FREE_ONLY`)
+### 4.2 PostgreSQL Settings
+| Variable Name | Default / Requirement | Purpose |
+| --- | --- | --- |
+| `DATABASE_URL` | **Required for durable prod** | Managed PostgreSQL connection URI (Render Postgres, Neon, or Supabase). Without it in production, SQLite is ephemeral across container restarts. |
+| `SYPHER_PG_SSL_MODE` | `auto` | `auto` (`rejectUnauthorized: true` on multi-label external hosts), `disable`, `require`, `verify-full`, or `no-verify`. |
+| `SYPHER_DATABASE_STATEMENT_TIMEOUT_MS` | `30000` | PostgreSQL per-statement timeout in milliseconds. |
+| `SQLITE_PATH` | `./data/sypher-cloud.sqlite` | Local SQLite database file path used only when `DATABASE_URL` is unset. |
 
-| Provider | Required Credentials & Flags | Free-Tier Safeguard | Default Free Mode |
-| --- | --- | --- | --- |
-| **OpenRouter** | `OPENROUTER_API_KEY` | Zero-price discovery (`prompt=0`, `completion=0`, `request=0`, exact `:free` or `openrouter/free`); non-free variants blocked (`403 BILLING_GUARD_BLOCKED`) | Enabled (`FREE_ONLY`) |
-| **Groq** | `GROQ_API_KEY`, `SYPHER_GROQ_FREE_PLAN_CONFIRMED=true`, `SYPHER_GROQ_FREE_MODELS=...` | Fails closed unless operator confirms free plan and sets exact model allowlist | Enabled (`FREE_ONLY`) |
-| **Google Gemini** | `GEMINI_API_KEY`, `SYPHER_GEMINI_BILLING_DISABLED_CONFIRMED=true`, `SYPHER_GEMINI_FREE_MODELS=...` | Fails closed unless operator confirms Cloud billing is disabled and sets exact free model allowlist | Enabled (`FREE_ONLY`) |
-| **Cloudflare Workers AI** | `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN`, `SYPHER_CLOUDFLARE_FREE_PLAN_CONFIRMED=true`, `SYPHER_CLOUDFLARE_OVERAGE_PROTECTED=true`, `SYPHER_CLOUDFLARE_FREE_MODELS=...` | Direct Workers AI routing (`CLOUDFLARE_AI_GATEWAY_ID` reserved/unused); requires free plan + overage protection confirmations and exact allowlist | Enabled (`FREE_ONLY`) |
-| **OpenAI / Anthropic** | `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` | Always blocked under `SYPHER_BILLING_MODE=FREE_ONLY` (`403 BILLING_GUARD_BLOCKED`); requires explicit `SYPHER_BILLING_MODE=ALLOW_PAID` | Blocked (`FREE_ONLY`) |
+### 4.3 Provider Settings & Operator Billing Verification
+> **Operator Safety Note**: Neither Groq, Google Gemini, nor Cloudflare API endpoints let the gateway remotely prove account-level billing caps or plan tiers. Before setting any `*_CONFIRMED` or `*_PROTECTED` flag to `true`, an authorized operator **must independently verify** the provider account's active free-tier terms, current model eligibility, and spend/overage safeguards in that provider's dashboard.
+
+| Provider | Required Variable Names | Operator Verification Needed Before Enabling |
+| --- | --- | --- |
+| **OpenRouter** (`FREE_ONLY`) | `OPENROUTER_API_KEY` | Confirm zero-credit / free tier behavior; gateway enforces zero prompt/completion/request price and exact `:free` or `openrouter/free` models. |
+| **Groq** (`FREE_ONLY`) | `GROQ_API_KEY`, `SYPHER_GROQ_FREE_PLAN_CONFIRMED`, `SYPHER_GROQ_FREE_MODELS` | Operator must confirm Free Plan status (no paid tier / card auto-upgrade) and specify exact allowed free model IDs. |
+| **Google Gemini** (`FREE_ONLY`) | `GEMINI_API_KEY`, `SYPHER_GEMINI_BILLING_DISABLED_CONFIRMED`, `SYPHER_GEMINI_FREE_MODELS` | Operator must confirm Cloud Billing is unlinked/disabled on the API project and specify exact free-tier model IDs. |
+| **Cloudflare Workers AI** (`FREE_ONLY`) | `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN`, `SYPHER_CLOUDFLARE_FREE_PLAN_CONFIRMED`, `SYPHER_CLOUDFLARE_OVERAGE_PROTECTED`, `SYPHER_CLOUDFLARE_FREE_MODELS` | Operator must confirm Workers Free plan, overage protection / zero paid usage exposure, and exact allowed `@cf/...` models. Note: direct Workers AI routing ignores `CLOUDFLARE_AI_GATEWAY_ID` (reserved). |
+| **OpenAI / Anthropic** (`ALLOW_PAID` only) | `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` | **Blocked whenever `SYPHER_BILLING_MODE=FREE_ONLY`.** Only usable if operator explicitly switches `SYPHER_BILLING_MODE=ALLOW_PAID` and configures dashboard spend caps. |
+
+### 4.4 Android Endpoint & Signing Configuration
+| Variable / Property Name | Scope | Purpose |
+| --- | --- | --- |
+| `SYPHER_CLOUD_BASE_URL` | Android Gradle build (`BuildConfig`) | Baked-in default HTTPS gateway URL (must use `https://` for release builds; optional — users can also set a self-hosted HTTPS URL in Account/Settings). |
+| `SYPHER_RELEASE_KEYSTORE_PATH`, `SYPHER_RELEASE_KEYSTORE_PASSWORD`, `SYPHER_RELEASE_KEY_ALIAS`, `SYPHER_RELEASE_KEY_PASSWORD` | Release signing only | Existing authorized release signing keystore inputs; CI never synthesizes replacement release keys. |
+
+### 4.5 Optional Settings
+| Variable Name | Default | Purpose |
+| --- | --- | --- |
+| `SYPHER_CLOUD_ALLOWED_MODELS` | `""` | Comma-separated global allowlist pinning exact exposed model IDs across all sources. |
+| `SYPHER_FREE_FALLBACK_GROUPS` | `""` | Semicolon-separated cross-source fallback chains (`source::model|source::model`). |
+| `SYPHER_OPENROUTER_ALLOW_FREE_ROUTER`, `SYPHER_OPENROUTER_PROBE_KEY_LIMITS`, `SYPHER_OPENROUTER_APP_URL`, `SYPHER_OPENROUTER_APP_TITLE` | `true`, `true`, `https://sypherlabs.local`, `Sypher Labs` | OpenRouter free-router toggle, `/key` remaining-requests probe, and attribution headers. |
+| `OPENROUTER_BASE_URL`, `GROQ_BASE_URL`, `GEMINI_BASE_URL`, `CLOUDFLARE_BASE_URL`, `CLOUDFLARE_AI_GATEWAY_ID` | Official vendor HTTPS URLs (`CLOUDFLARE_AI_GATEWAY_ID` unused/reserved) | Custom upstream API origin overrides (mainly for testing/proxies). |
+| `SYPHER_MODEL_CACHE_TTL_SECONDS`, `SYPHER_SOURCE_COOLDOWN_DEFAULT_SEC`, `SYPHER_TRANSIENT_COOLDOWN_SEC`, `SYPHER_BILLING_BLOCKED_COOLDOWN_SEC` | `60`, `60`, `15`, `86400` | Discovery TTL and monotonic cooldown windows. |
+| `SYPHER_ACCESS_TTL_SECONDS`, `SYPHER_USER_REFRESH_TTL_SECONDS`, `SYPHER_GUEST_REFRESH_TTL_SECONDS` | `900`, `2592000`, `604800` | Access JWT and session refresh token lifetimes. |
+| `SYPHER_GUEST_*`, `SYPHER_USER_*`, `SYPHER_AUTH_IP_RPM`, `SYPHER_INTERRUPTED_OUTPUT_BUFFER_TOKENS` | See Section 5 | Daily request/token quotas, per-minute rate limits, and token reservation sizing. |
 
 ---
 
@@ -129,17 +169,23 @@ All quotas are enforced server-side inside atomic database transactions (`daily_
 
 ## 6. Post-Deployment & Live AI Operator Verification Checklist
 
-Run these 8 verification checks against the deployed public gateway URL (`CLOUD_URL=https://your-gateway.example.com`) when live keys and hosting credentials are available:
+Run these 9 verification checks against the deployed public gateway URL (`CLOUD_URL=https://your-gateway.example.com`) when live keys and hosting credentials are available:
 
 1. **Health, readiness & DB connectivity (`/health`, `/ready`)**:
    ```bash
    curl -sSf "$CLOUD_URL/health" && curl -sSf "$CLOUD_URL/ready"
-   # Expect HTTP 200, "status": "ok", "billingMode": "FREE_ONLY", "database": { "ok": true }, and expected "configuredProviders"
+   # Expect HTTP 200, "status": "ok", "billingMode": "FREE_ONLY", "database": { "ok": true }, "inferenceReady": true
    ```
-2. **Model catalog honesty & transient error non-caching (`/v1/models`)**:
+2. **Automated deployed gateway E2E verification (`verify:deployed` — Checks A–G)**:
+   ```bash
+   cd backend
+   SYPHER_CLOUD_URL="$CLOUD_URL" npm run verify:deployed
+   ```
+   Verifies `/health`, `/ready`, live model discovery, guest auth + billing guards (`403`), guest streaming, disposable registered-user persistence/retrieval, cross-user isolation (`404`), and logout revocation (`401`). Exits cleanly as `BLOCKED` if `SYPHER_CLOUD_URL` is unset or has zero configured providers.
+3. **Model catalog honesty & transient error non-caching (`/v1/models`)**:
    - Confirm `/v1/models` returns only billing-eligible verified models (`billingTier: "free"` in `FREE_ONLY`) or `status: "no_upstream_providers_configured"` when unconfigured — never fabricated models.
    - Confirm transient upstream outages do not poison the catalog cache once the upstream recovers.
-3. **Real AI provider verification (bounded prompts, per configured provider)**:
+4. **Real AI provider verification (bounded prompts, per configured provider)**:
    ```bash
    cd backend
    OPENROUTER_API_KEY=... GROQ_API_KEY=... GEMINI_API_KEY=... \
@@ -147,15 +193,15 @@ Run these 8 verification checks against the deployed public gateway URL (`CLOUD_
    npm run test:live
    ```
    Each configured provider validates `/health`, `/ready`, `/v1/models`, live Guest SSE streaming (`delta`, `usage`, `done`, quota deduction), Signed-In persisted conversation streaming, and cross-user `404` isolation. Providers without keys or confirmations report `BLOCKED`.
-4. **Guest access & billing guard enforcement**:
+5. **Guest access & billing guard enforcement**:
    - Confirm `POST /v1/auth/guest` succeeds, guest chats work strictly on verified free routes, `POST /v1/conversations` returns `403 GUEST_NOT_ALLOWED`, and paid models (`gpt-4o`, `claude-*`, unconfirmed models) return `403 BILLING_GUARD_BLOCKED`.
-5. **Registered-user ownership & session revocation**:
+6. **Registered-user ownership & session revocation**:
    - Confirm Alice's saved conversation cannot be read, modified, or attached to chat streams by Bob (`404 CONVERSATION_NOT_FOUND`), and logout/expired tokens fail with `401`.
-6. **Concurrent multi-user isolation, quotas & RPM limits**:
+7. **Concurrent multi-user isolation, quotas & RPM limits**:
    - Confirm concurrent registered/guest SSE streams keep histories, `daily_usage_ledger` counters, `429 DAILY_*_QUOTA_EXCEEDED`, and sliding-window `429 RATE_LIMITED` + `Retry-After` strictly isolated per account/guest network.
-7. **Database persistence & crash recovery across server restart**:
+8. **Database persistence & crash recovery across server restart**:
    - Restart the gateway service (`Render` restart / container redeploy) and verify users, saved conversations, messages, cooldowns, and daily usage counters persist intact in PostgreSQL with zero orphaned `RESERVED` quota locks.
-8. **Android APK wiring, device verification & authorized release signing**:
+9. **Android APK wiring, device verification & authorized release signing**:
    - Inject `SYPHER_CLOUD_BASE_URL="$CLOUD_URL"` (`https://` enforced on release tasks; `vars.SYPHER_CLOUD_BASE_URL` supported cleanly in `.github/workflows/android-ci.yml`).
    - Test on a real Android device or emulator: unset URL shows clear setup explanation (no fake AI); valid URL connects, streams live replies, saves/syncs signed-in chats across restarts, and accurately surfaces `Offline` / `Unreachable` with `Retry` on network outages.
    - Provide the existing authorized release signing inputs via Gradle properties or environment variables (`SYPHER_RELEASE_KEYSTORE_PATH`, `SYPHER_RELEASE_KEYSTORE_PASSWORD`, `SYPHER_RELEASE_KEY_ALIAS`, `SYPHER_RELEASE_KEY_PASSWORD`) so `app/build.gradle.kts` signs cleanly without generating a replacement key:

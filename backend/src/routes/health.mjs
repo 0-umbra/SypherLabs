@@ -7,6 +7,22 @@ export async function handleHealth(req, res, { store, config, catalogService, co
   }
   const status = dbOk ? 200 : 503;
   const configuredProviders = catalogService.configuredProviderNames();
+  const sources = configuredProviders.map((sourceId) =>
+    cooldownRegistry
+      ? cooldownRegistry.getSourceSummary(sourceId)
+      : {
+          sourceId,
+          availabilityState: 'available',
+          cooldownUntilEpochMs: null,
+          cooldownReason: null,
+          dailyRemainingHint: null,
+        },
+  );
+  const inferenceReady =
+    dbOk &&
+    configuredProviders.length > 0 &&
+    sources.some((source) => source.availabilityState === 'available');
+
   return sendJson(res, status, {
     status: dbOk ? 'ok' : 'degraded',
     service: 'sypher-cloud-gateway',
@@ -16,19 +32,10 @@ export async function handleHealth(req, res, { store, config, catalogService, co
     database: {
       ok: dbOk,
     },
+    inferenceReady,
     trustProxy: config.trustProxy,
     configuredProviders,
-    sources: configuredProviders.map((sourceId) =>
-      cooldownRegistry
-        ? cooldownRegistry.getSourceSummary(sourceId)
-        : {
-            sourceId,
-            availabilityState: 'available',
-            cooldownUntilEpochMs: null,
-            cooldownReason: null,
-            dailyRemainingHint: null,
-          },
-    ),
+    sources,
     blockedSources: (config.billingStatus?.blockedSources ?? []).map((b) => ({
       sourceId: b.sourceId,
       reason: b.reason,

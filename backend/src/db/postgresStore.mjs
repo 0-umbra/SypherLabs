@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { sanitizeMessage } from '../security/sanitize.mjs';
 import { mapSourceCooldownRow, mergeSourceCooldownState } from '../upstream/sourceCooldownRegistry.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -82,7 +83,10 @@ export class PostgresStore {
       ...(ssl !== undefined ? { ssl } : {}),
     });
     this.pool.on('error', (err) => {
-      console.error('[sypher-cloud] PostgreSQL pool idle client error:', err?.code || err?.message || 'unknown');
+      console.error(
+        '[sypher-cloud] PostgreSQL pool idle client error:',
+        err?.code || sanitizeMessage(err?.message ?? 'unknown', []),
+      );
     });
     return this.pool;
   }

@@ -10,6 +10,11 @@ if (config.ephemeralSecret) {
     '[sypher-cloud] Using ephemeral development signing secret (set SYPHER_ACCESS_TOKEN_SECRET in production).',
   );
 }
+if (config.nodeEnv === 'production' && !config.databaseUrl) {
+  console.warn(
+    '[sypher-cloud] WARNING: NODE_ENV=production without DATABASE_URL uses local SQLite. Ephemeral container filesystems lose users, conversations, and quotas on restart.',
+  );
+}
 for (const warning of config.billingStatus?.warnings ?? []) {
   console.warn(`[sypher-cloud] Billing guard: ${warning}`);
 }
@@ -26,7 +31,11 @@ let shuttingDown = false;
 const shutdown = async () => {
   if (shuttingDown) return;
   shuttingDown = true;
-  await app.close();
+  try {
+    await app.close();
+  } catch (err) {
+    console.error('[sypher-cloud] Error during shutdown:', err?.code || err?.message || 'unknown');
+  }
   process.exit(0);
 };
 process.on('SIGINT', shutdown);
