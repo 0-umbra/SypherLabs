@@ -275,8 +275,16 @@ class LocalInferenceGateway(
         }
 
         failure?.let { return GatewayChatResponse.Failed(it) }
+        val finalContent = completedText ?: text.toString()
+        if (finalContent.isBlank()) {
+            return GatewayChatResponse.Failed(
+                GatewayFailure.MalformedResponse(
+                    "On-device model completed without returning any response text.",
+                ),
+            )
+        }
         return GatewayChatResponse.Completed(
-            content = completedText ?: text.toString(),
+            content = finalContent,
             finishReason = "stop",
             usage = latestUsage,
         )

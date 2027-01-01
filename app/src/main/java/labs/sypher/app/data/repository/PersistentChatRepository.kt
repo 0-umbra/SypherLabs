@@ -565,23 +565,44 @@ class PersistentChatRepository(
                             } else {
                                 selection.model.billingTier
                             }
-                            val completed = ChatMessage(
-                                id = assistantId,
-                                role = ChatRole.ASSISTANT,
-                                content = finalContent,
-                                status = ChatMessageStatus.COMPLETED,
-                                statusLabel = "$modelId · Completed",
-                                timestampEpochMs = clock(),
-                                modelId = modelId,
-                                connectionId = connection.id,
-                                inputTokens = latestUsage?.inputTokens,
-                                outputTokens = latestUsage?.outputTokens,
-                                totalTokens = latestUsage?.resolvedTotalTokens,
-                                sourceId = event.sourceId ?: selection.model.sourceId,
-                                billingTier = resolvedBillingTier,
-                                upstreamModelId = event.upstreamModelId ?: selection.model.upstreamModelId,
-                                fallbackUsed = event.fallbackUsed,
-                            )
+                            val completed = if (finalContent.isBlank()) {
+                                ChatMessage(
+                                    id = assistantId,
+                                    role = ChatRole.ERROR,
+                                    content = "Model completed without returning any response text.",
+                                    status = ChatMessageStatus.FAILED,
+                                    statusLabel = "$modelId · Empty Response",
+                                    timestampEpochMs = clock(),
+                                    modelId = modelId,
+                                    connectionId = connection.id,
+                                    retryable = true,
+                                    inputTokens = latestUsage?.inputTokens,
+                                    outputTokens = latestUsage?.outputTokens,
+                                    totalTokens = latestUsage?.resolvedTotalTokens,
+                                    sourceId = event.sourceId ?: selection.model.sourceId,
+                                    billingTier = resolvedBillingTier,
+                                    upstreamModelId = event.upstreamModelId ?: selection.model.upstreamModelId,
+                                    fallbackUsed = event.fallbackUsed,
+                                )
+                            } else {
+                                ChatMessage(
+                                    id = assistantId,
+                                    role = ChatRole.ASSISTANT,
+                                    content = finalContent,
+                                    status = ChatMessageStatus.COMPLETED,
+                                    statusLabel = "$modelId · Completed",
+                                    timestampEpochMs = clock(),
+                                    modelId = modelId,
+                                    connectionId = connection.id,
+                                    inputTokens = latestUsage?.inputTokens,
+                                    outputTokens = latestUsage?.outputTokens,
+                                    totalTokens = latestUsage?.resolvedTotalTokens,
+                                    sourceId = event.sourceId ?: selection.model.sourceId,
+                                    billingTier = resolvedBillingTier,
+                                    upstreamModelId = event.upstreamModelId ?: selection.model.upstreamModelId,
+                                    fallbackUsed = event.fallbackUsed,
+                                )
+                            }
                             streamingDraft.value = null
                             withContext(NonCancellable) {
                                 historyStore.append(completed)

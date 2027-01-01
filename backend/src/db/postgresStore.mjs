@@ -650,6 +650,7 @@ export class PostgresStore {
              model_id, provider_id, source_id, billing_tier, error_detail, retryable, input_tokens, output_tokens, total_tokens, created_at
            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
            ON CONFLICT(conversation_id, client_message_id) DO UPDATE SET
+             role = EXCLUDED.role,
              content = EXCLUDED.content,
              status = EXCLUDED.status,
              status_label = EXCLUDED.status_label,

@@ -83,6 +83,20 @@ export async function startMockUpstreamServer() {
         );
         return;
       }
+      if (behavior.emptyStreamDone) {
+        res.writeHead(200, {
+          'Content-Type': 'text/event-stream',
+          ...(behavior.headers ?? {}),
+        });
+        res.write(
+          `data: ${JSON.stringify({
+            choices: [{ delta: {}, finish_reason: 'stop' }],
+          })}\n\n`,
+        );
+        res.write('data: [DONE]\n\n');
+        res.end();
+        return;
+      }
       if (behavior.sseErrorBeforeDelta) {
         res.writeHead(200, {
           'Content-Type': 'text/event-stream',

@@ -629,6 +629,10 @@ internal class SypherWorkspaceCoordinator(
         authNoticeState.value = null
     }
 
+    override fun dismissConversationError() {
+        conversationErrorMutable.value = null
+    }
+
     override suspend fun setCloudEndpointOverride(rawUrl: String?): Result<Unit> {
         val trimmed = rawUrl?.trim()?.trimEnd('/').orEmpty()
         if (trimmed.isEmpty()) {
@@ -1138,6 +1142,10 @@ internal class SypherWorkspaceCoordinator(
 
             if (signedInUserId != null) {
                 signedInMessagesMutable.value = trimmedHistory
+                val convId = activeConversationIdMutable.value
+                if (convId != null) {
+                    accountCacheStore.saveConversationMessages(signedInUserId, convId, trimmedHistory)
+                }
             } else {
                 guestMessagesMutable.value = trimmedHistory
             }
@@ -1154,6 +1162,7 @@ internal class SypherWorkspaceCoordinator(
                 conversationId = if (signedInUserId != null) activeConversationIdMutable.value else null,
                 signedInUserIdAtStart = signedInUserId,
                 systemDirective = null,
+                assistantMessageIdOverride = last.id,
             )
         }
     }
@@ -1200,8 +1209,9 @@ internal class SypherWorkspaceCoordinator(
         conversationId: String?,
         signedInUserIdAtStart: String?,
         systemDirective: String?,
+        assistantMessageIdOverride: String? = null,
     ): ChatDispatchResult.Started {
-        val assistantId = UUID.randomUUID().toString()
+        val assistantId = assistantMessageIdOverride ?: UUID.randomUUID().toString()
         val wireMessages = buildWireMessages(conversationHistory)
 
         cloudStreamingFlagMutable.value = true
@@ -1303,32 +1313,57 @@ internal class SypherWorkspaceCoordinator(
                                     } else {
                                         initialBillingTier
                                     }
-                                    val completedLabel = if (ev.fallbackUsed) {
-                                        "$resolvedModelId · Completed (fallback)"
+                                    val finalText = buffer.toString()
+                                    val completed = if (finalText.isBlank()) {
+                                        ChatMessage(
+                                            id = assistantId,
+                                            role = ChatRole.ERROR,
+                                            content = "Sypher Cloud completed without returning any response text.",
+                                            status = ChatMessageStatus.FAILED,
+                                            statusLabel = "$resolvedModelId · Empty Response",
+                                            timestampEpochMs = clock(),
+                                            modelId = resolvedModelId,
+                                            connectionId = ModelDescriptor.SYPHER_CLOUD_CONNECTION_ID,
+                                            retryable = true,
+                                            inputTokens = latestUsage?.inputTokens,
+                                            outputTokens = latestUsage?.outputTokens,
+                                            totalTokens = latestUsage?.resolvedTotalTokens,
+                                            sourceId = ev.sourceId ?: initialSourceId,
+                                            billingTier = finalBillingTier,
+                                            upstreamModelId = ev.upstreamModelId ?: initialUpstreamModelId,
+                                            fallbackUsed = ev.fallbackUsed,
+                                        )
                                     } else {
-                                        "$resolvedModelId · Completed"
+                                        val completedLabel = if (ev.fallbackUsed) {
+                                            "$resolvedModelId · Completed (fallback)"
+                                        } else {
+                                            "$resolvedModelId · Completed"
+                                        }
+                                        ChatMessage(
+                                            id = assistantId,
+                                            role = ChatRole.ASSISTANT,
+                                            content = finalText,
+                                            status = ChatMessageStatus.COMPLETED,
+                                            statusLabel = completedLabel,
+                                            timestampEpochMs = clock(),
+                                            modelId = resolvedModelId,
+                                            connectionId = ModelDescriptor.SYPHER_CLOUD_CONNECTION_ID,
+                                            inputTokens = latestUsage?.inputTokens,
+                                            outputTokens = latestUsage?.outputTokens,
+                                            totalTokens = latestUsage?.resolvedTotalTokens,
+                                            sourceId = ev.sourceId ?: initialSourceId,
+                                            billingTier = finalBillingTier,
+                                            upstreamModelId = ev.upstreamModelId ?: initialUpstreamModelId,
+                                            fallbackUsed = ev.fallbackUsed,
+                                        )
                                     }
-                                    val completed = ChatMessage(
-                                        id = assistantId,
-                                        role = ChatRole.ASSISTANT,
-                                        content = buffer.toString(),
-                                        status = ChatMessageStatus.COMPLETED,
-                                        statusLabel = completedLabel,
-                                        timestampEpochMs = clock(),
-                                        modelId = resolvedModelId,
-                                        connectionId = ModelDescriptor.SYPHER_CLOUD_CONNECTION_ID,
-                                        inputTokens = latestUsage?.inputTokens,
-                                        outputTokens = latestUsage?.outputTokens,
-                                        totalTokens = latestUsage?.resolvedTotalTokens,
-                                        sourceId = ev.sourceId ?: initialSourceId,
-                                        billingTier = finalBillingTier,
-                                        upstreamModelId = ev.upstreamModelId ?: initialUpstreamModelId,
-                                        fallbackUsed = ev.fallbackUsed,
-                                    )
                                     finalized = true
                                     finalizeStreamMessage(signedInUserIdAtStart, conversationId, completed)
                                 }
                                 is GatewayStreamEvent.Failed -> {
+                                    if (ev.failure is GatewayFailure.RateLimited) {
+                                        scope.launch { refreshSessionQuota() }
+                                    }
                                     val partial = buffer.toString()
                                     val failed = ChatMessage(
                                         id = assistantId,
@@ -1432,7 +1467,7 @@ internal class SypherWorkspaceCoordinator(
                     if (baseUrl != null) {
                         val userMsg = updated.dropLast(1).lastOrNull { it.role == ChatRole.USER }
                         val syncBatch = listOfNotNull(userMsg, finalMsg)
-                        withAuthorizedCall(baseUrl) { token ->
+                        val upsertOutcome = withAuthorizedCall(baseUrl) { token ->
                             apiClient.upsertConversationMessages(
                                 baseUrl = baseUrl,
                                 accessToken = token,
@@ -1441,9 +1476,18 @@ internal class SypherWorkspaceCoordinator(
                                 messages = syncBatch,
                             )
                         }
-                        loadConversationsForUser(signedInUserIdAtStart)
+                        when (upsertOutcome) {
+                            is CloudApiOutcome.Success -> loadConversationsForUser(signedInUserIdAtStart)
+                            is CloudApiOutcome.Error -> if (!upsertOutcome.isAuthFailure) {
+                                conversationErrorMutable.value =
+                                    "Saved on device, but cloud sync failed: ${upsertOutcome.message}"
+                            }
+                        }
                     }
                 }
+            } else if (currentSignedInId == null && finalMsg.role == ChatRole.ERROR) {
+                // Signed-in session expired mid-stream and cleared private history; surface only the non-private error.
+                guestMessagesMutable.value = guestMessagesMutable.value + finalMsg
             }
         } else {
             if (currentSignedInId == null) {
@@ -1583,6 +1627,7 @@ internal class SypherWorkspaceCoordinator(
                 )
                 dto.quota?.toDomain()?.let { quotaState.value = it }
                 if (saved) {
+                    authNoticeState.value = null
                     CloudApiOutcome.Success(dto.accessToken)
                 } else {
                     CloudApiOutcome.Error(
@@ -1608,6 +1653,9 @@ internal class SypherWorkspaceCoordinator(
             val refreshed = forceRefreshSession(baseUrl)
             if (refreshed is CloudApiOutcome.Success) {
                 return call(refreshed.data)
+            }
+            if (refreshed is CloudApiOutcome.Error && refreshed.isAuthFailure) {
+                return refreshed
             }
         }
         return first

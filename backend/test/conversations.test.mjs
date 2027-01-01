@@ -241,6 +241,49 @@ test('SQLite file persistence survives server restart cleanly', async () => {
     assert.equal(msgs.status, 200);
     assert.equal(msgs.json.messages.length, 1);
     assert.equal(msgs.json.messages[0].content, 'Survive restart');
+
+    // Verify upsertMessages updates role on conflict when retrying an error turn in-place
+    const upsertFailed = await apiJson(srv.baseUrl, `/v1/conversations/${convId}/messages`, {
+      method: 'POST',
+      token: login.json.accessToken,
+      body: {
+        messages: [
+          {
+            id: 'a-retry-1',
+            role: 'error',
+            content: 'Upstream temporary failure.',
+            status: 'FAILED',
+            statusLabel: 'model · Retry',
+            retryable: true,
+            timestampEpochMs: 1_700_200_000_010,
+          },
+        ],
+      },
+    });
+    assert.equal(upsertFailed.status, 200);
+
+    const upsertRetried = await apiJson(srv.baseUrl, `/v1/conversations/${convId}/messages`, {
+      method: 'POST',
+      token: login.json.accessToken,
+      body: {
+        messages: [
+          {
+            id: 'a-retry-1',
+            role: 'assistant',
+            content: 'Recovered response after retry.',
+            status: 'COMPLETED',
+            statusLabel: 'model · Completed',
+            retryable: false,
+            timestampEpochMs: 1_700_200_000_020,
+          },
+        ],
+      },
+    });
+    assert.equal(upsertRetried.status, 200);
+    const retriedMsg = upsertRetried.json.messages.find((m) => m.id === 'a-retry-1');
+    assert.equal(retriedMsg.role, 'assistant');
+    assert.equal(retriedMsg.status, 'COMPLETED');
+    assert.equal(retriedMsg.content, 'Recovered response after retry.');
   } finally {
     await srv.close();
     fs.rmSync(dir, { recursive: true, force: true });

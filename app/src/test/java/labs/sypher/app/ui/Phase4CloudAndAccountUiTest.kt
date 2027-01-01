@@ -481,4 +481,81 @@ class Phase4CloudAndAccountUiTest {
 
         composeRule.onNodeWithText("3/20 requests · 450/40000 tokens · 6 req/min").assertIsDisplayed()
     }
+
+    @Test
+    fun chatScreen_andAccountDialog_renderSessionExpiryAndSyncFailureBanners() {
+        var dismissedNotice = false
+        var openedAccount = false
+        var dismissedSync = false
+
+        composeRule.setContent {
+            SypherTheme {
+                ChatScreen(
+                    uiState = ChatUiState(
+                        activeSelection = ActiveChatSelection.CloudReady(
+                            model = cloudModel,
+                            modeLabel = "Guest · Temporary",
+                        ),
+                        cloudAuthState = CloudAuthState.Guest(
+                            statusNotice = "Your signed-in session expired. Please sign in again.",
+                        ),
+                        cloudModels = listOf(cloudModel),
+                        conversationError = "Saved on device, but cloud sync failed: Network timeout",
+                    ),
+                    onComposerTextChange = {},
+                    onApplyStarter = {},
+                    onSendPrompt = {},
+                    onCancelResponse = {},
+                    onRetryLastTurn = {},
+                    onClearSession = {},
+                    onOpenModelPicker = {},
+                    onDismissModelPicker = {},
+                    onSelectConnectionAndModel = { _, _ -> },
+                    onNavigateToConnections = {},
+                    onOpenAccountAccess = { openedAccount = true },
+                    onDismissAuthNotice = { dismissedNotice = true },
+                    onDismissConversationError = { dismissedSync = true },
+                )
+            }
+        }
+
+        composeRule.onNodeWithText("Sypher Cloud Session Notice").assertIsDisplayed()
+        composeRule.onNodeWithText("Your signed-in session expired. Please sign in again.").assertIsDisplayed()
+        composeRule.onNodeWithText("Cloud Sync Notice").assertIsDisplayed()
+        composeRule.onNodeWithText("Saved on device, but cloud sync failed: Network timeout").assertIsDisplayed()
+
+        composeRule.onNodeWithText("Sign In").performClick()
+        assertTrue(dismissedNotice)
+        assertTrue(openedAccount)
+
+        composeRule.onNodeWithText("Dismiss").performClick()
+        assertTrue(dismissedSync)
+    }
+
+    @Test
+    fun accountAccessDialog_displaysStatusNoticeWhenPresent() {
+        composeRule.setContent {
+            SypherTheme {
+                AccountAccessDialog(
+                    authState = CloudAuthState.Guest(
+                        statusNotice = "Your signed-in session expired. Please sign in again.",
+                    ),
+                    endpointInfo = CloudEndpointInfo(
+                        effectiveUrl = "https://cloud.sypherlabs.example",
+                        buildConfiguredUrl = "https://cloud.sypherlabs.example",
+                        isConfigured = true,
+                    ),
+                    onContinueAsGuest = {},
+                    onSignIn = { _, _ -> CloudAuthResult.Success },
+                    onRegister = { _, _ -> CloudAuthResult.Success },
+                    onSignOut = {},
+                    onSaveCloudEndpoint = { Result.success(Unit) },
+                    onDismiss = {},
+                )
+            }
+        }
+
+        composeRule.onNodeWithText("Session Notice").assertIsDisplayed()
+        composeRule.onNodeWithText("Your signed-in session expired. Please sign in again.").assertIsDisplayed()
+    }
 }

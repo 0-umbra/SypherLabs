@@ -131,6 +131,21 @@ fun AccountAccessDialog(
                     )
                 }
 
+                authState.statusNotice?.let { notice ->
+                    SypherInsetPanel {
+                        Text(
+                            text = "Session Notice",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = tokens.primaryText,
+                        )
+                        Text(
+                            text = notice,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = tokens.secondaryText,
+                        )
+                    }
+                }
+
                 when (authState) {
                     is CloudAuthState.SignedIn -> {
                         Text(

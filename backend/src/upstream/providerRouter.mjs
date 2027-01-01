@@ -329,6 +329,7 @@ async function streamAnthropicChat({ cfg, modelId, messages, systemDirective, co
   let outputTokens = null;
   let finishReason = null;
   let readyNotified = false;
+  let emittedText = false;
 
   const ensureReady = () => {
     if (!readyNotified) {
@@ -369,6 +370,7 @@ async function streamAnthropicChat({ cfg, modelId, messages, systemDirective, co
         const text = parsed?.delta?.text;
         if (typeof text === 'string' && text.length > 0) {
           ensureReady();
+          emittedText = true;
           onDelta(text);
         }
       } else if (type === 'message_delta') {
@@ -391,6 +393,13 @@ async function streamAnthropicChat({ cfg, modelId, messages, systemDirective, co
       throw new UpstreamGatewayError(streamCtx.getTimedOutType(), 'Upstream stream timed out.', {
         retryable: true,
       });
+    }
+    if (!emittedText) {
+      throw new UpstreamGatewayError(
+        'UPSTREAM_EMPTY_RESPONSE',
+        'Upstream provider completed without returning any assistant text.',
+        { status: 502, retryable: true, headers: streamCtx.response.headers },
+      );
     }
 
     ensureReady();
@@ -457,6 +466,7 @@ async function streamGeminiChat({ cfg, modelId, messages, systemDirective, confi
   let usage = null;
   let finishReason = null;
   let readyNotified = false;
+  let emittedText = false;
 
   const ensureReady = () => {
     if (!readyNotified) {
@@ -507,6 +517,7 @@ async function streamGeminiChat({ cfg, modelId, messages, systemDirective, confi
         for (const part of parts) {
           if (typeof part?.text === 'string' && part.text.length > 0) {
             ensureReady();
+            emittedText = true;
             onDelta(part.text);
           }
         }
@@ -530,6 +541,13 @@ async function streamGeminiChat({ cfg, modelId, messages, systemDirective, confi
       throw new UpstreamGatewayError(streamCtx.getTimedOutType(), 'Upstream stream timed out.', {
         retryable: true,
       });
+    }
+    if (!emittedText) {
+      throw new UpstreamGatewayError(
+        'UPSTREAM_EMPTY_RESPONSE',
+        'Upstream provider completed without returning any assistant text.',
+        { status: 502, retryable: true, headers: streamCtx.response.headers },
+      );
     }
 
     ensureReady();
@@ -583,6 +601,7 @@ async function streamOpenAiCompatibleChat({
   let usage = null;
   let finishReason = null;
   let readyNotified = false;
+  let emittedText = false;
 
   const ensureReady = () => {
     if (!readyNotified) {
@@ -636,6 +655,7 @@ async function streamOpenAiCompatibleChat({
       const deltaText = choice?.delta?.content;
       if (typeof deltaText === 'string' && deltaText.length > 0) {
         ensureReady();
+        emittedText = true;
         onDelta(deltaText);
       }
 
@@ -658,6 +678,13 @@ async function streamOpenAiCompatibleChat({
       throw new UpstreamGatewayError(streamCtx.getTimedOutType(), 'Upstream stream timed out.', {
         retryable: true,
       });
+    }
+    if (!emittedText) {
+      throw new UpstreamGatewayError(
+        'UPSTREAM_EMPTY_RESPONSE',
+        'Upstream provider completed without returning any assistant text.',
+        { status: 502, retryable: true, headers: streamCtx.response.headers },
+      );
     }
 
     ensureReady();
