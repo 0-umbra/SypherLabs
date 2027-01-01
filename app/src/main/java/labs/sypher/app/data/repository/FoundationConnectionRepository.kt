@@ -21,13 +21,20 @@ import labs.sypher.app.domain.gateway.EndpointValidationResult
 import labs.sypher.app.domain.gateway.EndpointValidator
 import labs.sypher.app.domain.gateway.ProviderGatewayRegistry
 import labs.sypher.app.domain.model.AuthScheme
+import labs.sypher.app.domain.model.AvailabilityState
+import labs.sypher.app.domain.model.BillingConfidence
+import labs.sypher.app.domain.model.BillingMode
+import labs.sypher.app.domain.model.BillingTier
 import labs.sypher.app.domain.model.ConnectionStatus
 import labs.sypher.app.domain.model.CredentialStorageState
 import labs.sypher.app.domain.model.DiscoveryCategory
+import labs.sypher.app.domain.model.FreeProviderPresets
 import labs.sypher.app.domain.model.GatewayFailure
 import labs.sypher.app.domain.model.GatewayProbeResult
 import labs.sypher.app.domain.model.LastProbeInfo
 import labs.sypher.app.domain.model.ModelDescriptor
+import labs.sypher.app.domain.model.OAuthConnectionMetadata
+import labs.sypher.app.domain.model.OAuthExpiryState
 import labs.sypher.app.domain.model.ProviderConnectionDraft
 import labs.sypher.app.domain.model.ProviderConnectionProfile
 import labs.sypher.app.domain.model.ProviderKind
@@ -101,6 +108,21 @@ class InMemoryConnectionProfileStore : ConnectionProfileStore {
 }
 
 @Serializable
+private data class PersistedOAuthMetadataRecord(
+    val providerId: String,
+    val clientId: String? = null,
+    val accountSubject: String? = null,
+    val accountLabel: String? = null,
+    val grantedScope: String? = null,
+    val issuedAtEpochMs: Long? = null,
+    val expiresAtEpochMs: Long? = null,
+    val supportsRefresh: Boolean = false,
+    val expiryState: String? = null,
+    val questPollenOnly: Boolean? = null,
+    val pollenBudget: Double? = null,
+)
+
+@Serializable
 private data class PersistedConnectionRecord(
     val id: String,
     val displayName: String,
@@ -115,6 +137,12 @@ private data class PersistedConnectionRecord(
     val createdAtEpochMs: Long,
     val lastProbeInfo: PersistedLastProbeRecord? = null,
     val discoveredModels: List<PersistedModelRecord> = emptyList(),
+    val presetId: String? = null,
+    val billingMode: String? = null,
+    val billingTier: String? = null,
+    val billingConfidence: String? = null,
+    val availabilityState: String? = null,
+    val oauthMetadata: PersistedOAuthMetadataRecord? = null,
 )
 
 @Serializable
@@ -137,6 +165,15 @@ private data class PersistedModelRecord(
     val contextWindowTokens: Int? = null,
     val supportsStreaming: Boolean = true,
     val supportsTools: Boolean = false,
+    val sourceId: String? = null,
+    val upstreamModelId: String? = null,
+    val billingTier: String? = null,
+    val billingConfidence: String? = null,
+    val billingAssertionNote: String? = null,
+    val availabilityState: String? = null,
+    val cooldownUntilEpochMs: Long? = null,
+    val dailyRemainingHint: Int? = null,
+    val supportsTextOutput: Boolean? = null,
 )
 
 class DataStoreConnectionProfileStore(
@@ -302,6 +339,35 @@ class DataStoreConnectionProfileStore(
                     contextWindowTokens = model.contextWindowTokens,
                     supportsStreaming = model.supportsStreaming,
                     supportsTools = model.supportsTools,
+                    sourceId = model.sourceId,
+                    upstreamModelId = model.upstreamModelId,
+                    billingTier = model.billingTier.name,
+                    billingConfidence = model.billingConfidence.name,
+                    billingAssertionNote = model.billingAssertionNote,
+                    availabilityState = model.availabilityState.name,
+                    cooldownUntilEpochMs = model.cooldownUntilEpochMs,
+                    dailyRemainingHint = model.dailyRemainingHint,
+                    supportsTextOutput = model.supportsTextOutput,
+                )
+            },
+            presetId = presetId,
+            billingMode = billingMode.name,
+            billingTier = billingTier.name,
+            billingConfidence = billingConfidence.name,
+            availabilityState = availabilityState.name,
+            oauthMetadata = oauthMetadata?.let {
+                PersistedOAuthMetadataRecord(
+                    providerId = it.providerId,
+                    clientId = it.clientId,
+                    accountSubject = it.subject,
+                    accountLabel = it.username,
+                    grantedScope = it.grantedScope,
+                    issuedAtEpochMs = it.issuedAtEpochMs,
+                    expiresAtEpochMs = it.expiresAtEpochMs,
+                    supportsRefresh = it.supportsRefresh,
+                    expiryState = it.effectiveExpiryState().name,
+                    questPollenOnly = it.questPollenOnly,
+                    pollenBudget = it.pollenBudget,
                 )
             },
         )
@@ -352,6 +418,48 @@ class DataStoreConnectionProfileStore(
                         contextWindowTokens = model.contextWindowTokens,
                         supportsStreaming = model.supportsStreaming,
                         supportsTools = model.supportsTools,
+                        sourceId = model.sourceId,
+                        upstreamModelId = model.upstreamModelId,
+                        billingTier = BillingTier.fromWire(model.billingTier),
+                        billingConfidence = BillingConfidence.fromWire(model.billingConfidence),
+                        billingAssertionNote = model.billingAssertionNote,
+                        availabilityState = AvailabilityState.fromWire(model.availabilityState),
+                        cooldownUntilEpochMs = model.cooldownUntilEpochMs,
+                        dailyRemainingHint = model.dailyRemainingHint,
+                        supportsTextOutput = model.supportsTextOutput,
+                    )
+                },
+                presetId = presetId,
+                billingMode = BillingMode.fromWire(billingMode),
+                billingTier = BillingTier.fromWire(billingTier),
+                billingConfidence = BillingConfidence.fromWire(billingConfidence),
+                availabilityState = AvailabilityState.fromWire(availabilityState),
+                oauthMetadata = oauthMetadata?.let {
+                    val parsedExpiryState = when (it.expiryState?.trim()?.uppercase()) {
+                        null -> if (it.expiresAtEpochMs != null) {
+                            OAuthExpiryState.KNOWN
+                        } else {
+                            OAuthExpiryState.UNKNOWN
+                        }
+                        "KNOWN" -> if (it.expiresAtEpochMs != null) {
+                            OAuthExpiryState.KNOWN
+                        } else {
+                            OAuthExpiryState.UNKNOWN
+                        }
+                        else -> OAuthExpiryState.UNKNOWN
+                    }
+                    OAuthConnectionMetadata(
+                        providerId = it.providerId,
+                        clientId = it.clientId,
+                        subject = it.accountSubject,
+                        username = it.accountLabel,
+                        grantedScope = it.grantedScope,
+                        issuedAtEpochMs = it.issuedAtEpochMs,
+                        expiresAtEpochMs = it.expiresAtEpochMs,
+                        supportsRefresh = it.supportsRefresh,
+                        expiryState = parsedExpiryState,
+                        questPollenOnly = it.questPollenOnly,
+                        pollenBudget = it.pollenBudget,
                     )
                 },
             )
@@ -442,11 +550,40 @@ class FoundationConnectionRepository(
                 }
             }
 
+            val preset = FreeProviderPresets.findById(draft.presetId)
+            val resolvedPresetId = preset?.id?.wireId ?: draft.presetId?.trim()?.takeIf { it.isNotEmpty() }
+            val resolvedBillingMode = when {
+                draft.billingMode != BillingMode.UNKNOWN -> draft.billingMode
+                preset != null -> preset.billingMode
+                existing != null -> existing.billingMode
+                else -> BillingMode.UNKNOWN
+            }
+            val resolvedBillingTier = when {
+                draft.billingTier != BillingTier.UNKNOWN -> draft.billingTier
+                preset != null -> preset.billingTier
+                existing != null -> existing.billingTier
+                else -> BillingTier.UNKNOWN
+            }
+            val resolvedBillingConfidence = when {
+                draft.billingConfidence != BillingConfidence.UNKNOWN -> draft.billingConfidence
+                preset != null -> preset.billingConfidence
+                existing != null -> existing.billingConfidence
+                else -> BillingConfidence.UNKNOWN
+            }
+            val resolvedOauthMetadata = when {
+                effectiveAuth != AuthScheme.OAUTH_PKCE_KEYSTORE -> null
+                draft.oauthMetadata != null -> draft.oauthMetadata
+                else -> existing?.oauthMetadata
+            }
+
             val endpointConfigChanged = existing == null ||
                 existing.kind != draft.kind ||
                 existing.baseUrl != valid.normalizedBaseUrl ||
                 existing.authScheme != effectiveAuth ||
                 existing.customHeaderName != valid.normalizedCustomHeaderName ||
+                existing.presetId != resolvedPresetId ||
+                existing.billingMode != resolvedBillingMode ||
+                existing.oauthMetadata != resolvedOauthMetadata ||
                 hasNonBlankKeyInput ||
                 clearStoredCredential
 
@@ -454,6 +591,12 @@ class FoundationConnectionRepository(
                 draft.kind == ProviderKind.LOCAL_INFERENCE -> ConnectionStatus.GATEWAY_PENDING
                 endpointConfigChanged -> ConnectionStatus.DRAFT_UNVERIFIED
                 else -> existing!!.status
+            }
+
+            val resolvedAvailability = when {
+                endpointConfigChanged -> AvailabilityState.UNCONFIGURED
+                existing?.isAuthExpired(clock()) == true -> AvailabilityState.EXPIRED_AUTH
+                else -> existing?.availabilityState ?: AvailabilityState.UNCONFIGURED
             }
 
             val profile = ProviderConnectionProfile(
@@ -470,6 +613,12 @@ class FoundationConnectionRepository(
                 createdAtEpochMs = existing?.createdAtEpochMs ?: clock(),
                 lastProbeInfo = if (endpointConfigChanged) null else existing?.lastProbeInfo,
                 discoveredModels = if (endpointConfigChanged) emptyList() else existing?.discoveredModels.orEmpty(),
+                presetId = resolvedPresetId,
+                billingMode = resolvedBillingMode,
+                billingTier = resolvedBillingTier,
+                billingConfidence = resolvedBillingConfidence,
+                availabilityState = resolvedAvailability,
+                oauthMetadata = resolvedOauthMetadata,
             )
             store.upsert(profile)
             return ConnectionMutationResult.Saved(
@@ -543,23 +692,50 @@ class FoundationConnectionRepository(
 
         store.updateIfPresent(id) { latest ->
             when (probeResult) {
-                is GatewayProbeResult.Verified -> latest.copy(
-                    credentialState = currentCredState,
-                    status = ConnectionStatus.VERIFIED,
-                    lastProbeInfo = LastProbeInfo(
-                        probedAtEpochMs = now,
-                        succeeded = true,
-                        latencyMs = probeResult.latencyMs,
-                        discoveredModelCount = probeResult.models.size,
-                        summary = probeResult.summary,
-                    ),
-                    discoveredModels = probeResult.models.map { model ->
+                is GatewayProbeResult.Verified -> {
+                    val models = probeResult.models.map { model ->
                         model.copy(sourceConnectionName = latest.displayName)
-                    },
-                )
+                    }
+                    latest.copy(
+                        credentialState = currentCredState,
+                        status = ConnectionStatus.VERIFIED,
+                        availabilityState = if (latest.isAuthExpired(now)) {
+                            AvailabilityState.EXPIRED_AUTH
+                        } else {
+                            AvailabilityState.AVAILABLE
+                        },
+                        billingTier = when {
+                            models.isNotEmpty() && models.all {
+                                it.billingTier == BillingTier.FREE &&
+                                    it.billingConfidence == BillingConfidence.VERIFIED_ZERO_PRICE
+                            } -> BillingTier.FREE
+                            models.any { it.billingTier == BillingTier.PAID } &&
+                                models.any { it.billingTier == BillingTier.FREE } -> BillingTier.MIXED
+                            models.isNotEmpty() && models.all { it.billingTier == BillingTier.PAID } ->
+                                BillingTier.PAID
+                            else -> latest.billingTier
+                        },
+                        lastProbeInfo = LastProbeInfo(
+                            probedAtEpochMs = now,
+                            succeeded = true,
+                            latencyMs = probeResult.latencyMs,
+                            discoveredModelCount = probeResult.models.size,
+                            summary = probeResult.summary,
+                        ),
+                        discoveredModels = models,
+                    )
+                }
                 is GatewayProbeResult.Failed -> latest.copy(
                     credentialState = refreshedCredState,
                     status = ConnectionStatus.PROBE_FAILED,
+                    availabilityState = when {
+                        latest.isAuthExpired(now) -> AvailabilityState.EXPIRED_AUTH
+                        probeResult.failure is GatewayFailure.RateLimited -> AvailabilityState.COOLDOWN
+                        probeResult.failure is GatewayFailure.Http &&
+                            probeResult.failure.providerCode == "BILLING_MODE_FREE_ONLY_BLOCKED" ->
+                            AvailabilityState.BILLING_BLOCKED
+                        else -> AvailabilityState.UNKNOWN
+                    },
                     lastProbeInfo = LastProbeInfo(
                         probedAtEpochMs = now,
                         succeeded = false,
@@ -572,6 +748,7 @@ class FoundationConnectionRepository(
                 is GatewayProbeResult.ValidationFailed -> latest.copy(
                     credentialState = currentCredState,
                     status = ConnectionStatus.INVALID_CONFIGURATION,
+                    availabilityState = AvailabilityState.UNCONFIGURED,
                     lastProbeInfo = LastProbeInfo(
                         probedAtEpochMs = now,
                         succeeded = false,
@@ -584,6 +761,7 @@ class FoundationConnectionRepository(
                 is GatewayProbeResult.GatewayUnavailable -> latest.copy(
                     credentialState = currentCredState,
                     status = ConnectionStatus.GATEWAY_PENDING,
+                    availabilityState = AvailabilityState.UNCONFIGURED,
                     lastProbeInfo = LastProbeInfo(
                         probedAtEpochMs = now,
                         succeeded = false,

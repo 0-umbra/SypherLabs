@@ -11,6 +11,7 @@ import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.job
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
 import labs.sypher.app.data.network.GatewayResponseLimits
 import labs.sypher.app.data.network.ProviderErrorSanitizer
 import labs.sypher.app.data.network.ProviderHttpClientFactory
@@ -21,11 +22,16 @@ import labs.sypher.app.data.network.SsrfBlockedException
 import labs.sypher.app.domain.gateway.EndpointValidationResult
 import labs.sypher.app.domain.gateway.EndpointValidator
 import labs.sypher.app.domain.model.AuthScheme
+import labs.sypher.app.domain.model.AvailabilityState
+import labs.sypher.app.domain.model.BillingConfidence
+import labs.sypher.app.domain.model.BillingMode
+import labs.sypher.app.domain.model.BillingTier
 import labs.sypher.app.domain.model.ChatMessage
 import labs.sypher.app.domain.model.ChatMessageStatus
 import labs.sypher.app.domain.model.ChatRole
 import labs.sypher.app.domain.model.CloudConversationSummary
 import labs.sypher.app.domain.model.CloudQuotaStatus
+import labs.sypher.app.domain.model.CloudSourceStatus
 import labs.sypher.app.domain.model.DiscoveryCategory
 import labs.sypher.app.domain.model.EndpointClassification
 import labs.sypher.app.domain.model.GatewayChatMessage
@@ -326,6 +332,8 @@ internal class SypherCloudApiClient(
         conversationId: String?,
         userMessageId: String?,
         assistantMessageId: String?,
+        sourceId: String? = null,
+        allowFallback: Boolean = true,
     ): Flow<CloudStreamEvent> = flow {
         val validated = validateEndpoint(baseUrl).getOrElse { err ->
             emit(
@@ -348,7 +356,7 @@ internal class SypherCloudApiClient(
             return@flow
         }
 
-        val payloadJson = ProviderWireJson.encodeToString(
+        val payloadJson = CloudStreamRequestJson.encodeToString(
             CloudChatStreamRequestDto.serializer(),
             CloudChatStreamRequestDto(
                 modelId = modelId,
@@ -357,6 +365,8 @@ internal class SypherCloudApiClient(
                 conversationId = conversationId,
                 userMessageId = userMessageId,
                 assistantMessageId = assistantMessageId,
+                sourceId = sourceId,
+                allowFallback = allowFallback,
             ),
         )
 
@@ -425,6 +435,12 @@ internal class SypherCloudApiClient(
             var sawDone = false
             var latestUsage: GatewayUsage? = null
             var terminated = false
+            var lastStartedModelId = modelId
+            var resolvedModelId = modelId
+            var resolvedUpstreamModelId: String? = null
+            var resolvedSourceId: String? = sourceId
+            var resolvedBillingTier: BillingTier = BillingTier.UNKNOWN
+            var resolvedFallbackUsed = false
 
             SseStreamParser.readFrames(body.source(), responseLimits) { frameEvent ->
                 if (terminated) return@readFrames false
@@ -450,7 +466,24 @@ internal class SypherCloudApiClient(
                         val eventType = frameEvent.frame.eventType ?: "message"
                         val payload = frameEvent.frame.data
                         when (eventType) {
-                            "start" -> true
+                            "start" -> {
+                                val dto = runCatching {
+                                    ProviderWireJson.decodeFromString(CloudSseStartDto.serializer(), payload)
+                                }.getOrNull()
+                                if (dto != null) {
+                                    dto.sourceId?.takeIf { it.isNotBlank() }?.let { resolvedSourceId = it }
+                                    dto.upstreamModelId?.takeIf { it.isNotBlank() }?.let { resolvedUpstreamModelId = it }
+                                    dto.billingTier?.let { resolvedBillingTier = parseBillingTier(it) }
+                                    if (dto.fallbackUsed) resolvedFallbackUsed = true
+                                    val startedId = dto.modelId?.takeIf { it.isNotBlank() }
+                                    if (startedId != null && startedId != lastStartedModelId) {
+                                        resolvedModelId = startedId
+                                        lastStartedModelId = startedId
+                                        emit(CloudStreamEvent.GatewayEvent(GatewayStreamEvent.Started(startedId)))
+                                    }
+                                }
+                                true
+                            }
                             "delta" -> {
                                 val dto = runCatching {
                                     ProviderWireJson.decodeFromString(CloudSseDeltaDto.serializer(), payload)
@@ -481,12 +514,27 @@ internal class SypherCloudApiClient(
                                 val finalUsage = dto?.usage?.let {
                                     GatewayUsage(it.inputTokens, it.outputTokens, it.totalTokens)
                                 } ?: latestUsage
-                                dto?.quota?.toDomain()?.let { emit(CloudStreamEvent.QuotaUpdated(it)) }
+                                if (dto != null) {
+                                    dto.sourceId?.takeIf { it.isNotBlank() }?.let { resolvedSourceId = it }
+                                    dto.upstreamModelId?.takeIf { it.isNotBlank() }?.let { resolvedUpstreamModelId = it }
+                                    dto.billingTier?.let { resolvedBillingTier = parseBillingTier(it) }
+                                    if (dto.fallbackUsed) resolvedFallbackUsed = true
+                                    dto.modelId?.takeIf { it.isNotBlank() }?.let { resolvedModelId = it }
+                                    dto.quota?.toDomain()?.let { emit(CloudStreamEvent.QuotaUpdated(it)) }
+                                }
+                                if (resolvedModelId != lastStartedModelId) {
+                                    lastStartedModelId = resolvedModelId
+                                    emit(CloudStreamEvent.GatewayEvent(GatewayStreamEvent.Started(resolvedModelId)))
+                                }
                                 emit(
                                     CloudStreamEvent.GatewayEvent(
                                         GatewayStreamEvent.Completed(
                                             finishReason = dto?.finishReason,
                                             usage = finalUsage,
+                                            sourceId = resolvedSourceId,
+                                            billingTier = resolvedBillingTier,
+                                            upstreamModelId = resolvedUpstreamModelId,
+                                            fallbackUsed = resolvedFallbackUsed,
                                         ),
                                     ),
                                 )
@@ -503,14 +551,20 @@ internal class SypherCloudApiClient(
                                 val failure = when (dto?.code) {
                                     "RATE_LIMITED",
                                     "UPSTREAM_RATE_LIMITED",
+                                    "ALL_FREE_SOURCES_COOLDOWN",
                                     "DAILY_REQUEST_QUOTA_EXCEEDED",
                                     "DAILY_TOKEN_QUOTA_EXCEEDED",
                                     "GUEST_NETWORK_QUOTA_EXCEEDED",
                                     "GUEST_NETWORK_TOKEN_QUOTA_EXCEEDED",
                                     "GUEST_ISSUANCE_LIMIT_EXCEEDED",
-                                    -> GatewayFailure.RateLimited(userMessage = safeMsg)
+                                    -> GatewayFailure.RateLimited(
+                                        retryAfterSeconds = dto.retryAfterSeconds,
+                                        userMessage = safeMsg,
+                                    )
+                                    "BILLING_GUARD_BLOCKED" -> GatewayFailure.Http(403, dto.code, safeMsg)
+                                    "UPSTREAM_BILLING_REQUIRED" -> GatewayFailure.Http(503, dto.code, safeMsg)
                                     "UPSTREAM_TIMEOUT" -> GatewayFailure.Timeout(safeMsg)
-                                    "UPSTREAM_CONTENT_BLOCKED" -> GatewayFailure.Http(422, dto?.code, safeMsg)
+                                    "UPSTREAM_CONTENT_BLOCKED" -> GatewayFailure.Http(422, dto.code, safeMsg)
                                     else -> GatewayFailure.Http(502, dto?.code, safeMsg)
                                 }
                                 emit(CloudStreamEvent.GatewayEvent(GatewayStreamEvent.Failed(failure)))
@@ -725,6 +779,9 @@ internal class SypherCloudApiClient(
 
     companion object {
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+        private val CloudStreamRequestJson = Json(ProviderWireJson) {
+            encodeDefaults = true
+        }
     }
 }
 
@@ -735,6 +792,17 @@ internal fun CloudQuotaDto.toDomain(): CloudQuotaStatus = CloudQuotaStatus(
     tokensUsedToday = tokensUsedToday,
     tokensLimitToday = tokensLimitToday,
     rpmLimit = rpmLimit,
+)
+
+internal fun CloudSourceStatusDto.toDomain(): CloudSourceStatus = CloudSourceStatus(
+    sourceId = sourceId,
+    enabled = enabled,
+    availabilityState = parseAvailabilityState(availabilityState),
+    cooldownUntilEpochMs = cooldownUntilEpochMs,
+    cooldownReason = cooldownReason,
+    dailyRemainingHint = dailyRemainingHint,
+    billingTier = parseBillingTier(billingTier),
+    billingConfidence = parseBillingConfidence(billingConfidence),
 )
 
 internal fun CloudModelDto.toDomain(): ModelDescriptor = ModelDescriptor(
@@ -748,6 +816,14 @@ internal fun CloudModelDto.toDomain(): ModelDescriptor = ModelDescriptor(
     supportsStreaming = supportsStreaming,
     isManagedCloud = true,
     cloudProviderName = provider,
+    sourceId = sourceId ?: provider,
+    upstreamModelId = upstreamModelId ?: id,
+    billingTier = parseBillingTier(billingTier),
+    billingConfidence = parseBillingConfidence(billingConfidence),
+    billingAssertionNote = billingAssertionNote,
+    availabilityState = parseAvailabilityState(availabilityState),
+    cooldownUntilEpochMs = cooldownUntilEpochMs,
+    dailyRemainingHint = dailyRemainingHint,
 )
 
 internal fun CloudConversationDto.toDomain(): CloudConversationSummary = CloudConversationSummary(
@@ -773,6 +849,10 @@ internal fun ChatMessage.toWireDto(): CloudMessageDto = CloudMessageDto(
     statusLabel = statusLabel,
     modelId = modelId,
     providerId = connectionId,
+    sourceId = sourceId,
+    billingTier = billingTier.name,
+    upstreamModelId = upstreamModelId,
+    fallbackUsed = fallbackUsed,
     errorDetail = errorDetail,
     retryable = retryable,
     inputTokens = inputTokens,
@@ -801,4 +881,40 @@ internal fun CloudMessageDto.toDomain(conversationId: String): ChatMessage = Cha
     inputTokens = inputTokens,
     outputTokens = outputTokens,
     totalTokens = totalTokens,
+    sourceId = sourceId,
+    billingTier = parseBillingTier(billingTier),
+    upstreamModelId = upstreamModelId,
+    fallbackUsed = fallbackUsed,
 )
+
+internal fun parseBillingMode(raw: String?): BillingMode = when (raw?.trim()?.uppercase()) {
+    "FREE_ONLY" -> BillingMode.FREE_ONLY
+    "ALLOW_PAID" -> BillingMode.ALLOW_PAID
+    else -> BillingMode.UNKNOWN
+}
+
+internal fun parseBillingTier(raw: String?): BillingTier = when (raw?.trim()?.lowercase()) {
+    "free" -> BillingTier.FREE
+    "paid" -> BillingTier.PAID
+    "mixed" -> BillingTier.MIXED
+    "blocked" -> BillingTier.BLOCKED
+    else -> BillingTier.UNKNOWN
+}
+
+internal fun parseBillingConfidence(raw: String?): BillingConfidence = when (raw?.trim()?.lowercase()) {
+    "verified_zero_price" -> BillingConfidence.VERIFIED_ZERO_PRICE
+    "operator_asserted_free" -> BillingConfidence.OPERATOR_ASSERTED_FREE
+    "user_authorized_byop" -> BillingConfidence.USER_AUTHORIZED_BYOP
+    "paid_allowed" -> BillingConfidence.PAID_ALLOWED
+    else -> BillingConfidence.UNKNOWN
+}
+
+internal fun parseAvailabilityState(raw: String?): AvailabilityState = when (raw?.trim()?.lowercase()) {
+    "available" -> AvailabilityState.AVAILABLE
+    "cooldown" -> AvailabilityState.COOLDOWN
+    "daily_exhausted" -> AvailabilityState.DAILY_EXHAUSTED
+    "billing_blocked" -> AvailabilityState.BILLING_BLOCKED
+    "expired_auth" -> AvailabilityState.EXPIRED_AUTH
+    "unconfigured" -> AvailabilityState.UNCONFIGURED
+    else -> AvailabilityState.UNKNOWN
+}

@@ -5,6 +5,7 @@ import kotlinx.coroutines.flow.flowOf
 import labs.sypher.app.data.network.GatewayResponseLimits
 import labs.sypher.app.data.network.ProviderHttpClientFactory
 import labs.sypher.app.domain.gateway.CredentialVault
+import labs.sypher.app.domain.gateway.FreeBillingPolicy
 import labs.sypher.app.domain.gateway.ProviderGateway
 import labs.sypher.app.domain.gateway.ProviderGatewayRegistry
 import labs.sypher.app.domain.model.DiscoveryCategory
@@ -31,6 +32,7 @@ class Phase2ProviderGatewayRegistry(
     responseLimits: GatewayResponseLimits = GatewayResponseLimits(),
     anthropicCatalogPageSize: Int? = DEFAULT_CATALOG_PAGE_SIZE,
     geminiCatalogPageSize: Int? = DEFAULT_CATALOG_PAGE_SIZE,
+    clock: () -> Long = { System.currentTimeMillis() },
 ) : ProviderGatewayRegistry {
 
     private val openAiCompatibleDescriptor = ProviderDescriptor(
@@ -118,6 +120,7 @@ class Phase2ProviderGatewayRegistry(
         credentialVault = credentialVault,
         clientFactory = clientFactory,
         responseLimits = responseLimits,
+        clock = clock,
     )
 
     private val anthropicGateway = AnthropicClaudeGateway(
@@ -126,6 +129,7 @@ class Phase2ProviderGatewayRegistry(
         clientFactory = clientFactory,
         responseLimits = responseLimits,
         catalogPageSize = anthropicCatalogPageSize,
+        clock = clock,
     )
 
     private val geminiGateway = GoogleGeminiGateway(
@@ -134,6 +138,7 @@ class Phase2ProviderGatewayRegistry(
         clientFactory = clientFactory,
         responseLimits = responseLimits,
         catalogPageSize = geminiCatalogPageSize,
+        clock = clock,
     )
 
     private val unavailableLocalGateway = object : ProviderGateway {
@@ -154,20 +159,30 @@ class Phase2ProviderGatewayRegistry(
         override fun streamCompletion(
             profile: ProviderConnectionProfile,
             request: GatewayChatRequest,
-        ): Flow<GatewayStreamEvent> = flowOf(
-            GatewayStreamEvent.Failed(
-                GatewayFailure.UnsupportedProvider(
-                    "On-device local:// inference is not implemented in v0.5.0 (scheduled for a future release).",
+        ): Flow<GatewayStreamEvent> {
+            FreeBillingPolicy.assertDispatchEligible(profile, request.modelId, clock())?.let { failure ->
+                return flowOf(GatewayStreamEvent.Failed(failure))
+            }
+            return flowOf(
+                GatewayStreamEvent.Failed(
+                    GatewayFailure.UnsupportedProvider(
+                        "On-device local:// inference is not implemented in v0.5.0 (scheduled for a future release).",
+                    ),
                 ),
-            ),
-        )
+            )
+        }
 
         override suspend fun sendCompletion(
             profile: ProviderConnectionProfile,
             request: GatewayChatRequest,
-        ): GatewayChatResponse = GatewayChatResponse.Unavailable(
-            "On-device local:// inference arrives in a future release.",
-        )
+        ): GatewayChatResponse {
+            FreeBillingPolicy.assertDispatchEligible(profile, request.modelId, clock())?.let { failure ->
+                return GatewayChatResponse.Failed(failure)
+            }
+            return GatewayChatResponse.Unavailable(
+                "On-device local:// inference arrives in a future release.",
+            )
+        }
     }
 
     private val gatewaysByKind: Map<ProviderKind, ProviderGateway> = mapOf(
@@ -179,18 +194,21 @@ class Phase2ProviderGatewayRegistry(
             credentialVault = credentialVault,
             clientFactory = clientFactory,
             responseLimits = responseLimits,
+            clock = clock,
         ),
         ProviderKind.CLOUD_API to OpenAiCompatibleGateway(
             descriptor = cloudApiDescriptor,
             credentialVault = credentialVault,
             clientFactory = clientFactory,
             responseLimits = responseLimits,
+            clock = clock,
         ),
         ProviderKind.SELF_HOSTED to OpenAiCompatibleGateway(
             descriptor = selfHostedDescriptor,
             credentialVault = credentialVault,
             clientFactory = clientFactory,
             responseLimits = responseLimits,
+            clock = clock,
         ),
         ProviderKind.LOCAL_INFERENCE to unavailableLocalGateway,
     )

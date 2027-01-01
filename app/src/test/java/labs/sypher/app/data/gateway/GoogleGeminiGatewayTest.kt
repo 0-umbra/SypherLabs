@@ -15,9 +15,13 @@ import labs.sypher.app.domain.gateway.CredentialVault
 import labs.sypher.app.domain.gateway.CredentialVaultPosture
 import labs.sypher.app.domain.gateway.CredentialVaultResult
 import labs.sypher.app.domain.model.AuthScheme
+import labs.sypher.app.domain.model.BillingConfidence
+import labs.sypher.app.domain.model.BillingMode
+import labs.sypher.app.domain.model.BillingTier
 import labs.sypher.app.domain.model.ConnectionStatus
 import labs.sypher.app.domain.model.CredentialStorageState
 import labs.sypher.app.domain.model.DiscoveryCategory
+import labs.sypher.app.domain.model.FreeProviderPresetId
 import labs.sypher.app.domain.model.GatewayCapabilities
 import labs.sypher.app.domain.model.GatewayChatMessage
 import labs.sypher.app.domain.model.GatewayChatRequest
@@ -27,6 +31,7 @@ import labs.sypher.app.domain.model.GatewayMessageRole
 import labs.sypher.app.domain.model.GatewayProbeResult
 import labs.sypher.app.domain.model.GatewayStreamEvent
 import labs.sypher.app.domain.model.ModelCatalogState
+import labs.sypher.app.domain.model.ModelDescriptor
 import labs.sypher.app.domain.model.ProviderConnectionProfile
 import labs.sypher.app.domain.model.ProviderDescriptor
 import labs.sypher.app.domain.model.ProviderKind
@@ -899,5 +904,43 @@ class GoogleGeminiGatewayTest {
         } finally {
             cancelServer.shutdown()
         }
+    }
+
+    @Test
+    fun `unknown custom gemini proxy with null sourceId fails closed in free_only on probe and dispatch`() = runBlocking {
+        fakeVault.storeCredential("gemini-1", "AIzaSyCustomProxy123".toCharArray())
+        val unknownGeminiProxy = testProfile(
+            baseUrl = "https://custom-gemini-proxy.example.com",
+        ).copy(
+            presetId = null,
+            billingMode = BillingMode.FREE_ONLY,
+            discoveredModels = listOf(
+                ModelDescriptor(
+                    id = "gemini-2.5-flash",
+                    displayName = "Gemini 2.5 Flash",
+                    sourceConnectionId = "gemini-1",
+                    billingTier = BillingTier.FREE,
+                    billingConfidence = BillingConfidence.OPERATOR_ASSERTED_FREE,
+                ),
+            ),
+        )
+
+        val probeBlocked = gateway.probeConnection(unknownGeminiProxy) as GatewayProbeResult.Failed
+        assertTrue(probeBlocked.failure is GatewayFailure.Http)
+        val probeHttp = probeBlocked.failure as GatewayFailure.Http
+        assertEquals(403, probeHttp.httpStatus)
+        assertEquals("BILLING_MODE_FREE_ONLY_BLOCKED", probeHttp.providerCode)
+
+        val streamBlocked = gateway.streamCompletion(
+            unknownGeminiProxy,
+            GatewayChatRequest(
+                requestId = "req-gem-unknown",
+                modelId = "gemini-2.5-flash",
+                messages = listOf(GatewayChatMessage(GatewayMessageRole.USER, "Hi")),
+            ),
+        ).toList().single() as GatewayStreamEvent.Failed
+        assertTrue(streamBlocked.failure is GatewayFailure.Http)
+        assertEquals(403, (streamBlocked.failure as GatewayFailure.Http).httpStatus)
+        assertEquals(0, server.requestCount)
     }
 }

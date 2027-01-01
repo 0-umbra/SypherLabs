@@ -3,6 +3,7 @@ package labs.sypher.app.data.gateway
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flowOf
 import labs.sypher.app.data.network.GatewayResponseLimits
 import labs.sypher.app.data.network.GeminiContentDto
 import labs.sypher.app.data.network.GeminiErrorParser
@@ -21,6 +22,7 @@ import labs.sypher.app.data.network.ProviderHttpClientFactory
 import labs.sypher.app.data.network.ProviderWireJson
 import labs.sypher.app.domain.gateway.CredentialVault
 import labs.sypher.app.domain.gateway.EndpointValidator
+import labs.sypher.app.domain.gateway.FreeBillingPolicy
 import labs.sypher.app.domain.gateway.ProviderGateway
 import labs.sypher.app.domain.model.DiscoveryCategory
 import labs.sypher.app.domain.model.GatewayChatRequest
@@ -63,6 +65,7 @@ class GoogleGeminiGateway(
         clientFactory = clientFactory,
         responseLimits = responseLimits,
         ioDispatcher = ioDispatcher,
+        clock = clock,
     )
 
     override suspend fun probeConnection(profile: ProviderConnectionProfile): GatewayProbeResult {
@@ -128,6 +131,9 @@ class GoogleGeminiGateway(
         profile: ProviderConnectionProfile,
         request: GatewayChatRequest,
     ): Flow<GatewayStreamEvent> {
+        FreeBillingPolicy.assertDispatchEligible(profile, request.modelId, clock())?.let { failure ->
+            return flowOf(GatewayStreamEvent.Failed(failure))
+        }
         val payloadJson = serializeGenerateContentRequest(request)
         return transport.streamPost(
             profile = profile,
@@ -163,6 +169,9 @@ class GoogleGeminiGateway(
         profile: ProviderConnectionProfile,
         request: GatewayChatRequest,
     ): GatewayChatResponse {
+        FreeBillingPolicy.assertDispatchEligible(profile, request.modelId, clock())?.let { failure ->
+            return GatewayChatResponse.Failed(failure)
+        }
         val prepared = when (val prep = transport.prepareEndpoint(profile)) {
             is HardenedProviderTransport.EndpointPrep.Invalid -> return GatewayChatResponse.Failed(
                 GatewayFailure.SecurityBlocked(prep.errors.joinToString(" ")),
@@ -201,6 +210,9 @@ class GoogleGeminiGateway(
     }
 
     private suspend fun fetchModelsInternal(profile: ProviderConnectionProfile): ModelsOutcome {
+        FreeBillingPolicy.assertProbeAllowed(profile, clock())?.let { failure ->
+            return ModelsOutcome.Failed(failure)
+        }
         val prepared = when (val prep = transport.prepareEndpoint(profile)) {
             is HardenedProviderTransport.EndpointPrep.Invalid -> return ModelsOutcome.ValidationError(prep.errors)
             is HardenedProviderTransport.EndpointPrep.Blocked -> return ModelsOutcome.Failed(prep.failure)
@@ -288,6 +300,8 @@ class GoogleGeminiGateway(
             }
             val rawName = item.name ?: continue
             val cleanId = normalizeAndValidateModelId(rawName) ?: continue
+            val eval = FreeBillingPolicy.evaluateGeminiModel(profile, cleanId)
+            if (!eval.eligible) continue
             itemsById.putIfAbsent(
                 cleanId,
                 ModelDescriptor(
@@ -300,6 +314,11 @@ class GoogleGeminiGateway(
                     contextWindowTokens = item.inputTokenLimit?.takeIf { it > 0 },
                     supportsStreaming = true,
                     supportsTools = false,
+                    sourceId = "gemini",
+                    upstreamModelId = cleanId,
+                    billingTier = eval.billingTier,
+                    billingConfidence = eval.billingConfidence,
+                    billingAssertionNote = eval.note,
                 ),
             )
         }

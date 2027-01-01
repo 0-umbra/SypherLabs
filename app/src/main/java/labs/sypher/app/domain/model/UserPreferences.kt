@@ -31,4 +31,5 @@ data class UserPreferences(
     val activeModelId: String? = null,
     val hasChosenAccessMode: Boolean = false,
     val cloudEndpointOverride: String? = null,
+    val defaultBillingMode: BillingMode = BillingMode.FREE_ONLY,
 )

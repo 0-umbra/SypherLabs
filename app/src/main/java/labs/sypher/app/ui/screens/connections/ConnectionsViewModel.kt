@@ -7,15 +7,26 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import labs.sypher.app.data.oauth.OAuthAuthorizationState
+import labs.sypher.app.data.oauth.OAuthStartOutcome
+import labs.sypher.app.data.oauth.PollinationsOAuthCoordinator
 import labs.sypher.app.domain.gateway.CredentialVault
 import labs.sypher.app.domain.gateway.CredentialVaultPosture
+import labs.sypher.app.domain.gateway.FreeBillingPolicy
 import labs.sypher.app.domain.gateway.ProviderGatewayRegistry
 import labs.sypher.app.domain.model.AuthScheme
+import labs.sypher.app.domain.model.BillingConfidence
+import labs.sypher.app.domain.model.BillingMode
+import labs.sypher.app.domain.model.BillingTier
 import labs.sypher.app.domain.model.CredentialStorageState
+import labs.sypher.app.domain.model.FreeProviderPreset
+import labs.sypher.app.domain.model.FreeProviderPresets
 import labs.sypher.app.domain.model.GatewayProbeResult
+import labs.sypher.app.domain.model.OAuthConnectionMetadata
 import labs.sypher.app.domain.model.ProviderConnectionDraft
 import labs.sypher.app.domain.model.ProviderConnectionProfile
 import labs.sypher.app.domain.model.ProviderDescriptor
@@ -36,6 +47,12 @@ data class ConnectionEditorState(
     val clearStoredCredential: Boolean = false,
     val notes: String = "",
     val errors: List<String> = emptyList(),
+    val presetId: String? = null,
+    val billingMode: BillingMode = BillingMode.UNKNOWN,
+    val billingTier: BillingTier = BillingTier.UNKNOWN,
+    val billingConfidence: BillingConfidence = BillingConfidence.UNKNOWN,
+    val oauthMetadata: OAuthConnectionMetadata? = null,
+    val oauthClientIdInput: String = "",
 )
 
 data class ConnectionsUiState(
@@ -50,6 +67,8 @@ data class ConnectionsUiState(
     val editor: ConnectionEditorState? = null,
     val pendingDelete: ProviderConnectionProfile? = null,
     val statusNotice: String? = null,
+    val freePresets: List<FreeProviderPreset> = FreeProviderPresets.ALL,
+    val oauthState: OAuthAuthorizationState = OAuthAuthorizationState.Idle,
 )
 
 class ConnectionsViewModel(
@@ -57,6 +76,7 @@ class ConnectionsViewModel(
     gatewayRegistry: ProviderGatewayRegistry,
     credentialVault: CredentialVault,
     private val preferencesRepository: PreferencesRepository,
+    private val oauthCoordinator: PollinationsOAuthCoordinator? = null,
 ) : ViewModel() {
 
     private val descriptors = gatewayRegistry.listDescriptors()
@@ -69,12 +89,19 @@ class ConnectionsViewModel(
     private val statusNotice = MutableStateFlow<String?>(null)
     private var isSavingEditor = false
 
+    init {
+        viewModelScope.launch {
+            oauthCoordinator?.resumePendingIfActive()
+        }
+    }
+
     private val modalState = combine(
         editorState,
         pendingDelete,
         statusNotice,
-    ) { editor, deleteTarget, notice ->
-        Triple(editor, deleteTarget, notice)
+        oauthCoordinator?.state ?: flowOf(OAuthAuthorizationState.Idle),
+    ) { editor, deleteTarget, notice, oauth ->
+        ModalAndOAuthState(editor, deleteTarget, notice, oauth)
     }
 
     val uiState: StateFlow<ConnectionsUiState> = combine(
@@ -93,9 +120,11 @@ class ConnectionsViewModel(
             showTechnicalDetails = prefs.showTechnicalDetails,
             probingIds = probing,
             probeResults = results,
-            editor = modals.first,
-            pendingDelete = modals.second,
-            statusNotice = modals.third,
+            editor = modals.editor,
+            pendingDelete = modals.deleteTarget,
+            statusNotice = modals.notice,
+            freePresets = FreeProviderPresets.ALL,
+            oauthState = modals.oauth,
         )
     }.stateIn(
         scope = viewModelScope,
@@ -113,6 +142,22 @@ class ConnectionsViewModel(
             baseUrl = defaultBaseUrl,
             authScheme = defaultAuth,
             customHeaderName = defaultHeader,
+            billingMode = if (kind == ProviderKind.ANTHROPIC_CLAUDE) BillingMode.ALLOW_PAID else BillingMode.UNKNOWN,
+        )
+    }
+
+    fun openFreePreset(preset: FreeProviderPreset) {
+        editorState.value = ConnectionEditorState(
+            displayName = preset.displayName,
+            kind = preset.kind,
+            baseUrl = preset.baseUrl,
+            authScheme = preset.authScheme,
+            customHeaderName = preset.customHeaderName,
+            notes = preset.restrictionSummary,
+            presetId = preset.id.wireId,
+            billingMode = preset.billingMode,
+            billingTier = preset.billingTier,
+            billingConfidence = preset.billingConfidence,
         )
     }
 
@@ -152,6 +197,12 @@ class ConnectionsViewModel(
             hasExistingSealedKey = profile.credentialState == CredentialStorageState.KEYSTORE_SEALED,
             clearStoredCredential = false,
             notes = profile.notes,
+            presetId = profile.presetId,
+            billingMode = profile.billingMode,
+            billingTier = profile.billingTier,
+            billingConfidence = profile.billingConfidence,
+            oauthMetadata = profile.oauthMetadata,
+            oauthClientIdInput = profile.oauthMetadata?.clientId.orEmpty(),
         )
     }
 
@@ -162,6 +213,7 @@ class ConnectionsViewModel(
     fun updateEditor(transform: (ConnectionEditorState) -> ConnectionEditorState) {
         editorState.value = editorState.value?.let(transform)?.let { updated ->
             val clearedSecret = if (updated.authScheme == AuthScheme.NONE_LOCAL ||
+                updated.authScheme == AuthScheme.OAUTH_PKCE_KEYSTORE ||
                 updated.kind == ProviderKind.LOCAL_INFERENCE
             ) {
                 ""
@@ -220,12 +272,24 @@ class ConnectionsViewModel(
                 else -> current.baseUrl
             }
 
+            val adjustedBilling = if (kind == ProviderKind.ANTHROPIC_CLAUDE && current.billingMode == BillingMode.FREE_ONLY) {
+                BillingMode.ALLOW_PAID
+            } else {
+                current.billingMode
+            }
+
             current.copy(
                 kind = kind,
                 authScheme = adjustedAuth,
                 customHeaderName = adjustedHeader,
                 baseUrl = adjustedUrl,
-                apiKeyInput = if (adjustedAuth == AuthScheme.NONE_LOCAL) "" else current.apiKeyInput,
+                apiKeyInput = if (adjustedAuth == AuthScheme.NONE_LOCAL || adjustedAuth == AuthScheme.OAUTH_PKCE_KEYSTORE) {
+                    ""
+                } else {
+                    current.apiKeyInput
+                },
+                billingMode = adjustedBilling,
+                presetId = null,
                 errors = emptyList(),
             )
         }
@@ -240,6 +304,102 @@ class ConnectionsViewModel(
         }
     }
 
+    fun startPollinationsOAuth(
+        existingProfile: ProviderConnectionProfile? = null,
+        onLaunchAuthorizeUrl: (String) -> Unit,
+    ) {
+        val coordinator = oauthCoordinator ?: run {
+            statusNotice.value = "Pollinations OAuth coordinator is unavailable in this configuration."
+            return
+        }
+        val editor = editorState.value
+        val targetId = existingProfile?.id ?: editor?.editingId
+        val targetName = existingProfile?.displayName
+            ?: editor?.displayName?.takeIf { it.isNotBlank() }
+            ?: FreeProviderPresets.POLLINATIONS_BYOP.displayName
+        val clientId = editor?.oauthClientIdInput?.takeIf { it.isNotBlank() }
+            ?: existingProfile?.oauthMetadata?.clientId
+
+        viewModelScope.launch {
+            if (existingProfile != null && existingProfile.billingMode == BillingMode.FREE_ONLY) {
+                openEditConnection(existingProfile)
+                editorState.update {
+                    it?.copy(
+                        errors = listOf(
+                            "Pollinations BYOP cannot enforce Quest-only zero-paid-spend access and is excluded from FREE_ONLY mode. Switch Billing Policy to Allow Paid before authorizing.",
+                        ),
+                    )
+                }
+                return@launch
+            }
+
+            if (editor != null && editor.billingMode == BillingMode.FREE_ONLY) {
+                editorState.update {
+                    it?.copy(
+                        errors = listOf(
+                            "Pollinations BYOP is excluded from FREE_ONLY mode. Switch Billing Policy to Allow Paid before authorizing.",
+                        ),
+                    )
+                }
+                return@launch
+            }
+
+            if (existingProfile == null && editor == null) {
+                val defaultMode = preferencesRepository.preferences.first().defaultBillingMode
+                if (defaultMode == BillingMode.FREE_ONLY) {
+                    val preset = FreeProviderPresets.POLLINATIONS_BYOP
+                    editorState.value = ConnectionEditorState(
+                        displayName = preset.displayName,
+                        kind = preset.kind,
+                        baseUrl = preset.baseUrl,
+                        authScheme = preset.authScheme,
+                        customHeaderName = preset.customHeaderName,
+                        notes = preset.restrictionSummary,
+                        presetId = preset.id.wireId,
+                        billingMode = BillingMode.FREE_ONLY,
+                        billingTier = preset.billingTier,
+                        billingConfidence = preset.billingConfidence,
+                        errors = listOf(
+                            "Free-Only Billing Guard is active. Pollinations BYOP can spend paid Pollen and is excluded from FREE_ONLY mode. Select Allow Paid to continue.",
+                        ),
+                    )
+                    return@launch
+                }
+            }
+
+            when (
+                val outcome = coordinator.startDeviceAuthorization(
+                    existingConnectionId = targetId,
+                    displayName = targetName,
+                    clientIdOverride = clientId,
+                )
+            ) {
+                is OAuthStartOutcome.Ready -> {
+                    editorState.value = null
+                    onLaunchAuthorizeUrl(outcome.verificationUriComplete)
+                }
+                is OAuthStartOutcome.Error -> {
+                    if (editorState.value != null) {
+                        editorState.update { it?.copy(errors = listOf(outcome.message)) }
+                    } else {
+                        statusNotice.value = outcome.message
+                    }
+                }
+            }
+        }
+    }
+
+    fun cancelOAuth() {
+        val coordinator = oauthCoordinator ?: return
+        viewModelScope.launch {
+            coordinator.cancelAuthorization()
+        }
+    }
+
+    fun dismissOAuthState() {
+        oauthCoordinator?.dismissState()
+    }
+
     fun saveEditor() {
         if (isSavingEditor) return
         val current = editorState.value ?: return
@@ -247,6 +407,7 @@ class ConnectionsViewModel(
         val secretChars = if (current.apiKeyInput.isNotBlank() &&
             !current.clearStoredCredential &&
             current.authScheme != AuthScheme.NONE_LOCAL &&
+            current.authScheme != AuthScheme.OAUTH_PKCE_KEYSTORE &&
             current.kind != ProviderKind.LOCAL_INFERENCE
         ) {
             current.apiKeyInput.toCharArray()
@@ -264,6 +425,11 @@ class ConnectionsViewModel(
                         authScheme = current.authScheme,
                         customHeaderName = current.customHeaderName,
                         notes = current.notes,
+                        presetId = current.presetId,
+                        billingMode = current.billingMode,
+                        billingTier = current.billingTier,
+                        billingConfidence = current.billingConfidence,
+                        oauthMetadata = current.oauthMetadata,
                     ),
                     apiKey = secretChars,
                     clearStoredCredential = current.clearStoredCredential,
@@ -315,7 +481,12 @@ class ConnectionsViewModel(
     }
 
     fun setActiveConnection(profile: ProviderConnectionProfile) {
-        if (!profile.isVerified) return
+        if (!profile.isVerified || profile.isAuthExpired()) return
+        val probeBlock = FreeBillingPolicy.assertProbeAllowed(profile)
+        if (probeBlock != null) {
+            statusNotice.value = probeBlock.userMessage
+            return
+        }
         viewModelScope.launch {
             val prefs = preferencesRepository.preferences.first()
             val chosenModel = profile.discoveredModels.firstOrNull { it.id == prefs.activeModelId }?.id
@@ -364,4 +535,11 @@ class ConnectionsViewModel(
     fun dismissNotice() {
         statusNotice.value = null
     }
+
+    private data class ModalAndOAuthState(
+        val editor: ConnectionEditorState?,
+        val deleteTarget: ProviderConnectionProfile?,
+        val notice: String?,
+        val oauth: OAuthAuthorizationState,
+    )
 }

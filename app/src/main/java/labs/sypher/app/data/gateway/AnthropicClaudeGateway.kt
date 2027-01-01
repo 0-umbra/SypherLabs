@@ -3,6 +3,7 @@ package labs.sypher.app.data.gateway
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flowOf
 import labs.sypher.app.data.network.AnthropicErrorParser
 import labs.sypher.app.data.network.AnthropicMessageRequestDto
 import labs.sypher.app.data.network.AnthropicMessageResponse
@@ -19,6 +20,7 @@ import labs.sypher.app.data.network.ProviderHttpClientFactory
 import labs.sypher.app.data.network.ProviderWireJson
 import labs.sypher.app.domain.gateway.CredentialVault
 import labs.sypher.app.domain.gateway.EndpointValidator
+import labs.sypher.app.domain.gateway.FreeBillingPolicy
 import labs.sypher.app.domain.gateway.ProviderGateway
 import labs.sypher.app.domain.model.DiscoveryCategory
 import labs.sypher.app.domain.model.GatewayChatRequest
@@ -60,6 +62,7 @@ class AnthropicClaudeGateway(
         clientFactory = clientFactory,
         responseLimits = responseLimits,
         ioDispatcher = ioDispatcher,
+        clock = clock,
     )
 
     override suspend fun probeConnection(profile: ProviderConnectionProfile): GatewayProbeResult {
@@ -125,6 +128,9 @@ class AnthropicClaudeGateway(
         profile: ProviderConnectionProfile,
         request: GatewayChatRequest,
     ): Flow<GatewayStreamEvent> {
+        FreeBillingPolicy.assertDispatchEligible(profile, request.modelId, clock())?.let { failure ->
+            return flowOf(GatewayStreamEvent.Failed(failure))
+        }
         val payloadJson = serializeMessagesRequest(request.copy(stream = true))
         return transport.streamPost(
             profile = profile,
@@ -154,6 +160,9 @@ class AnthropicClaudeGateway(
         profile: ProviderConnectionProfile,
         request: GatewayChatRequest,
     ): GatewayChatResponse {
+        FreeBillingPolicy.assertDispatchEligible(profile, request.modelId, clock())?.let { failure ->
+            return GatewayChatResponse.Failed(failure)
+        }
         val prepared = when (val prep = transport.prepareEndpoint(profile)) {
             is HardenedProviderTransport.EndpointPrep.Invalid -> return GatewayChatResponse.Failed(
                 GatewayFailure.SecurityBlocked(prep.errors.joinToString(" ")),
@@ -188,6 +197,9 @@ class AnthropicClaudeGateway(
     }
 
     private suspend fun fetchModelsInternal(profile: ProviderConnectionProfile): ModelsOutcome {
+        FreeBillingPolicy.assertProbeAllowed(profile, clock())?.let { failure ->
+            return ModelsOutcome.Failed(failure)
+        }
         val prepared = when (val prep = transport.prepareEndpoint(profile)) {
             is HardenedProviderTransport.EndpointPrep.Invalid -> return ModelsOutcome.ValidationError(prep.errors)
             is HardenedProviderTransport.EndpointPrep.Blocked -> return ModelsOutcome.Failed(prep.failure)
@@ -260,6 +272,8 @@ class AnthropicClaudeGateway(
         page: AnthropicModelsResponse,
         itemsById: MutableMap<String, ModelDescriptor>,
     ) {
+        val eval = FreeBillingPolicy.evaluateAnthropicModel(profile)
+        if (!eval.eligible) return
         for (item in page.data.orEmpty()) {
             if (item == null) continue
             val id = item.id?.trim()?.takeIf { it.isNotEmpty() } ?: continue
@@ -276,6 +290,11 @@ class AnthropicClaudeGateway(
                     contextWindowTokens = null,
                     supportsStreaming = true,
                     supportsTools = false,
+                    sourceId = "anthropic",
+                    upstreamModelId = id,
+                    billingTier = eval.billingTier,
+                    billingConfidence = eval.billingConfidence,
+                    billingAssertionNote = eval.note,
                 ),
             )
         }

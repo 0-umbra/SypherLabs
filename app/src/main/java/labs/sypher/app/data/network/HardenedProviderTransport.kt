@@ -16,6 +16,7 @@ import labs.sypher.app.domain.gateway.CredentialUseResult
 import labs.sypher.app.domain.gateway.CredentialVault
 import labs.sypher.app.domain.gateway.EndpointValidationResult
 import labs.sypher.app.domain.gateway.EndpointValidator
+import labs.sypher.app.domain.gateway.FreeBillingPolicy
 import labs.sypher.app.domain.model.AuthScheme
 import labs.sypher.app.domain.model.EndpointClassification
 import labs.sypher.app.domain.model.GatewayChatResponse
@@ -55,6 +56,7 @@ internal class HardenedProviderTransport(
     private val clientFactory: ProviderHttpClientFactory = ProviderHttpClientFactory(),
     val responseLimits: GatewayResponseLimits = GatewayResponseLimits(),
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val clock: () -> Long = { System.currentTimeMillis() },
 ) {
 
     fun prepareEndpoint(profile: ProviderConnectionProfile): EndpointPrep {
@@ -75,6 +77,9 @@ internal class HardenedProviderTransport(
                 authScheme = profile.authScheme,
                 customHeaderName = profile.customHeaderName.orEmpty(),
                 notes = profile.notes,
+                billingMode = profile.billingMode,
+                presetId = profile.presetId,
+                oauthMetadata = profile.oauthMetadata,
             ),
         )
         return when (validation) {
@@ -791,6 +796,10 @@ internal class HardenedProviderTransport(
             return RequestBuildOutcome.Built(builder.build())
         }
 
+        FreeBillingPolicy.assertOAuthValid(profile, clock())?.let { failure ->
+            return RequestBuildOutcome.Failed(failure)
+        }
+
         return when (
             val useResult = credentialVault.withCredential(profile.id) { secretChars ->
                 if (!isValidHeaderValueChars(secretChars)) {
@@ -801,7 +810,9 @@ internal class HardenedProviderTransport(
                     )
                 }
                 when (profile.authScheme) {
-                    AuthScheme.BEARER_KEYSTORE -> {
+                    AuthScheme.BEARER_KEYSTORE,
+                    AuthScheme.OAUTH_PKCE_KEYSTORE,
+                    -> {
                         // OkHttp Headers require an immutable String; construct exactly one
                         // "Bearer <secret>" String from a wiped temporary CharArray.
                         val headerChars = CharArray(BEARER_PREFIX.size + secretChars.size)

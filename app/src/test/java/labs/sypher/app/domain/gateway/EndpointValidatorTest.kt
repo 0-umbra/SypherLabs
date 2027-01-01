@@ -1,7 +1,9 @@
 package labs.sypher.app.domain.gateway
 
 import labs.sypher.app.domain.model.AuthScheme
+import labs.sypher.app.domain.model.BillingMode
 import labs.sypher.app.domain.model.EndpointClassification
+import labs.sypher.app.domain.model.OAuthConnectionMetadata
 import labs.sypher.app.domain.model.ProviderConnectionDraft
 import labs.sypher.app.domain.model.ProviderKind
 import org.junit.Assert.assertEquals
@@ -527,5 +529,85 @@ class EndpointValidatorTest {
         assertFalse(EndpointValidator.isSafeModelPathSegment("gemini?key=abc"))
         assertFalse(EndpointValidator.isSafeModelPathSegment("gemini#frag"))
         assertFalse(EndpointValidator.isSafeModelPathSegment("gemini/sub"))
+    }
+
+    @Test
+    fun `enforces oauth and free_only billing policy restrictions`() {
+        val validOAuth = EndpointValidator.validate(
+            ProviderConnectionDraft(
+                displayName = "Pollinations BYOP",
+                kind = ProviderKind.OPENAI_COMPATIBLE,
+                baseUrl = "https://gen.pollinations.ai/v1",
+                authScheme = AuthScheme.OAUTH_PKCE_KEYSTORE,
+                billingMode = BillingMode.ALLOW_PAID,
+                oauthMetadata = OAuthConnectionMetadata(
+                    providerId = "pollinations",
+                    clientId = "pk_client_123",
+                ),
+            ),
+        )
+        assertTrue(validOAuth is EndpointValidationResult.Valid)
+
+        val freeOnlyPollinations = EndpointValidator.validate(
+            ProviderConnectionDraft(
+                displayName = "Pollinations Free Blocked",
+                kind = ProviderKind.OPENAI_COMPATIBLE,
+                baseUrl = "https://gen.pollinations.ai/v1",
+                authScheme = AuthScheme.OAUTH_PKCE_KEYSTORE,
+                billingMode = BillingMode.FREE_ONLY,
+                oauthMetadata = OAuthConnectionMetadata(
+                    providerId = "pollinations",
+                    clientId = "pk_client_123",
+                ),
+            ),
+        )
+        assertTrue(freeOnlyPollinations is EndpointValidationResult.Invalid)
+
+        val badClientId = EndpointValidator.validate(
+            ProviderConnectionDraft(
+                displayName = "Pollinations Bad Client",
+                kind = ProviderKind.OPENAI_COMPATIBLE,
+                baseUrl = "https://gen.pollinations.ai/v1",
+                authScheme = AuthScheme.OAUTH_PKCE_KEYSTORE,
+                oauthMetadata = OAuthConnectionMetadata(
+                    providerId = "pollinations",
+                    clientId = "arbitrary-client",
+                ),
+            ),
+        )
+        assertTrue(badClientId is EndpointValidationResult.Invalid)
+
+        val oauthAnthropic = EndpointValidator.validate(
+            ProviderConnectionDraft(
+                displayName = "Claude",
+                kind = ProviderKind.ANTHROPIC_CLAUDE,
+                baseUrl = "https://api.anthropic.com",
+                authScheme = AuthScheme.OAUTH_PKCE_KEYSTORE,
+            ),
+        )
+        assertTrue(oauthAnthropic is EndpointValidationResult.Invalid)
+
+        val freeOnlyClaude = EndpointValidator.validate(
+            ProviderConnectionDraft(
+                displayName = "Claude Free Blocked",
+                kind = ProviderKind.ANTHROPIC_CLAUDE,
+                baseUrl = "https://api.anthropic.com",
+                authScheme = AuthScheme.CUSTOM_HEADER_KEYSTORE,
+                customHeaderName = "x-api-key",
+                billingMode = BillingMode.FREE_ONLY,
+            ),
+        )
+        assertTrue(freeOnlyClaude is EndpointValidationResult.Invalid)
+
+        val freeOnlyOpenAi = EndpointValidator.validate(
+            ProviderConnectionDraft(
+                displayName = "OpenAI Official Blocked",
+                kind = ProviderKind.OPENAI_COMPATIBLE,
+                baseUrl = "https://api.openai.com/v1",
+                authScheme = AuthScheme.BEARER_KEYSTORE,
+                billingMode = BillingMode.FREE_ONLY,
+            ),
+        )
+        assertTrue(freeOnlyOpenAi is EndpointValidationResult.Invalid)
     }
 }

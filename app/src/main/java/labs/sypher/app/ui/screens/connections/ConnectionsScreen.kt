@@ -31,6 +31,7 @@ import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.NetworkCheck
 import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material.icons.outlined.VisibilityOff
+import androidx.compose.material.icons.outlined.VpnKey
 import androidx.compose.material.icons.outlined.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
@@ -59,9 +60,16 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import labs.sypher.app.data.oauth.OAuthAuthorizationState
+import labs.sypher.app.domain.gateway.FreeBillingPolicy
 import labs.sypher.app.domain.model.AuthScheme
+import labs.sypher.app.domain.model.AvailabilityState
+import labs.sypher.app.domain.model.BillingConfidence
+import labs.sypher.app.domain.model.BillingMode
+import labs.sypher.app.domain.model.BillingTier
 import labs.sypher.app.domain.model.ConnectionStatus
 import labs.sypher.app.domain.model.CredentialStorageState
+import labs.sypher.app.domain.model.FreeProviderPreset
 import labs.sypher.app.domain.model.GatewayProbeResult
 import labs.sypher.app.domain.model.ProviderConnectionProfile
 import labs.sypher.app.domain.model.ProviderDescriptor
@@ -96,6 +104,11 @@ fun ConnectionsScreen(
     onConfirmDelete: () -> Unit,
     onDismissNotice: () -> Unit,
     modifier: Modifier = Modifier,
+    onSelectFreePreset: (FreeProviderPreset) -> Unit = {},
+    onStartPollinationsOAuth: (ProviderConnectionProfile?) -> Unit = {},
+    onOpenVerificationUrl: (String) -> Unit = {},
+    onCancelOAuth: () -> Unit = {},
+    onDismissOAuthNotice: () -> Unit = {},
 ) {
     val tokens = LocalSypherTokens.current
     val spacing = LocalSypherSpacing.current
@@ -117,6 +130,107 @@ fun ConnectionsScreen(
                     actionLabel = "Dismiss",
                     onAction = onDismissNotice,
                 )
+            }
+        }
+
+        when (val oauth = uiState.oauthState) {
+            OAuthAuthorizationState.Idle -> Unit
+            OAuthAuthorizationState.RequestingCode -> {
+                item {
+                    NoticeBanner(
+                        icon = Icons.Outlined.VpnKey,
+                        title = "Starting Pollinations Device Flow",
+                        message = "Requesting a single-use authorization code from enter.pollinations.ai...",
+                        actionLabel = "Cancel",
+                        onAction = onCancelOAuth,
+                    )
+                }
+            }
+            is OAuthAuthorizationState.AwaitingDeviceApproval -> {
+                item {
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(14.dp),
+                        color = tokens.insetSurface,
+                        border = BorderStroke(1.5.dp, tokens.strongBorder),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.VpnKey,
+                                    contentDescription = null,
+                                    tint = tokens.primaryText,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Text(
+                                    text = "Pollinations OAuth Pending",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = tokens.primaryText,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                StatusPill(text = "Code: ${oauth.userCode}", inverted = true, leadingDot = false)
+                            }
+                            Text(
+                                text = "Approve \"${oauth.displayName}\" at ${oauth.verificationUri} in your browser using code ${oauth.userCode}. Sypher Labs is polling automatically.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = tokens.secondaryText,
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                PrimaryMonoButton(
+                                    text = "Open Browser",
+                                    onClick = { onOpenVerificationUrl(oauth.verificationUriComplete) },
+                                    modifier = Modifier.weight(1f),
+                                )
+                                OutlinedMonoButton(
+                                    text = "Cancel",
+                                    onClick = onCancelOAuth,
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            is OAuthAuthorizationState.Exchanging -> {
+                item {
+                    NoticeBanner(
+                        icon = Icons.Outlined.VpnKey,
+                        title = "Completing Pollinations OAuth",
+                        message = "Verifying token expiry, billing posture, and eligible models...",
+                    )
+                }
+            }
+            is OAuthAuthorizationState.Succeeded -> {
+                item {
+                    NoticeBanner(
+                        icon = Icons.Outlined.CheckCircle,
+                        title = "Pollinations Connected",
+                        message = "Authorized \"${oauth.profile.displayName}\" via RFC 8628 Device Flow (${oauth.profile.discoveredModels.size} models; billing: Allow Paid).",
+                        actionLabel = "Dismiss",
+                        onAction = onDismissOAuthNotice,
+                    )
+                }
+            }
+            is OAuthAuthorizationState.Failed -> {
+                item {
+                    NoticeBanner(
+                        icon = Icons.Outlined.WarningAmber,
+                        title = "Pollinations OAuth Failed",
+                        message = oauth.message,
+                        actionLabel = "Dismiss",
+                        onAction = onDismissOAuthNotice,
+                        strongBorder = true,
+                    )
+                }
             }
         }
 
@@ -198,9 +312,9 @@ fun ConnectionsScreen(
             }
 
             items(uiState.connections, key = { it.id }) { profile ->
-                val isActive = profile.isVerified &&
+                val isActive = profile.isVerified && !profile.isAuthExpired() &&
                     (uiState.activeConnectionId == profile.id ||
-                        (uiState.activeConnectionId == null && uiState.connections.firstOrNull { it.isVerified }?.id == profile.id))
+                        (uiState.activeConnectionId == null && uiState.connections.firstOrNull { it.isVerified && !it.isAuthExpired() }?.id == profile.id))
                 ConnectionProfileCard(
                     profile = profile,
                     isActive = isActive,
@@ -209,9 +323,25 @@ fun ConnectionsScreen(
                     showTechnicalDetails = uiState.showTechnicalDetails,
                     onProbe = { onProbeConnection(profile.id) },
                     onSetActive = { onSetActiveConnection(profile) },
+                    onReauthorizeOAuth = { onStartPollinationsOAuth(profile) },
                     onClearCredential = { onClearStoredCredential(profile.id) },
                     onEdit = { onEditConnection(profile) },
                     onDelete = { onRequestDelete(profile) },
+                )
+            }
+        }
+
+        if (uiState.freePresets.isNotEmpty()) {
+            item {
+                FreePresetsRow(
+                    presets = uiState.freePresets,
+                    onSelectPreset = { preset ->
+                        if (preset.usesOAuthPkce) {
+                            onStartPollinationsOAuth(null)
+                        } else {
+                            onSelectFreePreset(preset)
+                        }
+                    },
                 )
             }
         }
@@ -238,6 +368,7 @@ fun ConnectionsScreen(
             onUpdate = onUpdateEditor,
             onSelectKind = onSelectKind,
             onFillExampleUrl = onFillExampleUrl,
+            onStartPollinationsOAuth = { onStartPollinationsOAuth(null) },
             onSave = onSaveEditor,
         )
     }
@@ -275,11 +406,13 @@ private fun ConnectionProfileCard(
     showTechnicalDetails: Boolean,
     onProbe: () -> Unit,
     onSetActive: () -> Unit,
+    onReauthorizeOAuth: () -> Unit,
     onClearCredential: () -> Unit,
     onEdit: () -> Unit,
     onDelete: () -> Unit,
 ) {
     val tokens = LocalSypherTokens.current
+    val authExpired = profile.isAuthExpired()
 
     SypherCard {
         Row(
@@ -306,11 +439,26 @@ private fun ConnectionProfileCard(
                 if (isActive) {
                     StatusPill(text = "Active", inverted = true, leadingDot = true)
                 }
-                StatusPill(
-                    text = profile.status.label,
-                    inverted = profile.status == ConnectionStatus.VERIFIED && !isActive,
-                    leadingDot = true,
-                )
+                if (authExpired) {
+                    StatusPill(text = "Auth Expired", inverted = false, leadingDot = true)
+                } else {
+                    StatusPill(
+                        text = profile.status.label,
+                        inverted = profile.status == ConnectionStatus.VERIFIED && !isActive,
+                        leadingDot = true,
+                    )
+                }
+            }
+        }
+
+        val billingPill = connectionBillingPillLabel(profile)
+        if (billingPill != null) {
+            Spacer(modifier = Modifier.height(6.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                StatusPill(text = billingPill, leadingDot = false)
+                profile.oauthMetadata?.username?.let { handle ->
+                    StatusPill(text = "@$handle", leadingDot = false)
+                }
             }
         }
 
@@ -480,11 +628,24 @@ private fun ConnectionProfileCard(
                     )
                 }
 
-                if (profile.isVerified && !isActive) {
+                if (profile.isVerified &&
+                    !isActive &&
+                    !authExpired &&
+                    profile.availabilityState != AvailabilityState.BILLING_BLOCKED &&
+                    FreeBillingPolicy.assertProbeAllowed(profile) == null
+                ) {
                     OutlinedMonoButton(
                         text = "Set Active",
                         onClick = onSetActive,
                         icon = Icons.Outlined.CheckCircle,
+                    )
+                }
+
+                if (profile.authScheme == AuthScheme.OAUTH_PKCE_KEYSTORE) {
+                    OutlinedMonoButton(
+                        text = if (authExpired) "Re-authorize OAuth" else "Renew OAuth",
+                        onClick = onReauthorizeOAuth,
+                        icon = Icons.Outlined.VpnKey,
                     )
                 }
             }
@@ -515,6 +676,54 @@ private fun ConnectionProfileCard(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun FreePresetsRow(
+    presets: List<FreeProviderPreset>,
+    onSelectPreset: (FreeProviderPreset) -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        SectionHeader(
+            title = "Free & OAuth Presets",
+            trailing = "Free & BYOP",
+        )
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            presets.forEach { preset ->
+                OutlinedMonoButton(
+                    text = preset.shortLabel,
+                    onClick = { onSelectPreset(preset) },
+                    icon = if (preset.usesOAuthPkce) Icons.Outlined.VpnKey else null,
+                )
+            }
+        }
+    }
+}
+
+private fun connectionBillingPillLabel(profile: ProviderConnectionProfile): String? {
+    if (profile.authScheme == AuthScheme.OAUTH_PKCE_KEYSTORE) {
+        return when {
+            profile.billingMode == BillingMode.FREE_ONLY -> "Blocked in Free-Only"
+            profile.oauthMetadata?.questPollenOnly == true -> "Pollen BYOP · Quest Flagged"
+            else -> "Pollen BYOP · Paid Balance"
+        }
+    }
+    return when (profile.billingMode) {
+        BillingMode.FREE_ONLY -> when {
+            FreeBillingPolicy.assertProbeAllowed(profile) != null -> "Blocked in Free-Only"
+            profile.billingConfidence == BillingConfidence.VERIFIED_ZERO_PRICE -> "Free Only · Verified $0"
+            profile.billingConfidence == BillingConfidence.OPERATOR_ASSERTED_FREE -> "Free Only · Asserted"
+            profile.billingConfidence == BillingConfidence.USER_AUTHORIZED_BYOP -> "Pollen BYOP"
+            else -> "Free Only"
+        }
+        BillingMode.ALLOW_PAID -> if (profile.billingTier == BillingTier.PAID) "Paid Provider" else "Paid Allowed"
+        BillingMode.UNKNOWN -> null
     }
 }
 
@@ -568,6 +777,7 @@ private fun ConnectionEditorDialog(
     onUpdate: ((ConnectionEditorState) -> ConnectionEditorState) -> Unit,
     onSelectKind: (ProviderKind) -> Unit,
     onFillExampleUrl: () -> Unit,
+    onStartPollinationsOAuth: () -> Unit,
     onSave: () -> Unit,
 ) {
     val tokens = LocalSypherTokens.current
@@ -746,6 +956,11 @@ private fun ConnectionEditorDialog(
                         ProviderKind.GOOGLE_GEMINI,
                         ProviderKind.CLOUD_API,
                         -> listOf(AuthScheme.BEARER_KEYSTORE, AuthScheme.CUSTOM_HEADER_KEYSTORE)
+                        ProviderKind.OPENAI_COMPATIBLE -> if (editor.authScheme == AuthScheme.OAUTH_PKCE_KEYSTORE || editor.presetId == "pollinations-byop") {
+                            listOf(AuthScheme.OAUTH_PKCE_KEYSTORE, AuthScheme.BEARER_KEYSTORE, AuthScheme.CUSTOM_HEADER_KEYSTORE)
+                        } else {
+                            listOf(AuthScheme.BEARER_KEYSTORE, AuthScheme.CUSTOM_HEADER_KEYSTORE, AuthScheme.OAUTH_PKCE_KEYSTORE)
+                        }
                         else -> AuthScheme.entries
                     }
                     Row(
@@ -760,6 +975,66 @@ private fun ConnectionEditorDialog(
                                 selected = selected,
                                 onClick = { onUpdate { it.copy(authScheme = scheme) } },
                                 label = { Text(scheme.displayName, style = MaterialTheme.typography.labelMedium) },
+                                shape = RoundedCornerShape(999.dp),
+                                border = BorderStroke(1.dp, if (selected) tokens.invertedBg else tokens.hairline),
+                                colors = FilterChipDefaults.filterChipColors(
+                                    containerColor = tokens.insetSurface,
+                                    labelColor = tokens.secondaryText,
+                                    selectedContainerColor = tokens.invertedBg,
+                                    selectedLabelColor = tokens.invertedFg,
+                                ),
+                            )
+                        }
+                    }
+
+                    if (editor.authScheme == AuthScheme.OAUTH_PKCE_KEYSTORE) {
+                        SypherInsetPanel {
+                            Text(
+                                text = "Pollinations Device Flow (RFC 8628): authorizes via enter.pollinations.ai in your browser and seals an opaque sk_... key inside Android Keystore (no refresh tokens). Pollinations cannot enforce Quest-only spending during sign-in and budget is a pre-request estimate — requires Allow Paid.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = tokens.secondaryText,
+                            )
+                            Spacer(modifier = Modifier.height(8.dp))
+                            OutlinedTextField(
+                                value = editor.oauthClientIdInput,
+                                onValueChange = { value -> onUpdate { it.copy(oauthClientIdInput = value) } },
+                                label = { Text("Pollinations App Key (Optional · Keyless Default)") },
+                                placeholder = { Text("Leave blank for keyless Device Flow (or pk_...)") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(12.dp),
+                                colors = monoFieldColors(),
+                            )
+                            Spacer(modifier = Modifier.height(8.dp))
+                            PrimaryMonoButton(
+                                text = if (editor.hasExistingSealedKey) "Re-authorize via Pollinations" else "Authorize via Pollinations",
+                                onClick = onStartPollinationsOAuth,
+                                icon = Icons.Outlined.VpnKey,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+                    }
+
+                    Text(
+                        text = "Billing Policy",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = tokens.primaryText,
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        listOf(
+                            BillingMode.FREE_ONLY to "Free Only",
+                            BillingMode.ALLOW_PAID to "Allow Paid",
+                        ).forEach { (mode, label) ->
+                            val selected = editor.billingMode == mode
+                            FilterChip(
+                                selected = selected,
+                                onClick = { onUpdate { it.copy(billingMode = mode) } },
+                                label = { Text(label, style = MaterialTheme.typography.labelMedium) },
                                 shape = RoundedCornerShape(999.dp),
                                 border = BorderStroke(1.dp, if (selected) tokens.invertedBg else tokens.hairline),
                                 colors = FilterChipDefaults.filterChipColors(
@@ -793,7 +1068,7 @@ private fun ConnectionEditorDialog(
                         )
                     }
 
-                    if (editor.authScheme != AuthScheme.NONE_LOCAL) {
+                    if (editor.authScheme != AuthScheme.NONE_LOCAL && editor.authScheme != AuthScheme.OAUTH_PKCE_KEYSTORE) {
                         OutlinedTextField(
                             value = editor.apiKeyInput,
                             onValueChange = { value ->

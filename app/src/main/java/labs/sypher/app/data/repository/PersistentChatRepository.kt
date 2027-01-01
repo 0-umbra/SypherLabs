@@ -27,8 +27,11 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
 import labs.sypher.app.data.network.GatewayResponseLimits
+import labs.sypher.app.domain.gateway.FreeBillingPolicy
 import labs.sypher.app.domain.gateway.ProviderGatewayRegistry
 import labs.sypher.app.domain.model.ActiveChatSelection
+import labs.sypher.app.domain.model.BillingMode
+import labs.sypher.app.domain.model.BillingTier
 import labs.sypher.app.domain.model.ChatDispatchResult
 import labs.sypher.app.domain.model.ChatMessage
 import labs.sypher.app.domain.model.ChatMessageStatus
@@ -85,6 +88,10 @@ private data class PersistedChatMessageRecord(
     val inputTokens: Int? = null,
     val outputTokens: Int? = null,
     val totalTokens: Int? = null,
+    val sourceId: String? = null,
+    val billingTier: String? = null,
+    val upstreamModelId: String? = null,
+    val fallbackUsed: Boolean = false,
 )
 
 class DataStoreChatHistoryStore(
@@ -169,6 +176,10 @@ class DataStoreChatHistoryStore(
             inputTokens = inputTokens,
             outputTokens = outputTokens,
             totalTokens = totalTokens,
+            sourceId = sourceId,
+            billingTier = billingTier.name,
+            upstreamModelId = upstreamModelId,
+            fallbackUsed = fallbackUsed,
         )
 
     private fun PersistedChatMessageRecord.toDomainOrNull(): ChatMessage? =
@@ -188,6 +199,10 @@ class DataStoreChatHistoryStore(
                 inputTokens = inputTokens,
                 outputTokens = outputTokens,
                 totalTokens = totalTokens,
+                sourceId = sourceId,
+                billingTier = BillingTier.fromWire(billingTier),
+                upstreamModelId = upstreamModelId,
+                fallbackUsed = fallbackUsed,
             )
         }.getOrNull()
 
@@ -224,36 +239,120 @@ class PersistentChatRepository(
         connectionRepository.connections,
         preferencesRepository.preferences,
     ) { connections, prefs ->
+        val now = clock()
         val verified = connections.filter { it.isVerified }
-        if (verified.isEmpty()) {
-            val explanation = if (connections.isEmpty()) {
-                "No verified AI provider is available. Add an OpenAI-compatible, Anthropic Claude, or Google Gemini connection and run Test Connection first."
-            } else {
-                "You have ${connections.size} endpoint configuration(s), but none are verified. Verify a connection in Connections before chatting."
+        val pinnedConnection = prefs.activeConnectionId?.let { id ->
+            connections.firstOrNull { it.id == id }
+        }
+
+        if (pinnedConnection != null) {
+            if (!pinnedConnection.isVerified) {
+                return@combine ActiveChatSelection.Unavailable(
+                    headline = "Pinned Connection Not Verified",
+                    explanation = "\"${pinnedConnection.displayName}\" is not verified yet. Run Test Connection in Connections or switch models.",
+                    configuredDraftCount = connections.size,
+                    verifiedCount = verified.size,
+                )
             }
-            return@combine ActiveChatSelection.Unavailable(
-                headline = "No Verified Provider",
-                explanation = explanation,
-                configuredDraftCount = connections.size,
-                verifiedCount = 0,
+            if (pinnedConnection.isAuthExpired(now)) {
+                val unknownExpiry = pinnedConnection.oauthMetadata?.effectiveExpiryState() ==
+                    labs.sypher.app.domain.model.OAuthExpiryState.UNKNOWN
+                return@combine ActiveChatSelection.Unavailable(
+                    headline = if (unknownExpiry) "OAuth Credential Invalid" else "OAuth Credential Expired",
+                    explanation = if (unknownExpiry) {
+                        "Your OAuth credential for \"${pinnedConnection.displayName}\" has unknown or invalid expiry. Re-authorize in Connections."
+                    } else {
+                        "Your OAuth credential for \"${pinnedConnection.displayName}\" has expired. Re-authorize in Connections (no refresh token is issued)."
+                    },
+                    configuredDraftCount = connections.size,
+                    verifiedCount = verified.size,
+                )
+            }
+            val models = pinnedConnection.discoveredModels
+            if (models.isEmpty()) {
+                val pinnedModelId = prefs.activeModelId.orEmpty()
+                val blocked = FreeBillingPolicy.assertDispatchEligible(pinnedConnection, pinnedModelId, now)
+                if (blocked != null) {
+                    return@combine ActiveChatSelection.Unavailable(
+                        headline = "Model Blocked by Billing Policy",
+                        explanation = blocked.userMessage,
+                        configuredDraftCount = connections.size,
+                        verifiedCount = verified.size,
+                    )
+                }
+                return@combine ActiveChatSelection.Unavailable(
+                    headline = "No Models Discovered",
+                    explanation = "\"${pinnedConnection.displayName}\" returned zero eligible models. Refresh discovery or choose another endpoint.",
+                    configuredDraftCount = connections.size,
+                    verifiedCount = verified.size,
+                )
+            }
+            val pinnedModelId = prefs.activeModelId
+            val matchedModel = if (pinnedModelId != null) {
+                models.firstOrNull { it.id == pinnedModelId }
+            } else {
+                null
+            }
+            if (pinnedModelId != null && matchedModel == null && pinnedConnection.billingMode == BillingMode.FREE_ONLY) {
+                val blocked = FreeBillingPolicy.assertDispatchEligible(pinnedConnection, pinnedModelId, now)
+                if (blocked != null) {
+                    return@combine ActiveChatSelection.Unavailable(
+                        headline = "Model Blocked by Billing Policy",
+                        explanation = blocked.userMessage,
+                        configuredDraftCount = connections.size,
+                        verifiedCount = verified.size,
+                    )
+                }
+            }
+            val chosenModel = matchedModel
+                ?: models.firstOrNull { FreeBillingPolicy.assertDispatchEligible(pinnedConnection, it.id, now) == null }
+                ?: models.first()
+            FreeBillingPolicy.assertDispatchEligible(pinnedConnection, chosenModel.id, now)?.let { failure ->
+                return@combine ActiveChatSelection.Unavailable(
+                    headline = "Model Blocked by Billing Policy",
+                    explanation = failure.userMessage,
+                    configuredDraftCount = connections.size,
+                    verifiedCount = verified.size,
+                )
+            }
+            return@combine ActiveChatSelection.Ready(
+                connection = pinnedConnection,
+                model = chosenModel,
             )
         }
 
-        val chosenConnection = verified.firstOrNull { it.id == prefs.activeConnectionId }
-            ?: verified.first()
-
-        val models = chosenConnection.discoveredModels
-        if (models.isEmpty()) {
+        val readyConnections = verified.filter { conn ->
+            !conn.isAuthExpired(now) && conn.discoveredModels.any { model ->
+                FreeBillingPolicy.assertDispatchEligible(conn, model.id, now) == null
+            }
+        }
+        if (readyConnections.isEmpty()) {
+            val expiredCount = verified.count { it.isAuthExpired(now) }
+            val explanation = when {
+                expiredCount > 0 ->
+                    "Your OAuth credential has expired. Re-authorize in Connections (no refresh token is issued)."
+                connections.isEmpty() ->
+                    "No verified AI provider is available. Add an OpenAI-compatible, Anthropic Claude, or Google Gemini connection and run Test Connection first."
+                verified.isEmpty() ->
+                    "You have ${connections.size} endpoint configuration(s), but none are verified. Verify a connection in Connections before chatting."
+                else ->
+                    "Verified endpoints returned zero eligible models. Refresh discovery or choose another endpoint."
+            }
             return@combine ActiveChatSelection.Unavailable(
-                headline = "No Models Discovered",
-                explanation = "\"${chosenConnection.displayName}\" is verified, but /models returned zero selectable models. Refresh discovery or choose another verified endpoint.",
+                headline = if (expiredCount > 0) "OAuth Credential Expired" else "No Verified Provider",
+                explanation = explanation,
                 configuredDraftCount = connections.size,
                 verifiedCount = verified.size,
             )
         }
 
-        val chosenModel = models.firstOrNull { it.id == prefs.activeModelId }
-            ?: models.first()
+        val chosenConnection = readyConnections.first()
+        val chosenModel = chosenConnection.discoveredModels.firstOrNull {
+            it.id == prefs.activeModelId &&
+                FreeBillingPolicy.assertDispatchEligible(chosenConnection, it.id, now) == null
+        } ?: chosenConnection.discoveredModels.first {
+            FreeBillingPolicy.assertDispatchEligible(chosenConnection, it.id, now) == null
+        }
 
         ActiveChatSelection.Ready(
             connection = chosenConnection,
@@ -459,6 +558,11 @@ class PersistentChatRepository(
                         is GatewayStreamEvent.Completed -> {
                             event.usage?.let { latestUsage = mergeUsage(latestUsage, it) }
                             val finalContent = buffer.toString()
+                            val resolvedBillingTier = if (event.billingTier != BillingTier.UNKNOWN) {
+                                event.billingTier
+                            } else {
+                                selection.model.billingTier
+                            }
                             val completed = ChatMessage(
                                 id = assistantId,
                                 role = ChatRole.ASSISTANT,
@@ -471,6 +575,10 @@ class PersistentChatRepository(
                                 inputTokens = latestUsage?.inputTokens,
                                 outputTokens = latestUsage?.outputTokens,
                                 totalTokens = latestUsage?.resolvedTotalTokens,
+                                sourceId = event.sourceId ?: selection.model.sourceId,
+                                billingTier = resolvedBillingTier,
+                                upstreamModelId = event.upstreamModelId ?: selection.model.upstreamModelId,
+                                fallbackUsed = event.fallbackUsed,
                             )
                             streamingDraft.value = null
                             withContext(NonCancellable) {

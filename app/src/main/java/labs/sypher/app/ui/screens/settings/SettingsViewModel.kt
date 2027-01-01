@@ -12,6 +12,7 @@ import kotlinx.coroutines.launch
 import labs.sypher.app.BuildConfig
 import labs.sypher.app.domain.gateway.CredentialVault
 import labs.sypher.app.domain.gateway.CredentialVaultPosture
+import labs.sypher.app.domain.model.BillingMode
 import labs.sypher.app.domain.model.CloudAuthState
 import labs.sypher.app.domain.model.CloudEndpointInfo
 import labs.sypher.app.domain.model.ThemeMode
@@ -114,6 +115,12 @@ class SettingsViewModel(
     fun setShowTechnicalDetails(enabled: Boolean) {
         viewModelScope.launch {
             preferencesRepository.setShowTechnicalDetails(enabled)
+        }
+    }
+
+    fun setDefaultBillingMode(mode: BillingMode) {
+        viewModelScope.launch {
+            preferencesRepository.setDefaultBillingMode(mode)
         }
     }
 

@@ -17,8 +17,12 @@ import labs.sypher.app.domain.gateway.CredentialVault
 import labs.sypher.app.domain.gateway.CredentialVaultPosture
 import labs.sypher.app.domain.gateway.CredentialVaultResult
 import labs.sypher.app.domain.model.AuthScheme
+import labs.sypher.app.domain.model.BillingConfidence
+import labs.sypher.app.domain.model.BillingMode
+import labs.sypher.app.domain.model.BillingTier
 import labs.sypher.app.domain.model.ConnectionStatus
 import labs.sypher.app.domain.model.CredentialStorageState
+import labs.sypher.app.domain.model.FreeProviderPresetId
 import labs.sypher.app.domain.model.GatewayCapabilities
 import labs.sypher.app.domain.model.GatewayChatMessage
 import labs.sypher.app.domain.model.GatewayChatRequest
@@ -28,6 +32,9 @@ import labs.sypher.app.domain.model.GatewayMessageRole
 import labs.sypher.app.domain.model.GatewayProbeResult
 import labs.sypher.app.domain.model.GatewayStreamEvent
 import labs.sypher.app.domain.model.ModelCatalogState
+import labs.sypher.app.domain.model.ModelDescriptor
+import labs.sypher.app.domain.model.OAuthConnectionMetadata
+import labs.sypher.app.domain.model.OAuthExpiryState
 import labs.sypher.app.domain.model.ProviderConnectionProfile
 import labs.sypher.app.domain.model.ProviderDescriptor
 import labs.sypher.app.domain.model.ProviderKind
@@ -1024,5 +1031,265 @@ class OpenAiCompatibleGatewayTest {
         )
         assertTrue(blockedMetadata is GatewayProbeResult.Failed)
         assertTrue((blockedMetadata as GatewayProbeResult.Failed).failure is GatewayFailure.SecurityBlocked)
+    }
+
+    @Test
+    fun `openrouter free_only filters paid and auto models and blocks paid model dispatch before network call`() = runBlocking {
+        fakeVault.storeCredential("conn-or", "sk-or-test".toCharArray())
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setBody(
+                    """
+                    {
+                      "object": "list",
+                      "data": [
+                        {
+                          "id": "meta-llama/llama-3.3-70b-instruct:free",
+                          "name": "Llama 3.3 70B (free)",
+                          "pricing": {"prompt": "0", "completion": "0", "request": "0", "image": "0"},
+                          "architecture": {"output_modalities": ["text"]}
+                        },
+                        {
+                          "id": "openrouter/auto",
+                          "pricing": {"prompt": "0", "completion": "0"}
+                        },
+                        {
+                          "id": "openai/gpt-4o",
+                          "pricing": {"prompt": "0.0000025", "completion": "0.00001"}
+                        }
+                      ]
+                    }
+                    """.trimIndent(),
+                ),
+        )
+
+        val openRouterProfile = testProfile(
+            id = "conn-or",
+        ).copy(
+            presetId = FreeProviderPresetId.OPENROUTER_FREE.wireId,
+            billingMode = BillingMode.FREE_ONLY,
+        )
+
+        val probe = gateway.probeConnection(openRouterProfile) as GatewayProbeResult.Verified
+        assertEquals(1, probe.models.size)
+        assertEquals("meta-llama/llama-3.3-70b-instruct:free", probe.models.single().id)
+        assertEquals(BillingTier.FREE, probe.models.single().billingTier)
+        assertEquals(BillingConfidence.VERIFIED_ZERO_PRICE, probe.models.single().billingConfidence)
+        assertEquals("openrouter", probe.models.single().sourceId)
+
+        // Dispatching a paid model under FREE_ONLY fails closed with HTTP 403 without hitting network
+        val beforeCount = server.requestCount
+        val blockedEvents = gateway.streamCompletion(
+            openRouterProfile.copy(discoveredModels = probe.models),
+            GatewayChatRequest(
+                requestId = "req-paid-blocked",
+                modelId = "openai/gpt-4o",
+                messages = listOf(GatewayChatMessage(GatewayMessageRole.USER, "Hi")),
+            ),
+        ).toList()
+        val failed = blockedEvents.single() as GatewayStreamEvent.Failed
+        assertTrue(failed.failure is GatewayFailure.Http)
+        assertEquals(403, (failed.failure as GatewayFailure.Http).httpStatus)
+        assertEquals(beforeCount, server.requestCount)
+    }
+
+    @Test
+    fun `expired oauth_pkce_keystore credential fails closed pre-dispatch without network call`() = runBlocking {
+        fakeVault.storeCredential("conn-oauth", "sk_live_expired".toCharArray())
+        val timedGateway = OpenAiCompatibleGateway(
+            descriptor = testDescriptor,
+            credentialVault = fakeVault,
+            clientFactory = ProviderHttpClientFactory(
+                baseClient = OkHttpClient.Builder()
+                    .connectTimeout(2, TimeUnit.SECONDS)
+                    .readTimeout(2, TimeUnit.SECONDS)
+                    .followRedirects(false)
+                    .followSslRedirects(false)
+                    .build(),
+            ),
+            clock = { 5_000L },
+        )
+
+        val expiredProfile = testProfile(
+            id = "conn-oauth",
+            authScheme = AuthScheme.OAUTH_PKCE_KEYSTORE,
+        ).copy(
+            presetId = FreeProviderPresetId.POLLINATIONS_BYOP.wireId,
+            billingMode = BillingMode.ALLOW_PAID,
+            oauthMetadata = OAuthConnectionMetadata(
+                providerId = "pollinations",
+                issuedAtEpochMs = 1_000L,
+                expiresAtEpochMs = 4_000L,
+                supportsRefresh = false,
+                expiryState = OAuthExpiryState.KNOWN,
+            ),
+        )
+
+        val events = timedGateway.streamCompletion(
+            expiredProfile,
+            GatewayChatRequest(
+                requestId = "req-expired",
+                modelId = "openai",
+                messages = listOf(GatewayChatMessage(GatewayMessageRole.USER, "Hi")),
+            ),
+        ).toList()
+        val failed = events.single() as GatewayStreamEvent.Failed
+        assertTrue(failed.failure is GatewayFailure.Authentication)
+        assertTrue(failed.failure.userMessage.contains("expired", ignoreCase = true))
+        assertEquals(0, server.requestCount)
+
+        // Unknown OAuth expiry fails closed pre-network on both probe and dispatch
+        val unknownExpiryProfile = expiredProfile.copy(
+            oauthMetadata = OAuthConnectionMetadata(
+                providerId = "pollinations",
+                issuedAtEpochMs = 1_000L,
+                expiresAtEpochMs = null,
+                supportsRefresh = false,
+                expiryState = OAuthExpiryState.UNKNOWN,
+            ),
+        )
+        val unknownProbe = timedGateway.probeConnection(unknownExpiryProfile) as GatewayProbeResult.Failed
+        assertTrue(unknownProbe.failure is GatewayFailure.Authentication)
+        val unknownDispatch = timedGateway.streamCompletion(
+            unknownExpiryProfile,
+            GatewayChatRequest(
+                requestId = "req-unknown-exp",
+                modelId = "openai",
+                messages = listOf(GatewayChatMessage(GatewayMessageRole.USER, "Hi")),
+            ),
+        ).toList().single() as GatewayStreamEvent.Failed
+        assertTrue(unknownDispatch.failure is GatewayFailure.Authentication)
+        assertEquals(0, server.requestCount)
+
+        // Pollinations BYOP under FREE_ONLY fails closed pre-network on both probe and dispatch
+        val freeOnlyPollinations = expiredProfile.copy(
+            billingMode = BillingMode.FREE_ONLY,
+            oauthMetadata = OAuthConnectionMetadata(
+                providerId = "pollinations",
+                issuedAtEpochMs = 1_000L,
+                expiresAtEpochMs = 10_000L,
+                supportsRefresh = false,
+                expiryState = OAuthExpiryState.KNOWN,
+            ),
+        )
+        val pollProbeBlocked = timedGateway.probeConnection(freeOnlyPollinations) as GatewayProbeResult.Failed
+        assertTrue(pollProbeBlocked.failure is GatewayFailure.Http)
+        assertEquals(403, (pollProbeBlocked.failure as GatewayFailure.Http).httpStatus)
+        val pollDispatchBlocked = timedGateway.sendCompletion(
+            freeOnlyPollinations,
+            GatewayChatRequest(
+                requestId = "req-free-poll",
+                modelId = "openai",
+                messages = listOf(GatewayChatMessage(GatewayMessageRole.USER, "Hi")),
+            ),
+        ) as GatewayChatResponse.Failed
+        assertTrue(pollDispatchBlocked.failure is GatewayFailure.Http)
+        assertEquals(403, (pollDispatchBlocked.failure as GatewayFailure.Http).httpStatus)
+        assertEquals(0, server.requestCount)
+    }
+
+    @Test
+    fun `unknown remote provider with null sourceId fails closed pre-network while local self_hosted remains operational in free_only`() = runBlocking {
+        fakeVault.storeCredential("conn-unknown-remote", "sk-unknown".toCharArray())
+        val unknownRemote = testProfile(
+            id = "conn-unknown-remote",
+            baseUrl = "https://api.together.xyz/v1",
+        ).copy(
+            presetId = null,
+            billingMode = BillingMode.FREE_ONLY,
+            discoveredModels = listOf(
+                ModelDescriptor(
+                    id = "meta-llama/Llama-3-70b",
+                    displayName = "Llama 3 70B",
+                    sourceConnectionId = "conn-unknown-remote",
+                    billingTier = BillingTier.FREE,
+                    billingConfidence = BillingConfidence.VERIFIED_ZERO_PRICE,
+                ),
+            ),
+        )
+
+        val probeBlocked = gateway.probeConnection(unknownRemote) as GatewayProbeResult.Failed
+        assertTrue(probeBlocked.failure is GatewayFailure.Http)
+        val probeHttp = probeBlocked.failure as GatewayFailure.Http
+        assertEquals(403, probeHttp.httpStatus)
+        assertEquals("BILLING_MODE_FREE_ONLY_BLOCKED", probeHttp.providerCode)
+
+        val catalogBlocked = gateway.fetchCatalog(unknownRemote)
+        assertTrue(catalogBlocked is ModelCatalogState.Error)
+
+        val streamBlocked = gateway.streamCompletion(
+            unknownRemote,
+            GatewayChatRequest(
+                requestId = "req-unknown-stream",
+                modelId = "meta-llama/Llama-3-70b",
+                messages = listOf(GatewayChatMessage(GatewayMessageRole.USER, "Hi")),
+            ),
+        ).toList().single() as GatewayStreamEvent.Failed
+        assertTrue(streamBlocked.failure is GatewayFailure.Http)
+        assertEquals(403, (streamBlocked.failure as GatewayFailure.Http).httpStatus)
+
+        val sendBlocked = gateway.sendCompletion(
+            unknownRemote,
+            GatewayChatRequest(
+                requestId = "req-unknown-send",
+                modelId = "meta-llama/Llama-3-70b",
+                messages = listOf(GatewayChatMessage(GatewayMessageRole.USER, "Hi")),
+            ),
+        ) as GatewayChatResponse.Failed
+        assertTrue(sendBlocked.failure is GatewayFailure.Http)
+        assertEquals(403, (sendBlocked.failure as GatewayFailure.Http).httpStatus)
+        assertEquals(0, server.requestCount)
+
+        // Legitimate SELF_HOSTED loopback connection works under FREE_ONLY without pricing metadata
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setBody(
+                    """
+                    {
+                      "object": "list",
+                      "data": [
+                        {"id": "llama3.2:latest", "owned_by": "ollama"},
+                        {"id": "proxied-paid", "paid_only": true}
+                      ]
+                    }
+                    """.trimIndent(),
+                ),
+        )
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .addHeader("Content-Type", "text/event-stream")
+                .setBody(
+                    "data: {\"id\":\"1\",\"choices\":[{\"delta\":{\"content\":\"Local ok\"}}]}\n\n" +
+                        "data: [DONE]\n\n",
+                ),
+        )
+
+        val localOllama = testProfile(
+            id = "conn-local-ollama",
+            authScheme = AuthScheme.NONE_LOCAL,
+            baseUrl = server.url("/v1").toString().trimEnd('/'),
+        ).copy(
+            kind = ProviderKind.SELF_HOSTED,
+            presetId = null,
+            billingMode = BillingMode.FREE_ONLY,
+        )
+
+        val probeOk = gateway.probeConnection(localOllama) as GatewayProbeResult.Verified
+        assertEquals(listOf("llama3.2:latest"), probeOk.models.map { it.id })
+        assertEquals(BillingTier.FREE, probeOk.models.single().billingTier)
+
+        val streamEvents = gateway.streamCompletion(
+            localOllama.copy(discoveredModels = probeOk.models),
+            GatewayChatRequest(
+                requestId = "req-local-ok",
+                modelId = "llama3.2:latest",
+                messages = listOf(GatewayChatMessage(GatewayMessageRole.USER, "Hi")),
+            ),
+        ).toList()
+        assertTrue(streamEvents.any { it is GatewayStreamEvent.Delta && it.text == "Local ok" })
+        assertTrue(streamEvents.any { it is GatewayStreamEvent.Completed })
     }
 }

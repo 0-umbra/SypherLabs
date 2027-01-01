@@ -11,6 +11,7 @@ import androidx.datastore.preferences.core.stringSetPreferencesKey
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.map
+import labs.sypher.app.domain.model.BillingMode
 import labs.sypher.app.domain.model.OnboardingStepId
 import labs.sypher.app.domain.model.ThemeMode
 import labs.sypher.app.domain.model.UserPreferences
@@ -44,6 +45,9 @@ class DataStorePreferencesRepository(
             val activeModelId = prefs[KEY_ACTIVE_MODEL_ID]?.takeIf { it.isNotBlank() }
             val hasChosenAccess = prefs[KEY_HAS_CHOSEN_ACCESS] ?: false
             val cloudEndpointOverride = prefs[KEY_CLOUD_ENDPOINT_OVERRIDE]?.takeIf { it.isNotBlank() }
+            val defaultBillingMode = prefs[KEY_DEFAULT_BILLING_MODE]
+                ?.let { raw -> BillingMode.fromWire(raw).takeIf { it != BillingMode.UNKNOWN } }
+                ?: BillingMode.FREE_ONLY
 
             UserPreferences(
                 themeMode = theme,
@@ -54,6 +58,7 @@ class DataStorePreferencesRepository(
                 activeModelId = activeModelId,
                 hasChosenAccessMode = hasChosenAccess,
                 cloudEndpointOverride = cloudEndpointOverride,
+                defaultBillingMode = defaultBillingMode,
             )
         }
 
@@ -131,6 +136,12 @@ class DataStorePreferencesRepository(
         }
     }
 
+    override suspend fun setDefaultBillingMode(mode: BillingMode) {
+        dataStore.edit { prefs ->
+            prefs[KEY_DEFAULT_BILLING_MODE] = mode.name
+        }
+    }
+
     private companion object {
         val KEY_THEME_MODE = stringPreferencesKey("theme_mode")
         val KEY_COMPACT_DENSITY = booleanPreferencesKey("compact_density")
@@ -140,20 +151,22 @@ class DataStorePreferencesRepository(
         val KEY_ACTIVE_MODEL_ID = stringPreferencesKey("active_model_id")
         val KEY_HAS_CHOSEN_ACCESS = booleanPreferencesKey("has_chosen_access_mode_v4")
         val KEY_CLOUD_ENDPOINT_OVERRIDE = stringPreferencesKey("cloud_endpoint_override_v4")
+        val KEY_DEFAULT_BILLING_MODE = stringPreferencesKey("default_billing_mode_v6")
     }
 }
 
 /**
- * Performs non-destructive, idempotent workspace migrations from v0.1.0/v0.2.0/v0.3.0/v0.4.0
- * DataStore layouts to v0.5.0 while preserving all existing connections, preferences,
- * Keystore vault references, agent blueprints, cloud preferences, and legacy local BYOK chat history.
+ * Performs non-destructive, idempotent workspace migrations across schema versions
+ * (`v1..v5 -> v6`) while preserving all existing connections, preferences,
+ * Keystore vault references, agent blueprints, cloud preferences, and local BYOK chat history.
  */
 object WorkspaceDataMigrator {
-    const val CURRENT_SCHEMA_VERSION = 5
+    const val CURRENT_SCHEMA_VERSION = 6
 
     private val KEY_SCHEMA_VERSION = intPreferencesKey("workspace_schema_version")
     private val KEY_LEGACY_CHAT_HISTORY = stringPreferencesKey("chat_session_messages_v1")
     private val KEY_ACTIVE_CONNECTION_ID = stringPreferencesKey("active_connection_id")
+    private val KEY_DEFAULT_BILLING_MODE = stringPreferencesKey("default_billing_mode_v6")
 
     suspend fun migrateIfNeeded(dataStore: DataStore<Preferences>) {
         dataStore.edit { prefs ->
@@ -162,17 +175,22 @@ object WorkspaceDataMigrator {
                 return@edit
             }
 
-            // Preserve all legacy v0.1.0–v0.4.0 keys untouched:
+            // Preserve all legacy v0.1.0–v0.5.0 keys untouched:
             // - theme_mode, compact_density, show_technical_details
             // - completed_onboarding_steps, active_connection_id, active_model_id
             // - has_chosen_access_mode_v4, cloud_endpoint_override_v4
-            // - connection_profiles_v1 (plus any v0.2.0 legacy entries decoded automatically)
+            // - connection_profiles_v1 / connection_profiles_v2
             // - agent_blueprints_v1
-            // - chat_session_messages_v1 (preserved intact for BYOK/local history continuity)
+            // - chat_session_messages_v1
+            // - account_chat_cache_v4_* and sypher_cloud_*_v4
             val hasLegacyChat = !prefs[KEY_LEGACY_CHAT_HISTORY].isNullOrBlank()
             val hasActiveByok = !prefs[KEY_ACTIVE_CONNECTION_ID].isNullOrBlank()
             if (hasLegacyChat && !hasActiveByok) {
-                // Keep existing local BYOK history clearly separate from Guest Cloud state without deleting it.
+                // Keep existing local BYOK history separate from Guest Cloud state without deleting it.
+            }
+
+            if (prefs[KEY_DEFAULT_BILLING_MODE].isNullOrBlank()) {
+                prefs[KEY_DEFAULT_BILLING_MODE] = BillingMode.FREE_ONLY.name
             }
 
             prefs[KEY_SCHEMA_VERSION] = CURRENT_SCHEMA_VERSION

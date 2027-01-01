@@ -21,6 +21,9 @@ import labs.sypher.app.data.gateway.InMemoryEncryptedCredentialStore
 import labs.sypher.app.data.gateway.KeyMaterialProvider
 import labs.sypher.app.data.gateway.Phase2ProviderGatewayRegistry
 import labs.sypher.app.data.network.ProviderHttpClientFactory
+import labs.sypher.app.data.oauth.InMemoryOAuthPendingStore
+import labs.sypher.app.data.oauth.PollinationsOAuthConfig
+import labs.sypher.app.data.oauth.PollinationsOAuthCoordinator
 import labs.sypher.app.data.repository.FoundationAgentRepository
 import labs.sypher.app.data.repository.FoundationConnectionRepository
 import labs.sypher.app.data.repository.InMemoryAgentBlueprintStore
@@ -31,6 +34,7 @@ import labs.sypher.app.data.repository.PersistentChatRepository
 import labs.sypher.app.data.repository.ChatHistoryStore
 import labs.sypher.app.domain.model.ActiveChatSelection
 import labs.sypher.app.domain.model.AuthScheme
+import labs.sypher.app.domain.model.BillingMode
 import labs.sypher.app.domain.model.ChatDispatchResult
 import labs.sypher.app.domain.model.ChatMessage
 import labs.sypher.app.domain.model.ChatMessageStatus
@@ -124,6 +128,10 @@ class Phase2RepositoriesAndViewModelsTest {
 
         override suspend fun setActiveSelection(connectionId: String?, modelId: String?) {
             state.value = state.value.copy(activeConnectionId = connectionId, activeModelId = modelId)
+        }
+
+        override suspend fun setDefaultBillingMode(mode: BillingMode) {
+            state.value = state.value.copy(defaultBillingMode = mode)
         }
 
         override suspend fun resetOnboarding() {
@@ -596,6 +604,75 @@ class Phase2RepositoriesAndViewModelsTest {
                 connectionsVm.uiState.first { it.editor?.authScheme == AuthScheme.NONE_LOCAL }
             }
             assertEquals("", cleared.editor?.apiKeyInput)
+        } finally {
+            collectJob.cancel()
+        }
+    }
+
+    @Test
+    fun `connections viewmodel requires explicit allow_paid opt_in before starting pollinations device flow`() = runBlocking {
+        val clientFactory = ProviderHttpClientFactory(
+            baseClient = OkHttpClient.Builder()
+                .connectTimeout(2, TimeUnit.SECONDS)
+                .readTimeout(2, TimeUnit.SECONDS)
+                .followRedirects(false)
+                .followSslRedirects(false)
+                .build(),
+        )
+        val coordinator = PollinationsOAuthCoordinator(
+            credentialVault = vault,
+            pendingStore = InMemoryOAuthPendingStore(),
+            connectionRepository = connectionRepo,
+            clientFactory = clientFactory,
+            defaultConfig = PollinationsOAuthConfig(
+                deviceCodeEndpoint = server.url("/api/device/code").toString(),
+                tokenEndpoint = server.url("/api/oauth/token").toString(),
+                userinfoEndpoint = server.url("/api/oauth/userinfo").toString(),
+                accountKeyEndpoint = server.url("/api/account/key").toString(),
+                inferenceBaseUrl = server.url("/v1").toString(),
+            ),
+            ioDispatcher = Dispatchers.IO,
+        )
+        val registry = Phase2ProviderGatewayRegistry(vault)
+        val connectionsVm = ConnectionsViewModel(
+            connectionRepository = connectionRepo,
+            gatewayRegistry = registry,
+            credentialVault = vault,
+            preferencesRepository = prefsRepo,
+            oauthCoordinator = coordinator,
+        )
+        val collectJob = launch(start = CoroutineStart.UNDISPATCHED) {
+            connectionsVm.uiState.collect {}
+        }
+        try {
+            // With FREE_ONLY default, tapping Pollinations OAuth opens editor requiring explicit Allow Paid opt-in
+            prefsRepo.setDefaultBillingMode(BillingMode.FREE_ONLY)
+            val launchedUrls = mutableListOf<String>()
+            connectionsVm.startPollinationsOAuth(null) { launchedUrls += it }
+
+            val blockedEditor = withTimeout(5_000) {
+                connectionsVm.uiState.first { it.editor != null }
+            }.editor!!
+            assertEquals(BillingMode.FREE_ONLY, blockedEditor.billingMode)
+            assertTrue(blockedEditor.errors.isNotEmpty())
+            assertEquals(0, server.requestCount)
+            assertTrue(launchedUrls.isEmpty())
+
+            // Switching to Allow Paid permits starting RFC 8628 Device Flow
+            server.enqueue(
+                MockResponse().setResponseCode(200).setBody(
+                    """{"device_code":"d-vm","user_code":"VM00-1234","verification_uri":"${server.url("/device")}","verification_uri_complete":"${server.url("/device?user_code=VM00-1234")}","expires_in":600,"interval":5}""",
+                ),
+            )
+            connectionsVm.updateEditor { it.copy(billingMode = BillingMode.ALLOW_PAID) }
+            connectionsVm.startPollinationsOAuth(null) { launchedUrls += it }
+
+            withTimeout(5_000) {
+                while (launchedUrls.isEmpty()) delay(20)
+            }
+            assertEquals(1, server.requestCount)
+            assertEquals(server.url("/device?user_code=VM00-1234").toString(), launchedUrls.single())
+            coordinator.cancelAuthorization()
         } finally {
             collectJob.cancel()
         }

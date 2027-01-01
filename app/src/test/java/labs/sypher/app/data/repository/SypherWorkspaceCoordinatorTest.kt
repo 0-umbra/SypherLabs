@@ -19,13 +19,20 @@ import labs.sypher.app.data.gateway.Phase2ProviderGatewayRegistry
 import labs.sypher.app.data.network.ProviderHttpClientFactory
 import labs.sypher.app.domain.model.ActiveChatSelection
 import labs.sypher.app.domain.model.AuthScheme
+import labs.sypher.app.domain.model.AvailabilityState
+import labs.sypher.app.domain.model.BillingConfidence
+import labs.sypher.app.domain.model.BillingMode
+import labs.sypher.app.domain.model.BillingTier
 import labs.sypher.app.domain.model.ChatDispatchResult
 import labs.sypher.app.domain.model.ChatMessageStatus
 import labs.sypher.app.domain.model.CloudAuthResult
 import labs.sypher.app.domain.model.CloudAuthState
 import labs.sypher.app.domain.model.CloudCatalogState
+import labs.sypher.app.domain.model.FreeProviderPresetId
 import labs.sypher.app.domain.model.GuestTransferOutcome
 import labs.sypher.app.domain.model.ModelDescriptor
+import labs.sypher.app.domain.model.OAuthConnectionMetadata
+import labs.sypher.app.domain.model.OAuthExpiryState
 import labs.sypher.app.domain.model.OnboardingStepId
 import labs.sypher.app.domain.model.ProviderConnectionDraft
 import labs.sypher.app.domain.model.ProviderKind
@@ -521,5 +528,260 @@ class SypherWorkspaceCoordinatorTest {
             coordinator.cloudCatalogState.first { it is CloudCatalogState.Error && it.isOffline } as CloudCatalogState.Error
         }
         assertTrue(offlineErr.isOffline)
+    }
+
+    @Test
+    fun `cloud models and stream parse Phase 7A billing sources fallback metadata and error codes`() = runBlocking {
+        var nextStreamMode = "fallback_ok"
+        cloudServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val path = request.path.orEmpty()
+                return when {
+                    path == "/v1/auth/guest" -> MockResponse().setResponseCode(201).setBody(
+                        """{"mode":"guest","sessionId":"g-7a","guestId":"g-7a","accessToken":"gt-7a","accessExpiresAtEpochMs":9999999999999,"refreshToken":"rt-7a","refreshExpiresAtEpochMs":9999999999999}""",
+                    )
+                    path.startsWith("/v1/models") -> MockResponse().setResponseCode(200).setBody(
+                        """
+                        {
+                          "status": "ok",
+                          "billingMode": "FREE_ONLY",
+                          "configuredProviders": ["openrouter-free", "groq-free"],
+                          "refreshedAtEpochMs": 1700000123000,
+                          "sources": [
+                            {
+                              "sourceId": "openrouter-free",
+                              "enabled": true,
+                              "availabilityState": "available",
+                              "billingTier": "free",
+                              "billingConfidence": "verified_zero_price"
+                            },
+                            {
+                              "sourceId": "groq-free",
+                              "enabled": true,
+                              "availabilityState": "cooldown",
+                              "cooldownUntilEpochMs": 1700000180000,
+                              "cooldownReason": "RATE_LIMITED",
+                              "billingTier": "free",
+                              "billingConfidence": "operator_asserted_free"
+                            }
+                          ],
+                          "models": [
+                            {
+                              "id": "meta-llama/llama-3.3-70b-instruct:free",
+                              "displayName": "Llama 3.3 70B Free",
+                              "provider": "openrouter",
+                              "sourceId": "openrouter-free",
+                              "upstreamModelId": "meta-llama/llama-3.3-70b-instruct:free",
+                              "billingTier": "free",
+                              "billingConfidence": "verified_zero_price",
+                              "availabilityState": "available"
+                            }
+                          ]
+                        }
+                        """.trimIndent(),
+                    )
+                    path == "/v1/chat/stream" -> {
+                        val reqBody = request.body.readUtf8()
+                        assertTrue(reqBody.contains(""""allowFallback":true"""))
+                        assertFalse(reqBody.contains(""""sourceId":"""))
+                        when (nextStreamMode) {
+                            "fallback_ok" -> MockResponse()
+                                .setResponseCode(200)
+                                .addHeader("Content-Type", "text/event-stream")
+                                .setBody(
+                                    "event: start\n" +
+                                        """data: {"requestId":"r1","modelId":"llama-3.3-70b-versatile","upstreamModelId":"llama-3.3-70b-versatile","provider":"groq","sourceId":"groq-free","billingTier":"free","fallbackUsed":true}""" + "\n\n" +
+                                        "event: delta\n" +
+                                        """data: {"text":"Fallback reply"}""" + "\n\n" +
+                                        "event: done\n" +
+                                        """data: {"requestId":"r1","modelId":"llama-3.3-70b-versatile","upstreamModelId":"llama-3.3-70b-versatile","sourceId":"groq-free","billingTier":"free","fallbackUsed":true,"finishReason":"stop"}""" + "\n\n",
+                                )
+                            "billing_blocked" -> MockResponse()
+                                .setResponseCode(403)
+                                .setBody("""{"error":{"code":"BILLING_GUARD_BLOCKED","message":"Paid route blocked under FREE_ONLY."}}""")
+                            else -> MockResponse()
+                                .setResponseCode(429)
+                                .addHeader("Retry-After", "45")
+                                .setBody("""{"error":{"code":"ALL_FREE_SOURCES_COOLDOWN","message":"All free sources are cooling down.","retryAfterSeconds":45}}""")
+                        }
+                    }
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        val coordinator = createCoordinator()
+        val catalogReady = withTimeout(10_000) {
+            coordinator.cloudCatalogState.first { it is CloudCatalogState.Ready } as CloudCatalogState.Ready
+        }
+        assertEquals(BillingMode.FREE_ONLY, catalogReady.billingMode)
+        assertEquals(1700000123000L, catalogReady.refreshedAtEpochMs)
+        assertEquals(2, catalogReady.sources.size)
+        assertEquals(AvailabilityState.COOLDOWN, catalogReady.sources[1].availabilityState)
+        val model = catalogReady.models.single()
+        assertEquals("openrouter-free", model.sourceId)
+        assertEquals(BillingTier.FREE, model.billingTier)
+        assertEquals(BillingConfidence.VERIFIED_ZERO_PRICE, model.billingConfidence)
+
+        // 1. Stream with automatic cross-source fallback -> assistant message captures fallback model & source
+        val dispatch1 = coordinator.sendMessage("Test fallback")
+        assertTrue(dispatch1 is ChatDispatchResult.Started)
+        withTimeout(10_000) {
+            while (coordinator.isStreaming.first()) delay(20)
+            coordinator.messages.first { it.size == 2 && it.last().status == ChatMessageStatus.COMPLETED }
+        }
+        val assistantMsg = coordinator.messages.first().last()
+        assertEquals("Fallback reply", assistantMsg.content)
+        assertEquals("llama-3.3-70b-versatile", assistantMsg.modelId)
+        assertEquals("groq-free", assistantMsg.sourceId)
+        assertEquals(BillingTier.FREE, assistantMsg.billingTier)
+        assertEquals(true, assistantMsg.fallbackUsed)
+
+        // 2. HTTP 403 BILLING_GUARD_BLOCKED -> FAILED & non-retryable
+        nextStreamMode = "billing_blocked"
+        coordinator.sendMessage("Test 403")
+        withTimeout(10_000) {
+            while (coordinator.isStreaming.first()) delay(20)
+            coordinator.messages.first { it.size == 4 && it.last().status == ChatMessageStatus.FAILED }
+        }
+        val blockedMsg = coordinator.messages.first().last()
+        assertFalse(blockedMsg.retryable)
+        assertTrue(blockedMsg.content.contains("FREE_ONLY"))
+
+        // 3. HTTP 429 ALL_FREE_SOURCES_COOLDOWN -> FAILED & retryable
+        nextStreamMode = "cooldown"
+        coordinator.sendMessage("Test 429")
+        withTimeout(10_000) {
+            while (coordinator.isStreaming.first()) delay(20)
+            coordinator.messages.first { it.size == 6 && it.last().status == ChatMessageStatus.FAILED }
+        }
+        val cooldownMsg = coordinator.messages.first().last()
+        assertTrue(cooldownMsg.retryable)
+        assertTrue(cooldownMsg.content.contains("cooling down"))
+    }
+
+    @Test
+    fun `pinned byok with expired oauth fails closed and never falls back to sypher cloud`() = runBlocking {
+        cloudServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when {
+                request.path == "/v1/auth/guest" -> MockResponse().setResponseCode(201).setBody(
+                    """{"mode":"guest","sessionId":"g-pin","guestId":"g-pin","accessToken":"gt-pin","accessExpiresAtEpochMs":9999999999999,"refreshToken":"rt-pin","refreshExpiresAtEpochMs":9999999999999}""",
+                )
+                request.path?.startsWith("/v1/models") == true -> MockResponse().setResponseCode(200).setBody(
+                    """{"status":"ok","configuredProviders":["openai"],"models":[{"id":"cloud-model","provider":"openai"}]}""",
+                )
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+
+        var currentClockMs = 1_000L
+        val clientFactory = ProviderHttpClientFactory(
+            baseClient = OkHttpClient.Builder()
+                .connectTimeout(2, TimeUnit.SECONDS)
+                .readTimeout(2, TimeUnit.SECONDS)
+                .followRedirects(false)
+                .followSslRedirects(false)
+                .build(),
+        )
+        val timedRegistry = Phase2ProviderGatewayRegistry(
+            credentialVault = vault,
+            clientFactory = clientFactory,
+            clock = { currentClockMs },
+        )
+        val timedConnRepo = FoundationConnectionRepository(
+            store = InMemoryConnectionProfileStore(),
+            gatewayRegistry = timedRegistry,
+            credentialVault = vault,
+            clock = { currentClockMs },
+        )
+        val timedByokRepo = PersistentChatRepository(
+            historyStore = InMemoryChatHistoryStore(),
+            connectionRepository = timedConnRepo,
+            preferencesRepository = prefsRepo,
+            gatewayRegistry = timedRegistry,
+            repositoryScope = scope,
+            clock = { currentClockMs },
+        )
+        val coordinator = SypherWorkspaceCoordinator(
+            apiClient = SypherCloudApiClient(clientFactory = clientFactory),
+            sessionVault = sessionVault,
+            accountCacheStore = accountCache,
+            preferencesRepository = prefsRepo,
+            connectionRepository = timedConnRepo,
+            byokChatRepository = timedByokRepo,
+            buildCloudBaseUrl = cloudServer.url("").toString().trimEnd('/'),
+            scope = scope,
+            clock = { currentClockMs },
+        )
+        withTimeout(10_000) {
+            coordinator.cloudCatalogState.first { it is CloudCatalogState.Ready }
+        }
+
+        val savedOAuth = timedConnRepo.saveConnection(
+            draft = ProviderConnectionDraft(
+                displayName = "Pollinations BYOP",
+                kind = ProviderKind.OPENAI_COMPATIBLE,
+                baseUrl = byokServer.url("/v1").toString(),
+                authScheme = AuthScheme.OAUTH_PKCE_KEYSTORE,
+                presetId = FreeProviderPresetId.POLLINATIONS_BYOP.wireId,
+                billingMode = BillingMode.ALLOW_PAID,
+                oauthMetadata = OAuthConnectionMetadata(
+                    providerId = "pollinations",
+                    issuedAtEpochMs = 1_000L,
+                    expiresAtEpochMs = 5_000L,
+                    supportsRefresh = false,
+                    expiryState = OAuthExpiryState.KNOWN,
+                ),
+            ),
+            apiKey = "sk_live_pollinations_token".toCharArray(),
+        ) as ConnectionMutationResult.Saved
+
+        prefsRepo.setActiveSelection(savedOAuth.profile.id, "openai")
+
+        val unverifiedSelection = withTimeout(5_000) {
+            coordinator.activeSelection.first { it is ActiveChatSelection.Unavailable } as ActiveChatSelection.Unavailable
+        }
+        assertEquals("Pinned Connection Not Verified", unverifiedSelection.headline)
+
+        // Probe while token is valid (currentClockMs = 1_000L < 5_000L) -> becomes Ready
+        byokServer.enqueue(
+            MockResponse().setResponseCode(200).setBody("""{"data":[{"id":"openai","paid_only":false}]}"""),
+        )
+        timedConnRepo.probeConnection(savedOAuth.profile.id)
+
+        val readySelection = withTimeout(5_000) {
+            coordinator.activeSelection.first { it is ActiveChatSelection.Ready } as ActiveChatSelection.Ready
+        }
+        assertEquals(savedOAuth.profile.id, readySelection.connection.id)
+
+        // Advance clock past expiresAtEpochMs and re-evaluate -> MUST fail closed, never fallback to Sypher Cloud!
+        currentClockMs = 6_000L
+        prefsRepo.setShowTechnicalDetails(false)
+
+        val expiredSelection = withTimeout(5_000) {
+            coordinator.activeSelection.first { it is ActiveChatSelection.Unavailable } as ActiveChatSelection.Unavailable
+        }
+        assertEquals("OAuth Credential Expired", expiredSelection.headline)
+
+        // Attempting to save Pollinations BYOP under FREE_ONLY is rejected by EndpointValidator
+        val freeOnlyPollSave = timedConnRepo.saveConnection(
+            draft = ProviderConnectionDraft(
+                displayName = "Pollinations Free Blocked",
+                kind = ProviderKind.OPENAI_COMPATIBLE,
+                baseUrl = byokServer.url("/v1").toString(),
+                authScheme = AuthScheme.OAUTH_PKCE_KEYSTORE,
+                presetId = FreeProviderPresetId.POLLINATIONS_BYOP.wireId,
+                billingMode = BillingMode.FREE_ONLY,
+                oauthMetadata = OAuthConnectionMetadata(
+                    providerId = "pollinations",
+                    issuedAtEpochMs = 1_000L,
+                    expiresAtEpochMs = 10_000L,
+                    supportsRefresh = false,
+                    expiryState = OAuthExpiryState.KNOWN,
+                ),
+            ),
+            apiKey = "sk_live_pollinations_token".toCharArray(),
+        )
+        assertTrue(freeOnlyPollSave is ConnectionMutationResult.ValidationError)
     }
 }
