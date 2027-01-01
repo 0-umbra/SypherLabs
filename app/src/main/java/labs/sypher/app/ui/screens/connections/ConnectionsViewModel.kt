@@ -16,6 +16,7 @@ import labs.sypher.app.data.oauth.OAuthStartOutcome
 import labs.sypher.app.data.oauth.PollinationsOAuthCoordinator
 import labs.sypher.app.domain.gateway.CredentialVault
 import labs.sypher.app.domain.gateway.CredentialVaultPosture
+import labs.sypher.app.domain.gateway.FreeBillingPolicy
 import labs.sypher.app.domain.gateway.ProviderGatewayRegistry
 import labs.sypher.app.domain.model.AuthScheme
 import labs.sypher.app.domain.model.BillingConfidence
@@ -23,7 +24,6 @@ import labs.sypher.app.domain.model.BillingMode
 import labs.sypher.app.domain.model.BillingTier
 import labs.sypher.app.domain.model.CredentialStorageState
 import labs.sypher.app.domain.model.FreeProviderPreset
-import labs.sypher.app.domain.model.FreeProviderPresetId
 import labs.sypher.app.domain.model.FreeProviderPresets
 import labs.sypher.app.domain.model.GatewayProbeResult
 import labs.sypher.app.domain.model.OAuthConnectionMetadata
@@ -482,11 +482,9 @@ class ConnectionsViewModel(
 
     fun setActiveConnection(profile: ProviderConnectionProfile) {
         if (!profile.isVerified || profile.isAuthExpired()) return
-        if (profile.billingMode == BillingMode.FREE_ONLY &&
-            FreeProviderPresetId.fromWire(profile.presetId) == FreeProviderPresetId.POLLINATIONS_BYOP
-        ) {
-            statusNotice.value =
-                "Pollinations BYOP is excluded from FREE_ONLY mode. Edit the connection and switch Billing Policy to Allow Paid."
+        val probeBlock = FreeBillingPolicy.assertProbeAllowed(profile)
+        if (probeBlock != null) {
+            statusNotice.value = probeBlock.userMessage
             return
         }
         viewModelScope.launch {

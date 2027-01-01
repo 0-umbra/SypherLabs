@@ -314,5 +314,239 @@ class FreeBillingPolicyTest {
         assertNotNull(blockedPaidModel)
         assertTrue(blockedPaidModel is GatewayFailure.Http)
         assertEquals(403, (blockedPaidModel as GatewayFailure.Http).httpStatus)
+
+        // Legacy CONSERVATIVE_FALLBACK resolves to UNKNOWN and fails closed
+        val legacyConservative = allowPaidOAuth.copy(
+            oauthMetadata = OAuthConnectionMetadata(
+                providerId = "pollinations",
+                issuedAtEpochMs = 1_000L,
+                expiresAtEpochMs = 99_000L,
+                supportsRefresh = false,
+                expiryState = OAuthExpiryState.CONSERVATIVE_FALLBACK,
+            ),
+        )
+        assertTrue(legacyConservative.isAuthExpired(nowEpochMs = 1_500L))
+        assertTrue(FreeBillingPolicy.assertDispatchEligible(legacyConservative, "openai", nowEpochMs = 1_500L) is GatewayFailure.Authentication)
+    }
+
+    @Test
+    fun `unknown remote providers with null sourceId fail closed on probe and dispatch in free_only`() {
+        val unknownRemoteHosts = listOf(
+            profile(
+                id = "unknown-compat",
+                kind = ProviderKind.OPENAI_COMPATIBLE,
+                baseUrl = "https://api.together.xyz/v1",
+                presetId = null,
+                billingMode = BillingMode.FREE_ONLY,
+            ),
+            profile(
+                id = "unknown-custom",
+                kind = ProviderKind.CUSTOM_BASE_URL,
+                baseUrl = "https://gateway.unverified.example/v1",
+                presetId = null,
+                billingMode = BillingMode.FREE_ONLY,
+            ),
+            profile(
+                id = "unknown-cloud",
+                kind = ProviderKind.CLOUD_API,
+                baseUrl = "https://inference.paid-vendor.example/v1",
+                presetId = null,
+                billingMode = BillingMode.FREE_ONLY,
+            ),
+            profile(
+                id = "unknown-gemini-proxy",
+                kind = ProviderKind.GOOGLE_GEMINI,
+                baseUrl = "https://gemini-proxy.example.com",
+                authScheme = AuthScheme.CUSTOM_HEADER_KEYSTORE,
+                presetId = null,
+                billingMode = BillingMode.FREE_ONLY,
+            ),
+            profile(
+                id = "self-hosted-disguised-remote",
+                kind = ProviderKind.SELF_HOSTED,
+                baseUrl = "https://api.together.xyz/v1",
+                presetId = null,
+                billingMode = BillingMode.FREE_ONLY,
+            ),
+            profile(
+                id = "preset-host-mismatch",
+                kind = ProviderKind.OPENAI_COMPATIBLE,
+                baseUrl = "https://evil-paid-proxy.example.com/v1",
+                presetId = FreeProviderPresetId.OPENROUTER_FREE.wireId,
+                billingMode = BillingMode.FREE_ONLY,
+            ),
+        )
+
+        unknownRemoteHosts.forEach { unknown ->
+            assertNull("Expected null sourceId for ${unknown.id}", FreeBillingPolicy.resolveSourceId(unknown))
+            assertEquals(
+                "Expected UNKNOWN_REMOTE_PROVIDER for ${unknown.id}",
+                BillingProviderClassification.UNKNOWN_REMOTE_PROVIDER,
+                FreeBillingPolicy.classifyProvider(unknown),
+            )
+
+            // Probe path must reject fail-closed in FREE_ONLY
+            val probeErr = FreeBillingPolicy.assertProbeAllowed(unknown, nowEpochMs = 1_500L)
+            assertTrue("Expected Http failure on probe for ${unknown.id}", probeErr is GatewayFailure.Http)
+            assertEquals(403, (probeErr as GatewayFailure.Http).httpStatus)
+            assertEquals("BILLING_MODE_FREE_ONLY_BLOCKED", probeErr.providerCode)
+
+            // Model evaluation must reject even if upstream returns $0.00 pricing / paid_only=false
+            val modelEval = FreeBillingPolicy.evaluateOpenAiCompatibleModel(
+                profile = unknown,
+                modelId = "llama-3.3-70b",
+                pricingFields = mapOf("prompt" to "0", "completion" to "0"),
+                outputModalities = listOf("text"),
+                paidOnly = false,
+                active = true,
+            )
+            assertFalse("Expected ineligible model in FREE_ONLY for ${unknown.id}", modelEval.eligible)
+            assertFalse(modelEval.billingTier == BillingTier.FREE)
+
+            // Dispatch path must reject fail-closed even if discoveredModels claims VERIFIED_ZERO_PRICE
+            val withSpoofedModel = unknown.copy(
+                discoveredModels = listOf(
+                    ModelDescriptor(
+                        id = "llama-3.3-70b",
+                        displayName = "Llama",
+                        sourceConnectionId = unknown.id,
+                        billingTier = BillingTier.FREE,
+                        billingConfidence = BillingConfidence.VERIFIED_ZERO_PRICE,
+                    ),
+                ),
+            )
+            val dispatchErr = FreeBillingPolicy.assertDispatchEligible(
+                profile = withSpoofedModel,
+                modelId = "llama-3.3-70b",
+                nowEpochMs = 1_500L,
+            )
+            assertTrue("Expected Http failure on dispatch for ${unknown.id}", dispatchErr is GatewayFailure.Http)
+            assertEquals(403, (dispatchErr as GatewayFailure.Http).httpStatus)
+            assertEquals("BILLING_MODE_FREE_ONLY_BLOCKED", dispatchErr.providerCode)
+
+            // Same remote endpoints remain permitted when explicitly configured as ALLOW_PAID or UNKNOWN
+            assertNull(FreeBillingPolicy.assertProbeAllowed(withSpoofedModel.copy(billingMode = BillingMode.ALLOW_PAID)))
+            assertNull(FreeBillingPolicy.assertDispatchEligible(withSpoofedModel.copy(billingMode = BillingMode.ALLOW_PAID), "llama-3.3-70b"))
+            assertNull(FreeBillingPolicy.assertProbeAllowed(withSpoofedModel.copy(billingMode = BillingMode.UNKNOWN)))
+            assertNull(FreeBillingPolicy.assertDispatchEligible(withSpoofedModel.copy(billingMode = BillingMode.UNKNOWN), "llama-3.3-70b"))
+        }
+
+        // Custom Gemini proxy must also be rejected by evaluateGeminiModel under FREE_ONLY
+        val geminiProxyEval = FreeBillingPolicy.evaluateGeminiModel(
+            profile = unknownRemoteHosts.first { it.id == "unknown-gemini-proxy" },
+            modelId = "gemini-2.5-flash",
+        )
+        assertFalse(geminiProxyEval.eligible)
+    }
+
+    @Test
+    fun `explicitly supported self_hosted and local connections are preserved across free_only and allow_paid`() {
+        val localSelfHostedProfiles = listOf(
+            profile(
+                id = "sh-loopback-http",
+                kind = ProviderKind.SELF_HOSTED,
+                baseUrl = "http://127.0.0.1:11434/v1",
+                authScheme = AuthScheme.NONE_LOCAL,
+                presetId = null,
+                billingMode = BillingMode.FREE_ONLY,
+            ),
+            profile(
+                id = "sh-localhost-https",
+                kind = ProviderKind.SELF_HOSTED,
+                baseUrl = "https://localhost:8443/v1",
+                authScheme = AuthScheme.NONE_LOCAL,
+                presetId = null,
+                billingMode = BillingMode.FREE_ONLY,
+            ),
+            profile(
+                id = "sh-ipv6-loopback",
+                kind = ProviderKind.SELF_HOSTED,
+                baseUrl = "https://[::1]:8443/v1",
+                authScheme = AuthScheme.NONE_LOCAL,
+                presetId = null,
+                billingMode = BillingMode.FREE_ONLY,
+            ),
+            profile(
+                id = "sh-lan-ip",
+                kind = ProviderKind.SELF_HOSTED,
+                baseUrl = "https://192.168.1.42:8443/v1",
+                authScheme = AuthScheme.BEARER_KEYSTORE,
+                presetId = null,
+                billingMode = BillingMode.FREE_ONLY,
+            ),
+            profile(
+                id = "sh-mdns-lan",
+                kind = ProviderKind.SELF_HOSTED,
+                baseUrl = "https://ollama.local:8443/v1",
+                authScheme = AuthScheme.NONE_LOCAL,
+                presetId = null,
+                billingMode = BillingMode.FREE_ONLY,
+            ),
+        )
+
+        localSelfHostedProfiles.forEach { sh ->
+            assertEquals(
+                "Expected SELF_HOSTED_OR_LOCAL for ${sh.id}",
+                BillingProviderClassification.SELF_HOSTED_OR_LOCAL,
+                FreeBillingPolicy.classifyProvider(sh),
+            )
+            assertNull("Probe should be allowed for ${sh.id}", FreeBillingPolicy.assertProbeAllowed(sh, nowEpochMs = 1_500L))
+
+            // Typical Ollama / vLLM /models entry without pricing fields works in FREE_ONLY
+            val eval = FreeBillingPolicy.evaluateOpenAiCompatibleModel(
+                profile = sh,
+                modelId = "llama3.2:latest",
+                pricingFields = null,
+                outputModalities = null,
+                paidOnly = null,
+                active = true,
+            )
+            assertTrue("Expected eligible local model for ${sh.id}", eval.eligible)
+            assertEquals(BillingTier.FREE, eval.billingTier)
+            assertEquals(BillingConfidence.OPERATOR_ASSERTED_FREE, eval.billingConfidence)
+
+            // Discovered local model can be dispatched under FREE_ONLY
+            val ready = sh.copy(
+                discoveredModels = listOf(
+                    ModelDescriptor(
+                        id = "llama3.2:latest",
+                        displayName = "llama3.2:latest",
+                        sourceConnectionId = sh.id,
+                        billingTier = eval.billingTier,
+                        billingConfidence = eval.billingConfidence,
+                    ),
+                ),
+            )
+            assertNull(FreeBillingPolicy.assertDispatchEligible(ready, "llama3.2:latest", nowEpochMs = 1_500L))
+
+            // Explicit paid_only / non-zero pricing on a self-hosted proxy is still blocked in FREE_ONLY
+            val paidLocalEval = FreeBillingPolicy.evaluateOpenAiCompatibleModel(
+                profile = sh,
+                modelId = "proxied-paid",
+                pricingFields = mapOf("prompt" to "0.01", "completion" to "0.02"),
+                outputModalities = null,
+                paidOnly = true,
+                active = true,
+            )
+            assertFalse(paidLocalEval.eligible)
+            assertEquals(BillingTier.PAID, paidLocalEval.billingTier)
+
+            // Default UNKNOWN and ALLOW_PAID modes preserve standard behavior without pricing requirements
+            val unknownMode = sh.copy(billingMode = BillingMode.UNKNOWN)
+            assertNull(FreeBillingPolicy.assertProbeAllowed(unknownMode, nowEpochMs = 1_500L))
+            assertNull(FreeBillingPolicy.assertDispatchEligible(unknownMode, "llama3.2:latest", nowEpochMs = 1_500L))
+        }
+
+        val onDevice = profile(
+            id = "local-on-device",
+            kind = ProviderKind.LOCAL_INFERENCE,
+            baseUrl = "local://on-device",
+            authScheme = AuthScheme.NONE_LOCAL,
+            presetId = null,
+            billingMode = BillingMode.FREE_ONLY,
+        )
+        assertEquals(BillingProviderClassification.SELF_HOSTED_OR_LOCAL, FreeBillingPolicy.classifyProvider(onDevice))
+        assertNull(FreeBillingPolicy.assertProbeAllowed(onDevice, nowEpochMs = 1_500L))
+        assertNull(FreeBillingPolicy.assertDispatchEligible(onDevice, "gemma-local", nowEpochMs = 1_500L))
     }
 }

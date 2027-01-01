@@ -5,6 +5,7 @@ import labs.sypher.app.domain.model.AvailabilityState
 import labs.sypher.app.domain.model.BillingConfidence
 import labs.sypher.app.domain.model.BillingMode
 import labs.sypher.app.domain.model.BillingTier
+import labs.sypher.app.domain.model.EndpointClassification
 import labs.sypher.app.domain.model.FreeProviderPresetId
 import labs.sypher.app.domain.model.GatewayFailure
 import labs.sypher.app.domain.model.ModelDescriptor
@@ -12,6 +13,13 @@ import labs.sypher.app.domain.model.OAuthExpiryState
 import labs.sypher.app.domain.model.ProviderConnectionProfile
 import labs.sypher.app.domain.model.ProviderKind
 import java.net.URI
+
+enum class BillingProviderClassification {
+    KNOWN_FREE_PROVIDER,
+    KNOWN_PAID_OR_EXCLUDED_PROVIDER,
+    SELF_HOSTED_OR_LOCAL,
+    UNKNOWN_REMOTE_PROVIDER,
+}
 
 data class ModelBillingEvaluation(
     val eligible: Boolean,
@@ -22,8 +30,13 @@ data class ModelBillingEvaluation(
 )
 
 /**
- * Pure domain billing guard enforcing strict FREE_ONLY constraints on free-provider presets
- * and OAuth BYOP / token-expiry boundaries while preserving existing BYOK & self-hosted endpoints.
+ * Pure domain billing guard enforcing strict FREE_ONLY constraints with fail-closed provider
+ * classification:
+ * - Known supported free providers (`openrouter`, `groq`, `gemini`): apply provider-specific rules.
+ * - Explicitly supported self-hosted/local connections (`LOCAL_INFERENCE` with `local://`, or
+ *   `SELF_HOSTED` on loopback/private-LAN endpoints): preserved under local-hardware policy.
+ * - Known paid/excluded (`anthropic`, `openai`, `pollinations`, OAuth BYOP) and unknown remote
+ *   providers (`sourceId == null`): fail closed in `FREE_ONLY` across both probe and dispatch.
  */
 object FreeBillingPolicy {
 
@@ -82,24 +95,85 @@ object FreeBillingPolicy {
     }
 
     fun resolveSourceId(profile: ProviderConnectionProfile): String? {
+        val host = extractHostLower(profile.baseUrl)
+        // Always attribute known paid/excluded hosts regardless of presetId.
+        when {
+            host == "api.anthropic.com" -> return "anthropic"
+            host == "api.openai.com" -> return "openai"
+            host == "gen.pollinations.ai" || host.endsWith(".pollinations.ai") -> return "pollinations"
+        }
+
         val preset = FreeProviderPresetId.fromWire(profile.presetId)
         if (preset != null) {
             return when (preset) {
-                FreeProviderPresetId.OPENROUTER_FREE -> "openrouter"
-                FreeProviderPresetId.GROQ_FREE -> "groq"
-                FreeProviderPresetId.GEMINI_FREE -> "gemini"
                 FreeProviderPresetId.POLLINATIONS_BYOP -> "pollinations"
+                FreeProviderPresetId.OPENROUTER_FREE ->
+                    if (host == "openrouter.ai" || host.endsWith(".openrouter.ai") || EndpointValidator.isLoopbackHost(host)) {
+                        "openrouter"
+                    } else {
+                        null
+                    }
+                FreeProviderPresetId.GROQ_FREE ->
+                    if (host == "api.groq.com" || host.endsWith(".groq.com") || EndpointValidator.isLoopbackHost(host)) {
+                        "groq"
+                    } else {
+                        null
+                    }
+                FreeProviderPresetId.GEMINI_FREE ->
+                    if (host == "generativelanguage.googleapis.com" || EndpointValidator.isLoopbackHost(host)) {
+                        "gemini"
+                    } else {
+                        null
+                    }
             }
         }
-        val host = extractHostLower(profile.baseUrl)
         return when {
             host == "openrouter.ai" || host.endsWith(".openrouter.ai") -> "openrouter"
             host == "api.groq.com" || host.endsWith(".groq.com") -> "groq"
-            host == "gen.pollinations.ai" || host.endsWith(".pollinations.ai") -> "pollinations"
             host == "generativelanguage.googleapis.com" -> "gemini"
-            host == "api.anthropic.com" -> "anthropic"
-            host == "api.openai.com" -> "openai"
             else -> null
+        }
+    }
+
+    fun classifyProvider(profile: ProviderConnectionProfile): BillingProviderClassification {
+        val sourceId = resolveSourceId(profile)
+        if (profile.kind == ProviderKind.ANTHROPIC_CLAUDE ||
+            profile.authScheme == AuthScheme.OAUTH_PKCE_KEYSTORE ||
+            sourceId == "anthropic" ||
+            sourceId == "openai" ||
+            sourceId == "pollinations" ||
+            (sourceId != null && sourceId !in KNOWN_FREE_ONLY_SOURCES)
+        ) {
+            return BillingProviderClassification.KNOWN_PAID_OR_EXCLUDED_PROVIDER
+        }
+        if (sourceId in KNOWN_FREE_ONLY_SOURCES) {
+            return BillingProviderClassification.KNOWN_FREE_PROVIDER
+        }
+
+        val parsedUri = runCatching { URI(profile.baseUrl.trim()) }.getOrNull()
+        val scheme = parsedUri?.scheme?.lowercase()
+        val host = parsedUri?.host?.lowercase()
+        if (scheme.isNullOrBlank() || host.isNullOrBlank()) {
+            return BillingProviderClassification.UNKNOWN_REMOTE_PROVIDER
+        }
+
+        val endpointClass = EndpointValidator.classifyEndpoint(scheme = scheme, rawHost = host)
+        val isSupportedSelfHostedOrLocal = when (profile.kind) {
+            ProviderKind.LOCAL_INFERENCE ->
+                endpointClass == EndpointClassification.LOCAL_ON_DEVICE
+            ProviderKind.SELF_HOSTED ->
+                (scheme == "http" || scheme == "https") &&
+                    !EndpointValidator.isDisallowedSpecialHost(host) &&
+                    (endpointClass == EndpointClassification.HTTP_LOOPBACK ||
+                        endpointClass == EndpointClassification.HTTPS_LOOPBACK ||
+                        endpointClass == EndpointClassification.HTTPS_LOCAL_OR_LAN)
+            else -> false
+        }
+
+        return if (isSupportedSelfHostedOrLocal) {
+            BillingProviderClassification.SELF_HOSTED_OR_LOCAL
+        } else {
+            BillingProviderClassification.UNKNOWN_REMOTE_PROVIDER
         }
     }
 
@@ -113,6 +187,7 @@ object FreeBillingPolicy {
     ): ModelBillingEvaluation {
         val trimmedId = modelId.trim()
         val sourceId = resolveSourceId(profile)
+        val classification = classifyProvider(profile)
         val isFreeOnly = profile.billingMode == BillingMode.FREE_ONLY
 
         if (active == false) {
@@ -125,13 +200,32 @@ object FreeBillingPolicy {
             )
         }
 
-        if (isFreeOnly && (profile.kind == ProviderKind.ANTHROPIC_CLAUDE || sourceId == "openai" || sourceId == "anthropic")) {
+        if (isFreeOnly && classification == BillingProviderClassification.KNOWN_PAID_OR_EXCLUDED_PROVIDER) {
+            return if (sourceId == "pollinations") {
+                evaluatePollinationsModel(
+                    pricingFields = pricingFields,
+                    paidOnly = paidOnly,
+                    strictFreeOnly = true,
+                )
+            } else {
+                ModelBillingEvaluation(
+                    eligible = false,
+                    billingTier = BillingTier.PAID,
+                    billingConfidence = BillingConfidence.PAID_ALLOWED,
+                    note = "Paid provider blocked when billingMode=FREE_ONLY.",
+                    reasonCode = "PAID_PROVIDER_BLOCKED_IN_FREE_ONLY",
+                )
+            }
+        }
+
+        if (isFreeOnly && classification == BillingProviderClassification.UNKNOWN_REMOTE_PROVIDER) {
+            val pricingEval = evaluateGenericPricing(pricingFields, paidOnly)
             return ModelBillingEvaluation(
                 eligible = false,
-                billingTier = BillingTier.PAID,
-                billingConfidence = BillingConfidence.PAID_ALLOWED,
-                note = "Paid provider blocked when billingMode=FREE_ONLY.",
-                reasonCode = "PAID_PROVIDER_BLOCKED_IN_FREE_ONLY",
+                billingTier = if (pricingEval.billingTier == BillingTier.PAID) BillingTier.PAID else BillingTier.UNKNOWN,
+                billingConfidence = if (pricingEval.billingTier == BillingTier.PAID) BillingConfidence.PAID_ALLOWED else BillingConfidence.UNKNOWN,
+                note = "Unknown remote provider is blocked under FREE_ONLY mode.",
+                reasonCode = "UNKNOWN_REMOTE_PROVIDER_BLOCKED_IN_FREE_ONLY",
             )
         }
 
@@ -184,17 +278,37 @@ object FreeBillingPolicy {
                     )
                 }
             }
+
+            "gemini" -> return evaluateGeminiModel(profile, trimmedId)
         }
 
-        // Standard BYOK / Self-Hosted / Custom OpenAI-compatible endpoints
-        val pricingEval = evaluateGenericPricing(pricingFields, paidOnly)
-        if (isFreeOnly && pricingEval.billingTier != BillingTier.FREE) {
-            return pricingEval.copy(
-                eligible = false,
-                reasonCode = "UNVERIFIED_OR_PAID_IN_FREE_ONLY",
-            )
+        if (classification == BillingProviderClassification.SELF_HOSTED_OR_LOCAL) {
+            val pricingEval = evaluateGenericPricing(pricingFields, paidOnly)
+            if (pricingEval.billingTier == BillingTier.PAID) {
+                return pricingEval.copy(
+                    eligible = !isFreeOnly,
+                    reasonCode = if (isFreeOnly) "SELF_HOSTED_PAID_MODEL_IN_FREE_ONLY" else null,
+                )
+            }
+            if (isFreeOnly) {
+                return if (pricingEval.billingTier == BillingTier.FREE &&
+                    pricingEval.billingConfidence == BillingConfidence.VERIFIED_ZERO_PRICE
+                ) {
+                    pricingEval.copy(eligible = true)
+                } else {
+                    ModelBillingEvaluation(
+                        eligible = true,
+                        billingTier = BillingTier.FREE,
+                        billingConfidence = BillingConfidence.OPERATOR_ASSERTED_FREE,
+                        note = "Self-hosted local or private-LAN model (runs on user-operated hardware; billing cannot be remotely verified).",
+                    )
+                }
+            }
+            return pricingEval.copy(eligible = true)
         }
-        return pricingEval.copy(eligible = true)
+
+        // Custom / BYOK endpoints when billingMode != FREE_ONLY
+        return evaluateGenericPricing(pricingFields, paidOnly).copy(eligible = true)
     }
 
     fun evaluateGeminiModel(
@@ -208,6 +322,15 @@ object FreeBillingPolicy {
                 eligible = true,
                 billingTier = BillingTier.UNKNOWN,
                 billingConfidence = BillingConfidence.UNKNOWN,
+            )
+        }
+        if (classifyProvider(profile) != BillingProviderClassification.KNOWN_FREE_PROVIDER) {
+            return ModelBillingEvaluation(
+                eligible = false,
+                billingTier = BillingTier.UNKNOWN,
+                billingConfidence = BillingConfidence.UNKNOWN,
+                note = "Unknown remote endpoint is blocked under FREE_ONLY mode.",
+                reasonCode = "UNKNOWN_REMOTE_PROVIDER_BLOCKED_IN_FREE_ONLY",
             )
         }
         if (!isGeminiChatModelId(modelId) || PAID_ONLY_GEMINI_TOKENS.any { lower.contains(it) }) {
@@ -276,19 +399,25 @@ object FreeBillingPolicy {
             return null
         }
         val sourceId = resolveSourceId(profile)
-        if (profile.kind == ProviderKind.ANTHROPIC_CLAUDE ||
-            sourceId == "anthropic" ||
-            sourceId == "openai" ||
-            sourceId == "pollinations" ||
-            (sourceId != null && sourceId !in KNOWN_FREE_ONLY_SOURCES)
-        ) {
-            return GatewayFailure.Http(
-                httpStatus = 403,
-                providerCode = "BILLING_MODE_FREE_ONLY_BLOCKED",
-                userMessage = blockedSourceMessage(profile.displayName, sourceId),
-            )
+        return when (classifyProvider(profile)) {
+            BillingProviderClassification.KNOWN_FREE_PROVIDER,
+            BillingProviderClassification.SELF_HOSTED_OR_LOCAL,
+            -> null
+
+            BillingProviderClassification.KNOWN_PAID_OR_EXCLUDED_PROVIDER ->
+                GatewayFailure.Http(
+                    httpStatus = 403,
+                    providerCode = "BILLING_MODE_FREE_ONLY_BLOCKED",
+                    userMessage = blockedSourceMessage(profile.displayName, sourceId),
+                )
+
+            BillingProviderClassification.UNKNOWN_REMOTE_PROVIDER ->
+                GatewayFailure.Http(
+                    httpStatus = 403,
+                    providerCode = "BILLING_MODE_FREE_ONLY_BLOCKED",
+                    userMessage = unknownRemoteBlockedMessage(profile.displayName),
+                )
         }
-        return null
     }
 
     fun assertDispatchEligible(
@@ -312,17 +441,65 @@ object FreeBillingPolicy {
         }
 
         val sourceId = resolveSourceId(profile)
-        if (profile.kind == ProviderKind.ANTHROPIC_CLAUDE ||
-            sourceId == "anthropic" ||
-            sourceId == "openai" ||
-            sourceId == "pollinations" ||
-            (sourceId != null && sourceId !in KNOWN_FREE_ONLY_SOURCES)
-        ) {
-            return GatewayFailure.Http(
-                httpStatus = 403,
-                providerCode = "BILLING_MODE_FREE_ONLY_BLOCKED",
-                userMessage = blockedSourceMessage(profile.displayName, sourceId),
-            )
+        val classification = classifyProvider(profile)
+        when (classification) {
+            BillingProviderClassification.KNOWN_PAID_OR_EXCLUDED_PROVIDER -> {
+                return GatewayFailure.Http(
+                    httpStatus = 403,
+                    providerCode = "BILLING_MODE_FREE_ONLY_BLOCKED",
+                    userMessage = blockedSourceMessage(profile.displayName, sourceId),
+                )
+            }
+
+            BillingProviderClassification.UNKNOWN_REMOTE_PROVIDER -> {
+                return GatewayFailure.Http(
+                    httpStatus = 403,
+                    providerCode = "BILLING_MODE_FREE_ONLY_BLOCKED",
+                    userMessage = unknownRemoteBlockedMessage(profile.displayName),
+                )
+            }
+
+            BillingProviderClassification.SELF_HOSTED_OR_LOCAL -> {
+                if (profile.kind == ProviderKind.LOCAL_INFERENCE) {
+                    return null
+                }
+                if (profile.discoveredModels.isEmpty()) {
+                    return GatewayFailure.Http(
+                        httpStatus = 403,
+                        providerCode = "BILLING_MODE_FREE_ONLY_BLOCKED",
+                        userMessage = "Connection \"${profile.displayName}\" has no eligible models discovered under FREE_ONLY mode. Run Test Connection first.",
+                    )
+                }
+                val discovered: ModelDescriptor = profile.discoveredModels.firstOrNull { it.id == trimmedModel }
+                    ?: return GatewayFailure.Http(
+                        httpStatus = 403,
+                        providerCode = "BILLING_MODE_FREE_ONLY_BLOCKED",
+                        userMessage = "Model \"$trimmedModel\" is not in the eligible catalog for \"${profile.displayName}\" under FREE_ONLY mode.",
+                    )
+                if (discovered.supportsTextOutput == false) {
+                    return GatewayFailure.Http(
+                        httpStatus = 403,
+                        providerCode = "BILLING_MODE_FREE_ONLY_BLOCKED",
+                        userMessage = "Model \"$trimmedModel\" does not emit text output and is blocked in FREE_ONLY mode.",
+                    )
+                }
+                if (discovered.availabilityState == AvailabilityState.BILLING_BLOCKED ||
+                    discovered.billingTier != BillingTier.FREE ||
+                    (discovered.billingConfidence != BillingConfidence.VERIFIED_ZERO_PRICE &&
+                        discovered.billingConfidence != BillingConfidence.OPERATOR_ASSERTED_FREE)
+                ) {
+                    return GatewayFailure.Http(
+                        httpStatus = 403,
+                        providerCode = "BILLING_MODE_FREE_ONLY_BLOCKED",
+                        userMessage = "Model \"$trimmedModel\" (${discovered.billingTier.label}, ${discovered.billingConfidence.label}) cannot be dispatched under FREE_ONLY mode.",
+                    )
+                }
+                return null
+            }
+
+            BillingProviderClassification.KNOWN_FREE_PROVIDER -> {
+                // Continue to verified catalog & provider-specific rules below.
+            }
         }
 
         if (profile.discoveredModels.isEmpty()) {
@@ -396,13 +573,11 @@ object FreeBillingPolicy {
             }
 
             else -> {
-                if (discovered.billingConfidence != BillingConfidence.VERIFIED_ZERO_PRICE) {
-                    return GatewayFailure.Http(
-                        httpStatus = 403,
-                        providerCode = "BILLING_MODE_FREE_ONLY_BLOCKED",
-                        userMessage = "Model \"$trimmedModel\" on custom endpoint lacks verified $0.00 pricing for FREE_ONLY mode.",
-                    )
-                }
+                return GatewayFailure.Http(
+                    httpStatus = 403,
+                    providerCode = "BILLING_MODE_FREE_ONLY_BLOCKED",
+                    userMessage = unknownRemoteBlockedMessage(profile.displayName),
+                )
             }
         }
 
@@ -415,6 +590,9 @@ object FreeBillingPolicy {
         else ->
             "Provider \"$displayName\" is blocked because connection billing mode is FREE_ONLY."
     }
+
+    private fun unknownRemoteBlockedMessage(displayName: String): String =
+        "Provider \"$displayName\" is an unverified remote endpoint without a supported FREE_ONLY policy. Switch Billing Policy to Allow Paid or use a verified free provider preset."
 
     private fun evaluateOpenRouterModel(
         modelId: String,

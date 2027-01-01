@@ -435,12 +435,18 @@ class DataStoreConnectionProfileStore(
                 billingConfidence = BillingConfidence.fromWire(billingConfidence),
                 availabilityState = AvailabilityState.fromWire(availabilityState),
                 oauthMetadata = oauthMetadata?.let {
-                    val parsedExpiryState = it.expiryState?.let { wire ->
-                        OAuthExpiryState.entries.firstOrNull { candidate -> candidate.name == wire }
-                    } ?: if (it.expiresAtEpochMs != null) {
-                        OAuthExpiryState.KNOWN
-                    } else {
-                        OAuthExpiryState.UNKNOWN
+                    val parsedExpiryState = when (it.expiryState?.trim()?.uppercase()) {
+                        null -> if (it.expiresAtEpochMs != null) {
+                            OAuthExpiryState.KNOWN
+                        } else {
+                            OAuthExpiryState.UNKNOWN
+                        }
+                        "KNOWN" -> if (it.expiresAtEpochMs != null) {
+                            OAuthExpiryState.KNOWN
+                        } else {
+                            OAuthExpiryState.UNKNOWN
+                        }
+                        else -> OAuthExpiryState.UNKNOWN
                     }
                     OAuthConnectionMetadata(
                         providerId = it.providerId,

@@ -4,6 +4,7 @@ import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -14,6 +15,7 @@ import kotlinx.coroutines.test.runTest
 import labs.sypher.app.data.gateway.DataStoreEncryptedCredentialStore
 import labs.sypher.app.data.gateway.EncryptedCredentialRecord
 import labs.sypher.app.data.preferences.DataStorePreferencesRepository
+import labs.sypher.app.data.preferences.WorkspaceDataMigrator
 import labs.sypher.app.domain.model.AgentBlueprint
 import labs.sypher.app.domain.model.AgentExecutionMode
 import labs.sypher.app.domain.model.AuthScheme
@@ -238,19 +240,19 @@ class DataStorePersistenceTest {
     }
 
     @Test
-    fun `oauth expiry metadata persists across datastore reloads and legacy null expiresAt becomes unknown`() = runTest {
+    fun `oauth expiry metadata persists across datastore reloads and migration while legacy unverified states become unknown`() = runTest {
         val dsScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         try {
             val ds = createDataStore("oauth_meta", dsScope)
             val store = DataStoreConnectionProfileStore(ds)
 
-            val fallbackProfile = ProviderConnectionProfile(
-                id = "conn-poll-fb",
-                displayName = "Pollinations Fallback",
+            val knownProfile = ProviderConnectionProfile(
+                id = "conn-poll-known",
+                displayName = "Pollinations Authoritative",
                 kind = ProviderKind.OPENAI_COMPATIBLE,
                 baseUrl = "https://gen.pollinations.ai/v1",
                 authScheme = AuthScheme.OAUTH_PKCE_KEYSTORE,
-                credentialAlias = "keystore:conn-poll-fb",
+                credentialAlias = "keystore:conn-poll-known",
                 credentialState = CredentialStorageState.KEYSTORE_SEALED,
                 status = ConnectionStatus.VERIFIED,
                 notes = "",
@@ -259,34 +261,54 @@ class DataStorePersistenceTest {
                 billingMode = BillingMode.ALLOW_PAID,
                 oauthMetadata = OAuthConnectionMetadata(
                     providerId = "pollinations",
+                    subject = "user-42",
+                    username = "pollen_dev",
+                    grantedScope = "profile",
                     issuedAtEpochMs = 1_000L,
                     expiresAtEpochMs = 500_000L,
                     supportsRefresh = false,
-                    expiryState = OAuthExpiryState.CONSERVATIVE_FALLBACK,
+                    expiryState = OAuthExpiryState.KNOWN,
                     questPollenOnly = false,
                     pollenBudget = 5.0,
                 ),
             )
-            store.upsert(fallbackProfile)
+            store.upsert(knownProfile)
 
-            // Re-instantiate DataStoreConnectionProfileStore to confirm disk reload preserves fields
-            val reloaded = DataStoreConnectionProfileStore(ds).findById("conn-poll-fb")!!
-            assertEquals(OAuthExpiryState.CONSERVATIVE_FALLBACK, reloaded.oauthMetadata?.expiryState)
+            // Simulate v5 -> v6 workspace migration with existing connection_profiles_v2
+            ds.edit { prefs ->
+                prefs[intPreferencesKey("workspace_schema_version")] = 5
+            }
+            WorkspaceDataMigrator.migrateIfNeeded(ds)
+
+            // Re-instantiate DataStoreConnectionProfileStore to confirm disk reload + migration preserves fields
+            val reloaded = DataStoreConnectionProfileStore(ds).findById("conn-poll-known")!!
+            assertEquals(OAuthExpiryState.KNOWN, reloaded.oauthMetadata?.expiryState)
+            assertEquals(OAuthExpiryState.KNOWN, reloaded.oauthMetadata?.effectiveExpiryState())
+            assertEquals(500_000L, reloaded.oauthMetadata?.expiresAtEpochMs)
+            assertEquals(1_000L, reloaded.oauthMetadata?.issuedAtEpochMs)
             assertEquals(false, reloaded.oauthMetadata?.questPollenOnly)
             assertEquals(5.0, reloaded.oauthMetadata?.pollenBudget ?: 0.0, 0.001)
             assertFalse(reloaded.isAuthExpired(nowEpochMs = 100_000L))
             assertTrue(reloaded.isAuthExpired(nowEpochMs = 600_000L))
 
-            // Legacy v2 OAuth profile missing expiryState & expiresAtEpochMs defaults to UNKNOWN (fail closed)
+            // Legacy CONSERVATIVE_FALLBACK, missing expiryState/expiresAt, and corrupt expiryState all resolve to UNKNOWN (fail closed)
             val legacyJson = """
-                [{"id":"legacy-oauth","displayName":"Legacy OAuth","kind":"OPENAI_COMPATIBLE","baseUrl":"https://gen.pollinations.ai/v1","authScheme":"OAUTH_PKCE_KEYSTORE","credentialState":"KEYSTORE_SEALED","status":"VERIFIED","createdAtEpochMs":1,"oauthMetadata":{"providerId":"pollinations"}}]
+                [
+                  {"id":"legacy-oauth-missing","displayName":"Legacy Missing","kind":"OPENAI_COMPATIBLE","baseUrl":"https://gen.pollinations.ai/v1","authScheme":"OAUTH_PKCE_KEYSTORE","credentialState":"KEYSTORE_SEALED","status":"VERIFIED","createdAtEpochMs":1,"oauthMetadata":{"providerId":"pollinations"}},
+                  {"id":"legacy-oauth-fallback","displayName":"Legacy Fallback","kind":"OPENAI_COMPATIBLE","baseUrl":"https://gen.pollinations.ai/v1","authScheme":"OAUTH_PKCE_KEYSTORE","credentialState":"KEYSTORE_SEALED","status":"VERIFIED","createdAtEpochMs":1,"oauthMetadata":{"providerId":"pollinations","issuedAtEpochMs":1,"expiresAtEpochMs":999999,"expiryState":"CONSERVATIVE_FALLBACK"}},
+                  {"id":"legacy-oauth-bogus","displayName":"Legacy Bogus","kind":"OPENAI_COMPATIBLE","baseUrl":"https://gen.pollinations.ai/v1","authScheme":"OAUTH_PKCE_KEYSTORE","credentialState":"KEYSTORE_SEALED","status":"VERIFIED","createdAtEpochMs":1,"oauthMetadata":{"providerId":"pollinations","issuedAtEpochMs":1,"expiresAtEpochMs":999999,"expiryState":"BOGUS_STATE"}}
+                ]
             """.trimIndent()
             ds.edit { prefs ->
                 prefs[stringPreferencesKey("connection_profiles_v2")] = legacyJson
             }
-            val legacyReloaded = DataStoreConnectionProfileStore(ds).findById("legacy-oauth")!!
-            assertEquals(OAuthExpiryState.UNKNOWN, legacyReloaded.oauthMetadata?.effectiveExpiryState())
-            assertTrue(legacyReloaded.isAuthExpired(nowEpochMs = 2L))
+            val migratedStore = DataStoreConnectionProfileStore(ds)
+            listOf("legacy-oauth-missing", "legacy-oauth-fallback", "legacy-oauth-bogus").forEach { id ->
+                val reloadedLegacy = migratedStore.findById(id)!!
+                assertEquals(OAuthExpiryState.UNKNOWN, reloadedLegacy.oauthMetadata?.expiryState)
+                assertEquals(OAuthExpiryState.UNKNOWN, reloadedLegacy.oauthMetadata?.effectiveExpiryState())
+                assertTrue("Expected $id to be treated as expired/invalid", reloadedLegacy.isAuthExpired(nowEpochMs = 2L))
+            }
         } finally {
             dsScope.cancel()
         }

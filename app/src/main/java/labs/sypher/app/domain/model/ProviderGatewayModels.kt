@@ -111,6 +111,7 @@ enum class ProviderAuthType(val label: String) {
 
 enum class OAuthExpiryState {
     KNOWN,
+    @Deprecated("Pre-authoritative requested-expiry fallback; treated as UNKNOWN (unverified) for credential safety.")
     CONSERVATIVE_FALLBACK,
     UNKNOWN,
 }
@@ -134,12 +135,12 @@ data class OAuthConnectionMetadata(
 ) {
     fun effectiveExpiryState(): OAuthExpiryState = when {
         expiresAtEpochMs == null -> OAuthExpiryState.UNKNOWN
-        expiryState == OAuthExpiryState.UNKNOWN -> OAuthExpiryState.UNKNOWN
-        else -> expiryState
+        expiryState != OAuthExpiryState.KNOWN -> OAuthExpiryState.UNKNOWN
+        else -> OAuthExpiryState.KNOWN
     }
 
     fun isExpired(nowEpochMs: Long = System.currentTimeMillis()): Boolean =
-        effectiveExpiryState() == OAuthExpiryState.UNKNOWN ||
+        effectiveExpiryState() != OAuthExpiryState.KNOWN ||
             expiresAtEpochMs == null ||
             nowEpochMs >= expiresAtEpochMs
 }

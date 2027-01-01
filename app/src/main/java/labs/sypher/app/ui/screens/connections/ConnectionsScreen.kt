@@ -61,6 +61,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import labs.sypher.app.data.oauth.OAuthAuthorizationState
+import labs.sypher.app.domain.gateway.FreeBillingPolicy
 import labs.sypher.app.domain.model.AuthScheme
 import labs.sypher.app.domain.model.AvailabilityState
 import labs.sypher.app.domain.model.BillingConfidence
@@ -69,7 +70,6 @@ import labs.sypher.app.domain.model.BillingTier
 import labs.sypher.app.domain.model.ConnectionStatus
 import labs.sypher.app.domain.model.CredentialStorageState
 import labs.sypher.app.domain.model.FreeProviderPreset
-import labs.sypher.app.domain.model.FreeProviderPresetId
 import labs.sypher.app.domain.model.GatewayProbeResult
 import labs.sypher.app.domain.model.ProviderConnectionProfile
 import labs.sypher.app.domain.model.ProviderDescriptor
@@ -632,8 +632,7 @@ private fun ConnectionProfileCard(
                     !isActive &&
                     !authExpired &&
                     profile.availabilityState != AvailabilityState.BILLING_BLOCKED &&
-                    !(profile.billingMode == BillingMode.FREE_ONLY &&
-                        FreeProviderPresetId.fromWire(profile.presetId) == FreeProviderPresetId.POLLINATIONS_BYOP)
+                    FreeBillingPolicy.assertProbeAllowed(profile) == null
                 ) {
                     OutlinedMonoButton(
                         text = "Set Active",
@@ -716,10 +715,11 @@ private fun connectionBillingPillLabel(profile: ProviderConnectionProfile): Stri
         }
     }
     return when (profile.billingMode) {
-        BillingMode.FREE_ONLY -> when (profile.billingConfidence) {
-            BillingConfidence.VERIFIED_ZERO_PRICE -> "Free Only · Verified $0"
-            BillingConfidence.OPERATOR_ASSERTED_FREE -> "Free Only · Asserted"
-            BillingConfidence.USER_AUTHORIZED_BYOP -> "Pollen BYOP"
+        BillingMode.FREE_ONLY -> when {
+            FreeBillingPolicy.assertProbeAllowed(profile) != null -> "Blocked in Free-Only"
+            profile.billingConfidence == BillingConfidence.VERIFIED_ZERO_PRICE -> "Free Only · Verified $0"
+            profile.billingConfidence == BillingConfidence.OPERATOR_ASSERTED_FREE -> "Free Only · Asserted"
+            profile.billingConfidence == BillingConfidence.USER_AUTHORIZED_BYOP -> "Pollen BYOP"
             else -> "Free Only"
         }
         BillingMode.ALLOW_PAID -> if (profile.billingTier == BillingTier.PAID) "Paid Provider" else "Paid Allowed"

@@ -239,40 +239,87 @@ class PollinationsOAuthCoordinatorTest {
     }
 
     @Test
-    fun `resolveOAuthExpiry and token exchange enforce all expiry edge cases`() = runBlocking {
+    fun `resolveOAuthExpiry and token exchange enforce authoritative expiry across missing invalid zero negative expired and valid cases`() = runBlocking {
         val now = 5_000_000L
 
-        // 1. Valid positive expires_in -> KNOWN
-        val valid = PollinationsOAuthCoordinator.resolveOAuthExpiry(
+        // 1. Valid positive expires_in in token response -> KNOWN (ignores requestedExpiryDays)
+        val validToken = PollinationsOAuthCoordinator.resolveOAuthExpiry(
             tokenExpiresInSeconds = 1800L,
             requestedExpiryDays = 7,
             nowEpochMs = now,
         )
-        assertTrue(valid.isAcceptable)
-        assertEquals(OAuthExpiryState.KNOWN, valid.expiryState)
-        assertEquals(now + 1_800_000L, valid.expiresAtEpochMs)
+        assertTrue(validToken.isAcceptable)
+        assertEquals(OAuthExpiryState.KNOWN, validToken.expiryState)
+        assertEquals(now + 1_800_000L, validToken.expiresAtEpochMs)
 
-        // 2. Missing expires_in with valid requested expiryDays -> CONSERVATIVE_FALLBACK
-        val conservative = PollinationsOAuthCoordinator.resolveOAuthExpiry(
+        // 2. Missing expires_in with authoritative /api/account/key expiresIn -> KNOWN (ignores requestedExpiryDays)
+        val validAccountKeyIn = PollinationsOAuthCoordinator.resolveOAuthExpiry(
             tokenExpiresInSeconds = null,
             requestedExpiryDays = 7,
             nowEpochMs = now,
+            accountKeyExpiresInSeconds = 3600L,
+            accountKeyValid = true,
         )
-        assertTrue(conservative.isAcceptable)
-        assertEquals(OAuthExpiryState.CONSERVATIVE_FALLBACK, conservative.expiryState)
-        assertEquals(now + 7L * PollinationsOAuthDefaults.MS_PER_DAY, conservative.expiresAtEpochMs)
+        assertTrue(validAccountKeyIn.isAcceptable)
+        assertEquals(OAuthExpiryState.KNOWN, validAccountKeyIn.expiryState)
+        assertEquals(now + 3_600_000L, validAccountKeyIn.expiresAtEpochMs)
 
-        // 3. Missing expires_in without requested expiryDays (and no account/key expiry) -> UNKNOWN fail closed
-        val missingBoth = PollinationsOAuthCoordinator.resolveOAuthExpiry(
+        // 3. Missing expires_in with authoritative /api/account/key expiresAt ISO -> KNOWN
+        val futureIso = "2027-01-01T00:00:00Z"
+        val expectedFutureMs = java.time.Instant.parse(futureIso).toEpochMilli()
+        val validAccountKeyAt = PollinationsOAuthCoordinator.resolveOAuthExpiry(
             tokenExpiresInSeconds = null,
-            requestedExpiryDays = null,
+            requestedExpiryDays = 30,
+            nowEpochMs = now,
+            accountKeyExpiresAtIso = futureIso,
+            accountKeyValid = true,
+        )
+        assertTrue(validAccountKeyAt.isAcceptable)
+        assertEquals(OAuthExpiryState.KNOWN, validAccountKeyAt.expiryState)
+        assertEquals(expectedFutureMs, validAccountKeyAt.expiresAtEpochMs)
+
+        // 4. Missing expires_in AND missing /api/account/key expiry -> UNKNOWN fail closed (NEVER falls back to requestedExpiryDays)
+        val missingWithRequestedDays = PollinationsOAuthCoordinator.resolveOAuthExpiry(
+            tokenExpiresInSeconds = null,
+            requestedExpiryDays = 7,
+            nowEpochMs = now,
+            accountKeyExpiresInSeconds = null,
+            accountKeyExpiresAtIso = null,
+            accountKeyValid = true,
+        )
+        assertFalse(missingWithRequestedDays.isAcceptable)
+        assertEquals(OAuthExpiryState.UNKNOWN, missingWithRequestedDays.expiryState)
+        assertNull(missingWithRequestedDays.expiresAtEpochMs)
+
+        // 5. Invalid / unparseable / overflow expiry -> UNKNOWN fail closed
+        val invalidTokenFlag = PollinationsOAuthCoordinator.resolveOAuthExpiry(
+            tokenExpiresInSeconds = null,
+            requestedExpiryDays = 7,
+            nowEpochMs = now,
+            tokenExpiryInvalid = true,
+        )
+        assertFalse(invalidTokenFlag.isAcceptable)
+        assertEquals(OAuthExpiryState.UNKNOWN, invalidTokenFlag.expiryState)
+
+        val invalidAccountKeyIso = PollinationsOAuthCoordinator.resolveOAuthExpiry(
+            tokenExpiresInSeconds = null,
+            requestedExpiryDays = 7,
+            nowEpochMs = now,
+            accountKeyExpiresAtIso = "not-an-iso-timestamp",
+            accountKeyValid = true,
+        )
+        assertFalse(invalidAccountKeyIso.isAcceptable)
+        assertEquals(OAuthExpiryState.UNKNOWN, invalidAccountKeyIso.expiryState)
+
+        val overflowExpiry = PollinationsOAuthCoordinator.resolveOAuthExpiry(
+            tokenExpiresInSeconds = Long.MAX_VALUE,
+            requestedExpiryDays = 7,
             nowEpochMs = now,
         )
-        assertFalse(missingBoth.isAcceptable)
-        assertEquals(OAuthExpiryState.UNKNOWN, missingBoth.expiryState)
-        assertNull(missingBoth.expiresAtEpochMs)
+        assertFalse(overflowExpiry.isAcceptable)
+        assertEquals(OAuthExpiryState.UNKNOWN, overflowExpiry.expiryState)
 
-        // 4. Zero expires_in -> UNKNOWN (never falls back to requestedExpiryDays)
+        // 6. Zero expires_in -> UNKNOWN
         val zero = PollinationsOAuthCoordinator.resolveOAuthExpiry(
             tokenExpiresInSeconds = 0L,
             requestedExpiryDays = 7,
@@ -282,7 +329,7 @@ class PollinationsOAuthCoordinatorTest {
         assertEquals(OAuthExpiryState.UNKNOWN, zero.expiryState)
         assertNull(zero.expiresAtEpochMs)
 
-        // 5. Negative expires_in -> UNKNOWN (never falls back to requestedExpiryDays)
+        // 7. Negative expires_in -> UNKNOWN
         val negative = PollinationsOAuthCoordinator.resolveOAuthExpiry(
             tokenExpiresInSeconds = -30L,
             requestedExpiryDays = 7,
@@ -292,18 +339,31 @@ class PollinationsOAuthCoordinatorTest {
         assertEquals(OAuthExpiryState.UNKNOWN, negative.expiryState)
         assertNull(negative.expiresAtEpochMs)
 
-        // End-to-end check: missing expires_in WITH expiryDays=7 saves CONSERVATIVE_FALLBACK
+        // 8. Expired /api/account/key expiresAt -> UNKNOWN
+        val expiredKey = PollinationsOAuthCoordinator.resolveOAuthExpiry(
+            tokenExpiresInSeconds = null,
+            requestedExpiryDays = 7,
+            nowEpochMs = now,
+            accountKeyExpiresAtIso = "1970-01-01T00:00:00Z",
+            accountKeyValid = true,
+        )
+        assertFalse(expiredKey.isAcceptable)
+        assertEquals(OAuthExpiryState.UNKNOWN, expiredKey.expiryState)
+        assertNull(expiredKey.expiresAtEpochMs)
+
+        // End-to-end check: missing token expires_in resolved via authoritative /api/account/key expiresAt (ignoring requested expiryDays=7)
         var modelsHit = 0
+        val accountKeyIso = java.time.Instant.ofEpochMilli(nowEpochMs + 1_200_000L).toString()
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
                 "/api/device/code" -> MockResponse().setResponseCode(200).setBody(
                     """{"device_code":"d1","user_code":"ABCD-1111","verification_uri":"${server.url("/device")}","expires_in":600,"interval":1}""",
                 )
                 "/api/oauth/token" -> MockResponse().setResponseCode(200).setBody(
-                    """{"access_token":"sk_missing_exp","token_type":"Bearer"}""",
+                    """{"access_token":"sk_account_key_exp","token_type":"Bearer"}""",
                 )
                 "/api/account/key" -> MockResponse().setResponseCode(200).setBody(
-                    """{"id":"k1","valid":true,"expiresAt":null,"expiresIn":null,"questPollenOnly":false}""",
+                    """{"id":"k1","valid":true,"expiresAt":"$accountKeyIso","expiresIn":null,"questPollenOnly":false}""",
                 )
                 "/api/oauth/userinfo" -> MockResponse().setResponseCode(200).setBody("""{"sub":"u1"}""")
                 "/v1/models" -> {
@@ -314,13 +374,59 @@ class PollinationsOAuthCoordinatorTest {
             }
         }
         assertTrue(coordinator.startDeviceAuthorization(autoStartPolling = false) is OAuthStartOutcome.Ready)
-        val fallbackConnected = coordinator.pollDeviceTokenOnce() as DevicePollOutcome.Connected
-        assertEquals(OAuthExpiryState.CONSERVATIVE_FALLBACK, fallbackConnected.profile.oauthMetadata?.expiryState)
-        assertEquals(nowEpochMs + 7L * PollinationsOAuthDefaults.MS_PER_DAY, fallbackConnected.profile.oauthMetadata?.expiresAtEpochMs)
+        val accountKeyConnected = coordinator.pollDeviceTokenOnce() as DevicePollOutcome.Connected
+        assertEquals(OAuthExpiryState.KNOWN, accountKeyConnected.profile.oauthMetadata?.expiryState)
+        assertEquals(nowEpochMs + 1_200_000L, accountKeyConnected.profile.oauthMetadata?.expiresAtEpochMs)
         assertEquals(1, modelsHit)
 
-        // End-to-end check: zero expires_in rejects token BEFORE /account/key or /models
+        // End-to-end check: missing expires_in AND missing /api/account/key expiry (even with requested expiryDays=7) REJECTS without sealing Keystore or probing /models
         val accountOrModelsHits = AtomicInteger(0)
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                "/api/device/code" -> MockResponse().setResponseCode(200).setBody(
+                    """{"device_code":"d_miss","user_code":"MISS-7777","verification_uri":"${server.url("/device")}","expires_in":600,"interval":1}""",
+                )
+                "/api/oauth/token" -> MockResponse().setResponseCode(200).setBody(
+                    """{"access_token":"sk_missing_both","token_type":"Bearer"}""",
+                )
+                "/api/account/key" -> MockResponse().setResponseCode(200).setBody(
+                    """{"id":"k1","valid":true,"expiresAt":null,"expiresIn":null,"questPollenOnly":false}""",
+                )
+                "/v1/models" -> {
+                    accountOrModelsHits.incrementAndGet()
+                    MockResponse().setResponseCode(200)
+                }
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+        val connectionsBeforeReject = connectionRepo.connections.first().size
+        assertTrue(coordinator.startDeviceAuthorization(autoStartPolling = false) is OAuthStartOutcome.Ready)
+        val rejectedMissingBoth = coordinator.pollDeviceTokenOnce()
+        assertTrue(rejectedMissingBoth is DevicePollOutcome.Failed)
+        assertEquals(0, accountOrModelsHits.get())
+        assertEquals(connectionsBeforeReject, connectionRepo.connections.first().size)
+
+        // End-to-end check: invalid string/non-integer expires_in rejects token BEFORE /account/key or /models
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                "/api/device/code" -> MockResponse().setResponseCode(200).setBody(
+                    """{"device_code":"d_inv","user_code":"INV-0001","verification_uri":"${server.url("/device")}","expires_in":600,"interval":1}""",
+                )
+                "/api/oauth/token" -> MockResponse().setResponseCode(200).setBody(
+                    """{"access_token":"sk_bad_str","token_type":"Bearer","expires_in":"invalid"}""",
+                )
+                else -> {
+                    accountOrModelsHits.incrementAndGet()
+                    MockResponse().setResponseCode(404)
+                }
+            }
+        }
+        assertTrue(coordinator.startDeviceAuthorization(autoStartPolling = false) is OAuthStartOutcome.Ready)
+        val rejectedInvalid = coordinator.pollDeviceTokenOnce()
+        assertTrue(rejectedInvalid is DevicePollOutcome.Failed)
+        assertEquals(0, accountOrModelsHits.get())
+
+        // End-to-end check: zero expires_in rejects token BEFORE /account/key or /models
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
                 "/api/device/code" -> MockResponse().setResponseCode(200).setBody(
@@ -361,17 +467,19 @@ class PollinationsOAuthCoordinatorTest {
         assertTrue(rejectedNeg is DevicePollOutcome.Failed)
         assertEquals(0, accountOrModelsHits.get())
 
-        // End-to-end check: missing expires_in AND missing expiryDays rejects without probing /models
+        // End-to-end check: expired /api/account/key expiresAt (and invalid string expiresAt) reject without probing /models,
+        // and re-authorization failure revokes & invalidates the existing connection's metadata to UNKNOWN.
+        val pastIso = java.time.Instant.ofEpochMilli(nowEpochMs - 5_000L).toString()
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
                 "/api/device/code" -> MockResponse().setResponseCode(200).setBody(
                     """{"device_code":"d4","user_code":"MNOP-4444","verification_uri":"${server.url("/device")}","expires_in":600,"interval":1}""",
                 )
                 "/api/oauth/token" -> MockResponse().setResponseCode(200).setBody(
-                    """{"access_token":"sk_unknown_exp","token_type":"Bearer"}""",
+                    """{"access_token":"sk_expired_key","token_type":"Bearer"}""",
                 )
                 "/api/account/key" -> MockResponse().setResponseCode(200).setBody(
-                    """{"id":"k1","valid":true,"expiresAt":null,"expiresIn":null}""",
+                    """{"id":"k1","valid":true,"expiresAt":"$pastIso","expiresIn":null}""",
                 )
                 "/v1/models" -> {
                     accountOrModelsHits.incrementAndGet()
@@ -380,22 +488,42 @@ class PollinationsOAuthCoordinatorTest {
                 else -> MockResponse().setResponseCode(404)
             }
         }
-        val noExpiryConfig = PollinationsOAuthConfig(
-            deviceCodeEndpoint = server.url("/api/device/code").toString(),
-            tokenEndpoint = server.url("/api/oauth/token").toString(),
-            userinfoEndpoint = server.url("/api/oauth/userinfo").toString(),
-            accountKeyEndpoint = server.url("/api/account/key").toString(),
-            inferenceBaseUrl = server.url("/v1").toString(),
-            expiryDays = null,
-        )
         assertTrue(
             coordinator.startDeviceAuthorization(
-                configOverride = noExpiryConfig,
+                existingConnectionId = accountKeyConnected.profile.id,
                 autoStartPolling = false,
             ) is OAuthStartOutcome.Ready,
         )
-        val rejectedUnknown = coordinator.pollDeviceTokenOnce()
-        assertTrue(rejectedUnknown is DevicePollOutcome.Failed)
+        val rejectedExpired = coordinator.pollDeviceTokenOnce()
+        assertTrue(rejectedExpired is DevicePollOutcome.Failed)
+        assertEquals(0, accountOrModelsHits.get())
+        assertEquals(CredentialRecordStatus.MISSING, vault.credentialStatus(accountKeyConnected.profile.id))
+        val invalidatedExisting = connectionRepo.connections.first().first { it.id == accountKeyConnected.profile.id }
+        assertEquals(OAuthExpiryState.UNKNOWN, invalidatedExisting.oauthMetadata?.effectiveExpiryState())
+        assertTrue(invalidatedExisting.isAuthExpired(nowEpochMs))
+
+        // Invalid /api/account/key expiresAt string also rejects fail-closed
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                "/api/device/code" -> MockResponse().setResponseCode(200).setBody(
+                    """{"device_code":"d5","user_code":"QRST-5555","verification_uri":"${server.url("/device")}","expires_in":600,"interval":1}""",
+                )
+                "/api/oauth/token" -> MockResponse().setResponseCode(200).setBody(
+                    """{"access_token":"sk_bad_ak_iso","token_type":"Bearer"}""",
+                )
+                "/api/account/key" -> MockResponse().setResponseCode(200).setBody(
+                    """{"id":"k1","valid":true,"expiresAt":"not-a-timestamp","expiresIn":null}""",
+                )
+                "/v1/models" -> {
+                    accountOrModelsHits.incrementAndGet()
+                    MockResponse().setResponseCode(200)
+                }
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+        assertTrue(coordinator.startDeviceAuthorization(autoStartPolling = false) is OAuthStartOutcome.Ready)
+        val rejectedBadAkIso = coordinator.pollDeviceTokenOnce()
+        assertTrue(rejectedBadAkIso is DevicePollOutcome.Failed)
         assertEquals(0, accountOrModelsHits.get())
     }
 

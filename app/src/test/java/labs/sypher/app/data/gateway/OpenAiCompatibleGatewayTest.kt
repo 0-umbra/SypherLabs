@@ -32,6 +32,7 @@ import labs.sypher.app.domain.model.GatewayMessageRole
 import labs.sypher.app.domain.model.GatewayProbeResult
 import labs.sypher.app.domain.model.GatewayStreamEvent
 import labs.sypher.app.domain.model.ModelCatalogState
+import labs.sypher.app.domain.model.ModelDescriptor
 import labs.sypher.app.domain.model.OAuthConnectionMetadata
 import labs.sypher.app.domain.model.OAuthExpiryState
 import labs.sypher.app.domain.model.ProviderConnectionProfile
@@ -1186,5 +1187,109 @@ class OpenAiCompatibleGatewayTest {
         assertTrue(pollDispatchBlocked.failure is GatewayFailure.Http)
         assertEquals(403, (pollDispatchBlocked.failure as GatewayFailure.Http).httpStatus)
         assertEquals(0, server.requestCount)
+    }
+
+    @Test
+    fun `unknown remote provider with null sourceId fails closed pre-network while local self_hosted remains operational in free_only`() = runBlocking {
+        fakeVault.storeCredential("conn-unknown-remote", "sk-unknown".toCharArray())
+        val unknownRemote = testProfile(
+            id = "conn-unknown-remote",
+            baseUrl = "https://api.together.xyz/v1",
+        ).copy(
+            presetId = null,
+            billingMode = BillingMode.FREE_ONLY,
+            discoveredModels = listOf(
+                ModelDescriptor(
+                    id = "meta-llama/Llama-3-70b",
+                    displayName = "Llama 3 70B",
+                    sourceConnectionId = "conn-unknown-remote",
+                    billingTier = BillingTier.FREE,
+                    billingConfidence = BillingConfidence.VERIFIED_ZERO_PRICE,
+                ),
+            ),
+        )
+
+        val probeBlocked = gateway.probeConnection(unknownRemote) as GatewayProbeResult.Failed
+        assertTrue(probeBlocked.failure is GatewayFailure.Http)
+        val probeHttp = probeBlocked.failure as GatewayFailure.Http
+        assertEquals(403, probeHttp.httpStatus)
+        assertEquals("BILLING_MODE_FREE_ONLY_BLOCKED", probeHttp.providerCode)
+
+        val catalogBlocked = gateway.fetchCatalog(unknownRemote)
+        assertTrue(catalogBlocked is ModelCatalogState.Error)
+
+        val streamBlocked = gateway.streamCompletion(
+            unknownRemote,
+            GatewayChatRequest(
+                requestId = "req-unknown-stream",
+                modelId = "meta-llama/Llama-3-70b",
+                messages = listOf(GatewayChatMessage(GatewayMessageRole.USER, "Hi")),
+            ),
+        ).toList().single() as GatewayStreamEvent.Failed
+        assertTrue(streamBlocked.failure is GatewayFailure.Http)
+        assertEquals(403, (streamBlocked.failure as GatewayFailure.Http).httpStatus)
+
+        val sendBlocked = gateway.sendCompletion(
+            unknownRemote,
+            GatewayChatRequest(
+                requestId = "req-unknown-send",
+                modelId = "meta-llama/Llama-3-70b",
+                messages = listOf(GatewayChatMessage(GatewayMessageRole.USER, "Hi")),
+            ),
+        ) as GatewayChatResponse.Failed
+        assertTrue(sendBlocked.failure is GatewayFailure.Http)
+        assertEquals(403, (sendBlocked.failure as GatewayFailure.Http).httpStatus)
+        assertEquals(0, server.requestCount)
+
+        // Legitimate SELF_HOSTED loopback connection works under FREE_ONLY without pricing metadata
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setBody(
+                    """
+                    {
+                      "object": "list",
+                      "data": [
+                        {"id": "llama3.2:latest", "owned_by": "ollama"},
+                        {"id": "proxied-paid", "paid_only": true}
+                      ]
+                    }
+                    """.trimIndent(),
+                ),
+        )
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .addHeader("Content-Type", "text/event-stream")
+                .setBody(
+                    "data: {\"id\":\"1\",\"choices\":[{\"delta\":{\"content\":\"Local ok\"}}]}\n\n" +
+                        "data: [DONE]\n\n",
+                ),
+        )
+
+        val localOllama = testProfile(
+            id = "conn-local-ollama",
+            authScheme = AuthScheme.NONE_LOCAL,
+            baseUrl = server.url("/v1").toString().trimEnd('/'),
+        ).copy(
+            kind = ProviderKind.SELF_HOSTED,
+            presetId = null,
+            billingMode = BillingMode.FREE_ONLY,
+        )
+
+        val probeOk = gateway.probeConnection(localOllama) as GatewayProbeResult.Verified
+        assertEquals(listOf("llama3.2:latest"), probeOk.models.map { it.id })
+        assertEquals(BillingTier.FREE, probeOk.models.single().billingTier)
+
+        val streamEvents = gateway.streamCompletion(
+            localOllama.copy(discoveredModels = probeOk.models),
+            GatewayChatRequest(
+                requestId = "req-local-ok",
+                modelId = "llama3.2:latest",
+                messages = listOf(GatewayChatMessage(GatewayMessageRole.USER, "Hi")),
+            ),
+        ).toList()
+        assertTrue(streamEvents.any { it is GatewayStreamEvent.Delta && it.text == "Local ok" })
+        assertTrue(streamEvents.any { it is GatewayStreamEvent.Completed })
     }
 }

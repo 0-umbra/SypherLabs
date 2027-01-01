@@ -27,6 +27,9 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonPrimitive
 import labs.sypher.app.data.network.GatewayResponseLimits
 import labs.sypher.app.data.network.ProviderErrorSanitizer
 import labs.sypher.app.data.network.ProviderHttpClientFactory
@@ -63,6 +66,7 @@ import java.net.SocketTimeoutException
 import java.net.URI
 import java.nio.charset.StandardCharsets
 import java.time.Instant
+import java.time.OffsetDateTime
 import javax.net.ssl.SSLException
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
@@ -157,7 +161,7 @@ internal data class PollinationsDeviceCodeResponseDto(
 internal data class PollinationsTokenResponseDto(
     @SerialName("access_token") val accessToken: String? = null,
     @SerialName("token_type") val tokenType: String? = null,
-    @SerialName("expires_in") val expiresIn: Long? = null,
+    @SerialName("expires_in") val expiresIn: JsonElement? = null,
     val scope: String? = null,
     val error: String? = null,
     @SerialName("error_description") val errorDescription: String? = null,
@@ -173,8 +177,8 @@ internal data class PollinationsUserinfoDto(
 @Serializable
 internal data class PollinationsAccountKeyDto(
     val valid: Boolean? = null,
-    val expiresAt: String? = null,
-    val expiresIn: Long? = null,
+    val expiresAt: JsonElement? = null,
+    val expiresIn: JsonElement? = null,
     val pollenBudget: Double? = null,
     val questPollenOnly: Boolean? = null,
     val userId: String? = null,
@@ -277,12 +281,12 @@ object PollinationsOAuthDefaults {
  * - `device_code` is sealed in Android Keystore via [CredentialVault], never written to DataStore.
  * - `verification_uri` and `verification_uri_complete` are validated via [EndpointValidator] and
  *   must share scheme and host with the configured `deviceCodeEndpoint`.
- * - `sk_...` credentials have no refresh tokens (`supportsRefresh = false`) and strict expiry:
- *   - `expires_in > 0` -> [OAuthExpiryState.KNOWN]
- *   - `expires_in <= 0` -> [OAuthExpiryState.UNKNOWN] (rejected immediately, never falls back)
- *   - `expires_in == null` -> inspects `/api/account/key` for a valid positive expiry; if still
- *     absent and requested `expiryDays` is in `1..365`, applies [OAuthExpiryState.CONSERVATIVE_FALLBACK];
- *     otherwise [OAuthExpiryState.UNKNOWN] and fails closed without probing `/models`.
+ * - `sk_...` credentials have no refresh tokens (`supportsRefresh = false`) and strict authoritative expiry:
+ *   - Requested `expiryDays` can be modified by the user during consent and is NEVER trusted as proof of expiry.
+ *   - `expires_in > 0` in the token response -> [OAuthExpiryState.KNOWN]
+ *   - `expires_in` invalid or `<= 0` -> [OAuthExpiryState.UNKNOWN] (rejected immediately without calling `/api/account/key` or `/models`)
+ *   - `expires_in` absent -> uses authoritative `expiresIn > 0` or future `expiresAt` from `/api/account/key` -> [OAuthExpiryState.KNOWN];
+ *     if neither provides a verifiable future expiry, sets [OAuthExpiryState.UNKNOWN] and rejects credential use without probing `/models`.
  */
 class PollinationsOAuthCoordinator(
     private val credentialVault: CredentialVault,
@@ -709,13 +713,14 @@ class PollinationsOAuthCoordinator(
         val accessTokenChars = approved.accessToken.toCharArray()
         try {
             val now = clock()
-            // Fail closed immediately on explicit <= 0 expires_in before any follow-up call
+            // Fail closed immediately on invalid or non-positive token expires_in before any follow-up call
             val immediateExpiry = resolveOAuthExpiry(
                 tokenExpiresInSeconds = approved.expiresInSeconds,
                 requestedExpiryDays = pending.expiryDays,
                 nowEpochMs = now,
+                tokenExpiryInvalid = approved.expiresInInvalid,
             )
-            if (approved.expiresInSeconds != null && !immediateExpiry.isAcceptable) {
+            if (approved.expiresInInvalid || (approved.expiresInSeconds != null && !immediateExpiry.isAcceptable)) {
                 revokeConnectionIfExisting(pending.connectionId)
                 val msg = immediateExpiry.rejectionReason
                     ?: "Pollinations returned an invalid OAuth token expiry."
@@ -723,28 +728,36 @@ class PollinationsOAuthCoordinator(
                 return DevicePollOutcome.Failed(msg)
             }
 
-            // Optional account/key check (resolves missing expires_in if key reports expiry,
-            // and surfaces questPollenOnly / pollenBudget metadata). Never called when expires_in <= 0.
+            // Check /api/account/key for authoritative expiry when token omitted expires_in,
+            // plus key validity and questPollenOnly / pollenBudget metadata. Never called when token expires_in <= 0 or invalid.
             val accountKeyInfo = pending.accountKeyEndpoint?.let { akUrl ->
                 fetchOptionalAccountKey(akUrl, accessTokenChars)
             }
+
+            val parsedAccountKeyExpiresIn = parseExpirySecondsElement(accountKeyInfo?.expiresIn)
+            val parsedAccountKeyExpiresAt = parseIsoTimestampElement(accountKeyInfo?.expiresAt)
+            val accountKeyInvalid =
+                parsedAccountKeyExpiresIn is ParsedExpirySeconds.Invalid ||
+                    parsedAccountKeyExpiresAt is ParsedIsoTimestamp.Invalid
 
             val resolvedExpiry = resolveOAuthExpiry(
                 tokenExpiresInSeconds = approved.expiresInSeconds,
                 requestedExpiryDays = pending.expiryDays,
                 nowEpochMs = now,
-                accountKeyExpiresInSeconds = accountKeyInfo?.expiresIn,
-                accountKeyExpiresAtIso = accountKeyInfo?.expiresAt,
+                accountKeyExpiresInSeconds = (parsedAccountKeyExpiresIn as? ParsedExpirySeconds.Present)?.seconds,
+                accountKeyExpiresAtIso = (parsedAccountKeyExpiresAt as? ParsedIsoTimestamp.Present)?.rawIso,
                 accountKeyValid = accountKeyInfo?.valid,
+                tokenExpiryInvalid = approved.expiresInInvalid,
+                accountKeyExpiryInvalid = accountKeyInvalid,
             )
 
             if (!resolvedExpiry.isAcceptable ||
-                resolvedExpiry.expiryState == OAuthExpiryState.UNKNOWN ||
+                resolvedExpiry.expiryState != OAuthExpiryState.KNOWN ||
                 resolvedExpiry.expiresAtEpochMs == null
             ) {
                 revokeConnectionIfExisting(pending.connectionId)
                 val msg = resolvedExpiry.rejectionReason
-                    ?: "Pollinations OAuth token expiry could not be verified and cannot be used safely. Re-authorize with an explicit expiry."
+                    ?: "Pollinations OAuth token expiry could not be verified and cannot be used safely. Re-authorize in Connections."
                 stateMutable.value = OAuthAuthorizationState.Failed(msg)
                 return DevicePollOutcome.Failed(msg)
             }
@@ -818,6 +831,35 @@ class PollinationsOAuthCoordinator(
     private suspend fun revokeConnectionIfExisting(connectionId: String?) {
         val cleanId = connectionId?.trim()?.takeIf { it.isNotEmpty() } ?: return
         runCatching { credentialVault.revokeCredential(cleanId) }
+        val existing = runCatching {
+            connectionRepository.connections.first().firstOrNull { it.id == cleanId }
+        }.getOrNull() ?: return
+        val invalidatedMeta = (
+            existing.oauthMetadata ?: OAuthConnectionMetadata(providerId = PollinationsOAuthDefaults.PROVIDER_ID)
+            ).copy(
+            expiresAtEpochMs = null,
+            expiryState = OAuthExpiryState.UNKNOWN,
+        )
+        runCatching {
+            connectionRepository.saveConnection(
+                draft = ProviderConnectionDraft(
+                    id = existing.id,
+                    displayName = existing.displayName,
+                    kind = existing.kind,
+                    baseUrl = existing.baseUrl,
+                    authScheme = existing.authScheme,
+                    customHeaderName = existing.customHeaderName.orEmpty(),
+                    notes = existing.notes,
+                    presetId = existing.presetId,
+                    billingMode = existing.billingMode,
+                    billingTier = existing.billingTier,
+                    billingConfidence = existing.billingConfidence,
+                    oauthMetadata = invalidatedMeta,
+                ),
+                apiKey = null,
+                clearStoredCredential = true,
+            )
+        }
     }
 
     suspend fun cancelAuthorization() {
@@ -1081,9 +1123,11 @@ class PollinationsOAuthCoordinator(
                     "Pollinations token endpoint did not return an access_token.",
                 )
 
+            val parsedExpiresIn = parseExpirySecondsElement(dto.expiresIn)
             DeviceTokenPollResult.Approved(
                 accessToken = accessToken,
-                expiresInSeconds = dto.expiresIn,
+                expiresInSeconds = (parsedExpiresIn as? ParsedExpirySeconds.Present)?.seconds,
+                expiresInInvalid = parsedExpiresIn is ParsedExpirySeconds.Invalid,
                 scope = dto.scope?.takeIf { it.isNotBlank() },
             )
         } catch (cancelled: CancellationException) {
@@ -1246,6 +1290,18 @@ class PollinationsOAuthCoordinator(
         ) : PollPreflight
     }
 
+    private sealed interface ParsedExpirySeconds {
+        data object Missing : ParsedExpirySeconds
+        data class Present(val seconds: Long) : ParsedExpirySeconds
+        data object Invalid : ParsedExpirySeconds
+    }
+
+    private sealed interface ParsedIsoTimestamp {
+        data object Missing : ParsedIsoTimestamp
+        data class Present(val rawIso: String) : ParsedIsoTimestamp
+        data object Invalid : ParsedIsoTimestamp
+    }
+
     private sealed interface DeviceTokenPollResult {
         data object AuthorizationPending : DeviceTokenPollResult
         data class SlowDown(val retryAfterSeconds: Long?) : DeviceTokenPollResult
@@ -1253,6 +1309,7 @@ class PollinationsOAuthCoordinator(
         data class Approved(
             val accessToken: String,
             val expiresInSeconds: Long?,
+            val expiresInInvalid: Boolean = false,
             val scope: String?,
         ) : DeviceTokenPollResult
 
@@ -1265,27 +1322,58 @@ class PollinationsOAuthCoordinator(
     companion object {
         private val BEARER_PREFIX = "Bearer ".toCharArray()
 
+        private fun parseExpirySecondsElement(element: JsonElement?): ParsedExpirySeconds {
+            if (element == null || element is JsonNull) return ParsedExpirySeconds.Missing
+            val prim = element as? JsonPrimitive ?: return ParsedExpirySeconds.Invalid
+            if (prim.isString) return ParsedExpirySeconds.Invalid
+            val parsed = prim.content.toLongOrNull() ?: return ParsedExpirySeconds.Invalid
+            return ParsedExpirySeconds.Present(parsed)
+        }
+
+        private fun parseIsoTimestampElement(element: JsonElement?): ParsedIsoTimestamp {
+            if (element == null || element is JsonNull) return ParsedIsoTimestamp.Missing
+            val prim = element as? JsonPrimitive ?: return ParsedIsoTimestamp.Invalid
+            if (!prim.isString) return ParsedIsoTimestamp.Invalid
+            val trimmed = prim.content.trim()
+            if (trimmed.isEmpty()) return ParsedIsoTimestamp.Invalid
+            return ParsedIsoTimestamp.Present(trimmed)
+        }
+
+        private fun parseIsoInstantEpochMs(raw: String): Long? =
+            runCatching { Instant.parse(raw).toEpochMilli() }
+                .getOrElse {
+                    runCatching { OffsetDateTime.parse(raw).toInstant().toEpochMilli() }.getOrNull()
+                }
+
+        private fun addSecondsSafely(nowEpochMs: Long, seconds: Long): Long? =
+            runCatching { Math.addExact(nowEpochMs, Math.multiplyExact(seconds, 1000L)) }.getOrNull()
+
         fun resolveOAuthExpiry(
             tokenExpiresInSeconds: Long?,
-            requestedExpiryDays: Int?,
+            @Suppress("UNUSED_PARAMETER") requestedExpiryDays: Int? = null,
             nowEpochMs: Long,
             accountKeyExpiresInSeconds: Long? = null,
             accountKeyExpiresAtIso: String? = null,
             accountKeyValid: Boolean? = null,
+            tokenExpiryInvalid: Boolean = false,
+            accountKeyExpiryInvalid: Boolean = false,
         ): ResolvedOAuthExpiry {
-            if (tokenExpiresInSeconds != null) {
-                if (tokenExpiresInSeconds <= 0L) {
-                    return ResolvedOAuthExpiry(
-                        expiresAtEpochMs = null,
-                        expiryState = OAuthExpiryState.UNKNOWN,
-                        isAcceptable = false,
-                        rejectionReason = "Pollinations returned non-positive OAuth token expiry ($tokenExpiresInSeconds s). Credential rejected.",
-                    )
-                }
+            // requestedExpiryDays is intentionally ignored: consent parameters may be altered by the user and are never authoritative proof of expiry.
+            if (tokenExpiryInvalid) {
                 return ResolvedOAuthExpiry(
-                    expiresAtEpochMs = nowEpochMs + tokenExpiresInSeconds * 1000L,
-                    expiryState = OAuthExpiryState.KNOWN,
-                    isAcceptable = true,
+                    expiresAtEpochMs = null,
+                    expiryState = OAuthExpiryState.UNKNOWN,
+                    isAcceptable = false,
+                    rejectionReason = "Pollinations returned an invalid OAuth token expires_in value. Credential rejected.",
+                )
+            }
+
+            if (tokenExpiresInSeconds != null && tokenExpiresInSeconds <= 0L) {
+                return ResolvedOAuthExpiry(
+                    expiresAtEpochMs = null,
+                    expiryState = OAuthExpiryState.UNKNOWN,
+                    isAcceptable = false,
+                    rejectionReason = "Pollinations returned non-positive OAuth token expiry ($tokenExpiresInSeconds s). Credential rejected.",
                 )
             }
 
@@ -1298,6 +1386,17 @@ class PollinationsOAuthCoordinator(
                 )
             }
 
+            if (accountKeyExpiryInvalid) {
+                return ResolvedOAuthExpiry(
+                    expiresAtEpochMs = null,
+                    expiryState = OAuthExpiryState.UNKNOWN,
+                    isAcceptable = false,
+                    rejectionReason = "Pollinations account key returned an invalid expiry value. Credential rejected.",
+                )
+            }
+
+            var resolvedFromAccountKeyMs: Long? = null
+
             if (accountKeyExpiresInSeconds != null) {
                 if (accountKeyExpiresInSeconds <= 0L) {
                     return ResolvedOAuthExpiry(
@@ -1307,36 +1406,62 @@ class PollinationsOAuthCoordinator(
                         rejectionReason = "Pollinations account key reported non-positive expiry ($accountKeyExpiresInSeconds s). Credential rejected.",
                     )
                 }
+                resolvedFromAccountKeyMs = addSecondsSafely(nowEpochMs, accountKeyExpiresInSeconds)
+                    ?: return ResolvedOAuthExpiry(
+                        expiresAtEpochMs = null,
+                        expiryState = OAuthExpiryState.UNKNOWN,
+                        isAcceptable = false,
+                        rejectionReason = "Pollinations account key reported an out-of-range expiry. Credential rejected.",
+                    )
+            }
+
+            if (accountKeyExpiresAtIso != null) {
+                val trimmedIso = accountKeyExpiresAtIso.trim()
+                if (trimmedIso.isEmpty()) {
+                    return ResolvedOAuthExpiry(
+                        expiresAtEpochMs = null,
+                        expiryState = OAuthExpiryState.UNKNOWN,
+                        isAcceptable = false,
+                        rejectionReason = "Pollinations account key returned an empty expiresAt timestamp. Credential rejected.",
+                    )
+                }
+                val parsedMs = parseIsoInstantEpochMs(trimmedIso)
+                    ?: return ResolvedOAuthExpiry(
+                        expiresAtEpochMs = null,
+                        expiryState = OAuthExpiryState.UNKNOWN,
+                        isAcceptable = false,
+                        rejectionReason = "Pollinations account key returned an invalid expiresAt timestamp. Credential rejected.",
+                    )
+                if (parsedMs <= nowEpochMs) {
+                    return ResolvedOAuthExpiry(
+                        expiresAtEpochMs = null,
+                        expiryState = OAuthExpiryState.UNKNOWN,
+                        isAcceptable = false,
+                        rejectionReason = "Pollinations account key is already expired.",
+                    )
+                }
+                resolvedFromAccountKeyMs = resolvedFromAccountKeyMs?.let { minOf(it, parsedMs) } ?: parsedMs
+            }
+
+            if (tokenExpiresInSeconds != null) {
+                val computedMs = addSecondsSafely(nowEpochMs, tokenExpiresInSeconds)
+                    ?: return ResolvedOAuthExpiry(
+                        expiresAtEpochMs = null,
+                        expiryState = OAuthExpiryState.UNKNOWN,
+                        isAcceptable = false,
+                        rejectionReason = "Pollinations returned an out-of-range OAuth token expiry. Credential rejected.",
+                    )
                 return ResolvedOAuthExpiry(
-                    expiresAtEpochMs = nowEpochMs + accountKeyExpiresInSeconds * 1000L,
+                    expiresAtEpochMs = computedMs,
                     expiryState = OAuthExpiryState.KNOWN,
                     isAcceptable = true,
                 )
             }
 
-            if (!accountKeyExpiresAtIso.isNullOrBlank()) {
-                val parsedMs = runCatching { Instant.parse(accountKeyExpiresAtIso.trim()).toEpochMilli() }.getOrNull()
-                if (parsedMs != null) {
-                    if (parsedMs <= nowEpochMs) {
-                        return ResolvedOAuthExpiry(
-                            expiresAtEpochMs = null,
-                            expiryState = OAuthExpiryState.UNKNOWN,
-                            isAcceptable = false,
-                            rejectionReason = "Pollinations account key is already expired.",
-                        )
-                    }
-                    return ResolvedOAuthExpiry(
-                        expiresAtEpochMs = parsedMs,
-                        expiryState = OAuthExpiryState.KNOWN,
-                        isAcceptable = true,
-                    )
-                }
-            }
-
-            if (requestedExpiryDays != null && requestedExpiryDays in 1..PollinationsOAuthDefaults.MAX_EXPIRY_DAYS) {
+            if (resolvedFromAccountKeyMs != null) {
                 return ResolvedOAuthExpiry(
-                    expiresAtEpochMs = nowEpochMs + requestedExpiryDays.toLong() * PollinationsOAuthDefaults.MS_PER_DAY,
-                    expiryState = OAuthExpiryState.CONSERVATIVE_FALLBACK,
+                    expiresAtEpochMs = resolvedFromAccountKeyMs,
+                    expiryState = OAuthExpiryState.KNOWN,
                     isAcceptable = true,
                 )
             }
@@ -1345,7 +1470,7 @@ class PollinationsOAuthCoordinator(
                 expiresAtEpochMs = null,
                 expiryState = OAuthExpiryState.UNKNOWN,
                 isAcceptable = false,
-                rejectionReason = "Pollinations OAuth token lacked expires_in and no valid fallback expiry was requested. Credential rejected.",
+                rejectionReason = "Pollinations OAuth credential lacked an authoritative expiry from token expires_in or /api/account/key. Credential rejected.",
             )
         }
     }
