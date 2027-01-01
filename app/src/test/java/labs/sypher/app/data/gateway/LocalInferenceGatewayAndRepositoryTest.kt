@@ -349,8 +349,21 @@ class LocalInferenceGatewayAndRepositoryTest {
         val tamperedRepo = InMemoryLocalModelRepository(initialModels = listOf(tamperedModel))
         val healthyEngine = FakeLocalInferenceEngine()
         val gateway = LocalInferenceGateway(localDescriptor, tamperedRepo, healthyEngine)
+        val tamperedProfile = profile.copy(
+            discoveredModels = listOf(
+                ModelDescriptor(
+                    id = tamperedModel.id,
+                    displayName = tamperedModel.displayName,
+                    sourceConnectionId = profile.id,
+                    category = DiscoveryCategory.ON_DEVICE,
+                    billingTier = BillingTier.FREE,
+                    billingConfidence = BillingConfidence.OPERATOR_ASSERTED_FREE,
+                    localTrustState = LocalModelTrustState.UNVERIFIED_CUSTOM_IMPORT,
+                ),
+            ),
+        )
         val tamperedStream = gateway.streamCompletion(
-            profile,
+            tamperedProfile,
             GatewayChatRequest("r1", tamperedModel.id, listOf(GatewayChatMessage(GatewayMessageRole.USER, "hi"))),
         ).toList().single() as GatewayStreamEvent.Failed
         assertTrue(tamperedStream.failure is GatewayFailure.SecurityBlocked)
@@ -540,7 +553,7 @@ class LocalInferenceGatewayAndRepositoryTest {
                 MockResponse()
                     .setResponseCode(200)
                     .setBody(Buffer().write(ByteArray(4 * 1024 * 1024) { 1 }))
-                    .throttleBody(64 * 1024, 50, TimeUnit.MILLISECONDS),
+                    .throttleBody(16 * 1024, 50, TimeUnit.MILLISECONDS),
             )
         }
         try {
