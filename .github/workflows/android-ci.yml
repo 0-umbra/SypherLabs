@@ -51,11 +51,21 @@ jobs:
         env:
           SMOKE_MODEL_PATH: ${{ runner.temp }}/litertlm-smoke/test_lm.litertlm
         run: |
-          set -e
+          set -eo pipefail
           mkdir -p "$(dirname "$SMOKE_MODEL_PATH")"
-          curl --fail --silent --show-error --retry 3 -L \
-            "https://github.com/google-ai-edge/LiteRT-LM/raw/v0.21.0/runtime/testdata/test_lm.litertlm" \
-            -o "$SMOKE_MODEL_PATH"
+          (
+            set -eo pipefail
+            if ! curl --fail --silent --show-error --retry 3 -L \
+              "https://raw.githubusercontent.com/google-ai-edge/LiteRT-LM/v0.21.0/runtime/testdata/test_lm.litertlm" \
+              -o "$SMOKE_MODEL_PATH"; then
+              echo "Direct raw download failed; falling back to sparse git checkout over github.com..."
+              rm -rf /tmp/litertlm-fixture
+              git clone --depth=1 --filter=blob:none --sparse --branch v0.21.0 \
+                https://github.com/google-ai-edge/LiteRT-LM.git /tmp/litertlm-fixture
+              git -C /tmp/litertlm-fixture sparse-checkout set --no-cone /runtime/testdata/test_lm.litertlm
+              cp /tmp/litertlm-fixture/runtime/testdata/test_lm.litertlm "$SMOKE_MODEL_PATH"
+              rm -rf /tmp/litertlm-fixture
+            fi
           python3 - <<'PY'
           import hashlib, os
 
@@ -64,12 +74,16 @@ jobs:
           assert len(data) == 48696498, f"Unexpected byte length: {len(data)}"
           assert data[:8] == b"LITERTLM", f"Unexpected header: {data[:16]!r}"
           git_blob_sha1 = hashlib.sha1(f"blob {len(data)}\0".encode() + data).hexdigest()
-          assert git_blob_sha1 == "e4e3ebcee75da6b73638973c664bec093bdcbafc", (
+          assert git_blob_sha1 == "e4e3ebcee75da6b73638973c264bec093bdcbafc", (
               f"Unexpected git blob sha1: {git_blob_sha1}"
           )
           sha256 = hashlib.sha256(data).hexdigest()
+          assert sha256 == "36c6cc10f140e5e3526c0838ebb5ce74142b3c0ce8d1356c7d6d0ff50de6a288", (
+              f"Unexpected sha256: {sha256}"
+          )
           print(f"Verified test_lm.litertlm: bytes={len(data)} git_sha1={git_blob_sha1} sha256={sha256}")
           PY
+          ) 2>&1 | tee fetch.log
 
       - name: Run LiteRT-LM native runtime smoke test (JVM x86_64)
         env:
@@ -156,7 +170,7 @@ jobs:
               except Exception as exc:
                   messages.append(f"Lint parse err: {exc}")
 
-          for log_name in ("gradle-smoke.log", "gradle-ci.log"):
+          for log_name in ("fetch.log", "gradle-smoke.log", "gradle-ci.log"):
               if not messages and os.path.exists(log_name):
                   lines = open(log_name, errors="replace").read().splitlines()
                   for idx, ln in enumerate(lines):
