@@ -1,6 +1,8 @@
 package labs.sypher.app.data.local
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -25,8 +27,6 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
-import java.util.concurrent.CountDownLatch
-import java.util.concurrent.TimeUnit
 
 /**
  * Pure-JVM native runtime smoke tests exercising the real [LiteRtLmLocalInferenceEngine] against
@@ -150,8 +150,8 @@ class LiteRtLmRuntimeSmokeTest {
             val preload = engine.preloadModel(model, LocalRuntimeBackend.CPU)
             assertTrue("Native preload failed: ${preload.exceptionOrNull()}", preload.isSuccess)
 
-            val sawFirstDeltaOrEnd = CountDownLatch(1)
-            val streamJob = launch {
+            val sawFirstDeltaOrEnd = CompletableDeferred<Unit>()
+            val streamJob = launch(Dispatchers.Default) {
                 try {
                     engine.streamChat(
                         LocalInferenceRunRequest(
@@ -164,10 +164,14 @@ class LiteRtLmRuntimeSmokeTest {
                             maxOutputTokens = 32,
                         ),
                     ).collect { event ->
-                        if (event is LocalInferenceEngineEvent.TokenDelta ||
-                            event is LocalInferenceEngineEvent.Completed
-                        ) {
-                            sawFirstDeltaOrEnd.countDown()
+                        when (event) {
+                            is LocalInferenceEngineEvent.TokenDelta,
+                            is LocalInferenceEngineEvent.Completed -> sawFirstDeltaOrEnd.complete(Unit)
+                            is LocalInferenceEngineEvent.Failed ->
+                                sawFirstDeltaOrEnd.completeExceptionally(
+                                    AssertionError("Unexpected native LiteRT-LM stream failure: ${event.failure}"),
+                                )
+                            LocalInferenceEngineEvent.Started -> Unit
                         }
                     }
                 } catch (_: CancellationException) {
@@ -175,10 +179,9 @@ class LiteRtLmRuntimeSmokeTest {
                 }
             }
 
-            assertTrue(
-                "Timed out waiting for first native LiteRT-LM output token",
-                sawFirstDeltaOrEnd.await(30, TimeUnit.SECONDS),
-            )
+            withTimeout(30_000) {
+                sawFirstDeltaOrEnd.await()
+            }
             streamJob.cancel()
             withTimeout(15_000) {
                 streamJob.join()
