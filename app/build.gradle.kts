@@ -1,4 +1,5 @@
 import org.gradle.api.GradleException
+import org.gradle.process.CommandLineArgumentProvider
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 import java.net.URI
 
@@ -160,6 +161,30 @@ kotlin {
     }
 }
 
+val robolectricSdk35 by configurations.creating {
+    isTransitive = false
+}
+
+val robolectricSdkDir = layout.buildDirectory.dir("robolectric-sdks")
+
+val syncRobolectricSdks by tasks.registering(Sync::class) {
+    from(robolectricSdk35)
+    into(robolectricSdkDir)
+}
+
+tasks.withType<Test>().configureEach {
+    dependsOn(syncRobolectricSdks)
+    val sdkDirProvider = robolectricSdkDir
+    jvmArgumentProviders.add(
+        CommandLineArgumentProvider {
+            listOf(
+                "-Drobolectric.offline=true",
+                "-Drobolectric.dependency.dir=${sdkDirProvider.get().asFile.absolutePath}",
+            )
+        },
+    )
+}
+
 dependencies {
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.lifecycle.runtime.ktx)
@@ -184,6 +209,7 @@ dependencies {
     testImplementation(libs.kotlinx.coroutines.test)
     testImplementation(libs.okhttp.mockwebserver)
     testImplementation(libs.robolectric)
+    robolectricSdk35(libs.robolectric.android.all.35)
     testImplementation(platform(libs.androidx.compose.bom))
     testImplementation(libs.androidx.compose.ui.test.junit4)
 
