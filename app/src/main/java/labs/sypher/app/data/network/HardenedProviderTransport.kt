@@ -55,6 +55,7 @@ internal class HardenedProviderTransport(
     private val clientFactory: ProviderHttpClientFactory = ProviderHttpClientFactory(),
     val responseLimits: GatewayResponseLimits = GatewayResponseLimits(),
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val clock: () -> Long = { System.currentTimeMillis() },
 ) {
 
     fun prepareEndpoint(profile: ProviderConnectionProfile): EndpointPrep {
@@ -794,7 +795,7 @@ internal class HardenedProviderTransport(
             return RequestBuildOutcome.Built(builder.build())
         }
 
-        if (profile.authScheme == AuthScheme.OAUTH_PKCE_KEYSTORE && profile.isAuthExpired()) {
+        if (profile.authScheme == AuthScheme.OAUTH_PKCE_KEYSTORE && profile.isAuthExpired(clock())) {
             val providerName = profile.oauthMetadata?.providerId ?: "OAuth provider"
             return RequestBuildOutcome.Failed(
                 GatewayFailure.Authentication(

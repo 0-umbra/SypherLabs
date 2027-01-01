@@ -11,6 +11,7 @@ import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.job
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
 import labs.sypher.app.data.network.GatewayResponseLimits
 import labs.sypher.app.data.network.ProviderErrorSanitizer
 import labs.sypher.app.data.network.ProviderHttpClientFactory
@@ -355,7 +356,7 @@ internal class SypherCloudApiClient(
             return@flow
         }
 
-        val payloadJson = ProviderWireJson.encodeToString(
+        val payloadJson = CloudStreamRequestJson.encodeToString(
             CloudChatStreamRequestDto.serializer(),
             CloudChatStreamRequestDto(
                 modelId = modelId,
@@ -778,6 +779,9 @@ internal class SypherCloudApiClient(
 
     companion object {
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+        private val CloudStreamRequestJson = Json(ProviderWireJson) {
+            encodeDefaults = true
+        }
     }
 }
 

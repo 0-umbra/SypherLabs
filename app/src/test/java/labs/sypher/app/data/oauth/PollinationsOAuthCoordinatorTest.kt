@@ -75,7 +75,11 @@ class PollinationsOAuthCoordinatorTest {
                 .followSslRedirects(false)
                 .build(),
         )
-        val registry = Phase2ProviderGatewayRegistry(vault, clientFactory)
+        val registry = Phase2ProviderGatewayRegistry(
+            credentialVault = vault,
+            clientFactory = clientFactory,
+            clock = { nowEpochMs },
+        )
         connectionRepo = FoundationConnectionRepository(
             store = InMemoryConnectionProfileStore(),
             gatewayRegistry = registry,

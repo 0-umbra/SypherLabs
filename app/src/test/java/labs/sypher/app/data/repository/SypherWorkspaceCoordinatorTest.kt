@@ -673,14 +673,52 @@ class SypherWorkspaceCoordinatorTest {
             }
         }
 
-        val coordinator = createCoordinator()
+        var currentClockMs = 1_000L
+        val clientFactory = ProviderHttpClientFactory(
+            baseClient = OkHttpClient.Builder()
+                .connectTimeout(2, TimeUnit.SECONDS)
+                .readTimeout(2, TimeUnit.SECONDS)
+                .followRedirects(false)
+                .followSslRedirects(false)
+                .build(),
+        )
+        val timedRegistry = Phase2ProviderGatewayRegistry(
+            credentialVault = vault,
+            clientFactory = clientFactory,
+            clock = { currentClockMs },
+        )
+        val timedConnRepo = FoundationConnectionRepository(
+            store = InMemoryConnectionProfileStore(),
+            gatewayRegistry = timedRegistry,
+            credentialVault = vault,
+            clock = { currentClockMs },
+        )
+        val timedByokRepo = PersistentChatRepository(
+            historyStore = InMemoryChatHistoryStore(),
+            connectionRepository = timedConnRepo,
+            preferencesRepository = prefsRepo,
+            gatewayRegistry = timedRegistry,
+            repositoryScope = scope,
+            clock = { currentClockMs },
+        )
+        val coordinator = SypherWorkspaceCoordinator(
+            apiClient = SypherCloudApiClient(clientFactory = clientFactory),
+            sessionVault = sessionVault,
+            accountCacheStore = accountCache,
+            preferencesRepository = prefsRepo,
+            connectionRepository = timedConnRepo,
+            byokChatRepository = timedByokRepo,
+            buildCloudBaseUrl = cloudServer.url("").toString().trimEnd('/'),
+            scope = scope,
+            clock = { currentClockMs },
+        )
         withTimeout(10_000) {
             coordinator.cloudCatalogState.first { it is CloudCatalogState.Ready }
         }
 
-        val savedOAuth = connectionRepo.saveConnection(
+        val savedOAuth = timedConnRepo.saveConnection(
             draft = ProviderConnectionDraft(
-                displayName = "Pollinations Expired",
+                displayName = "Pollinations BYOP",
                 kind = ProviderKind.OPENAI_COMPATIBLE,
                 baseUrl = byokServer.url("/v1").toString(),
                 authScheme = AuthScheme.OAUTH_PKCE_KEYSTORE,
@@ -688,26 +726,35 @@ class SypherWorkspaceCoordinatorTest {
                 billingMode = BillingMode.FREE_ONLY,
                 oauthMetadata = OAuthConnectionMetadata(
                     providerId = "pollinations",
-                    issuedAtEpochMs = 1L,
-                    expiresAtEpochMs = 50L, // expired relative to clock > 50L
+                    issuedAtEpochMs = 1_000L,
+                    expiresAtEpochMs = 5_000L,
                     supportsRefresh = false,
                 ),
             ),
-            apiKey = "sk_expired_token".toCharArray(),
+            apiKey = "sk_live_pollinations_token".toCharArray(),
         ) as ConnectionMutationResult.Saved
 
         prefsRepo.setActiveSelection(savedOAuth.profile.id, "openai")
 
-        val selection = withTimeout(5_000) {
+        val unverifiedSelection = withTimeout(5_000) {
             coordinator.activeSelection.first { it is ActiveChatSelection.Unavailable } as ActiveChatSelection.Unavailable
         }
-        assertEquals("Pinned Connection Not Verified", selection.headline)
+        assertEquals("Pinned Connection Not Verified", unverifiedSelection.headline)
 
-        // Even if verified earlier, expired OAuth must fail closed rather than falling back to Sypher Cloud!
+        // Probe while token is valid (currentClockMs = 1_000L < 5_000L) -> becomes Ready
         byokServer.enqueue(
             MockResponse().setResponseCode(200).setBody("""{"data":[{"id":"openai","paid_only":false}]}"""),
         )
-        connectionRepo.probeConnection(savedOAuth.profile.id)
+        timedConnRepo.probeConnection(savedOAuth.profile.id)
+
+        val readySelection = withTimeout(5_000) {
+            coordinator.activeSelection.first { it is ActiveChatSelection.Ready } as ActiveChatSelection.Ready
+        }
+        assertEquals(savedOAuth.profile.id, readySelection.connection.id)
+
+        // Advance clock past expiresAtEpochMs and re-evaluate -> MUST fail closed, never fallback to Sypher Cloud!
+        currentClockMs = 6_000L
+        prefsRepo.setShowTechnicalDetails(false)
 
         val expiredSelection = withTimeout(5_000) {
             coordinator.activeSelection.first { it is ActiveChatSelection.Unavailable } as ActiveChatSelection.Unavailable

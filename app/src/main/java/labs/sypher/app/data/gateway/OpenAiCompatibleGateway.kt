@@ -46,6 +46,7 @@ class OpenAiCompatibleGateway(
         clientFactory = clientFactory,
         responseLimits = responseLimits,
         ioDispatcher = ioDispatcher,
+        clock = clock,
     )
 
     override suspend fun probeConnection(profile: ProviderConnectionProfile): GatewayProbeResult {

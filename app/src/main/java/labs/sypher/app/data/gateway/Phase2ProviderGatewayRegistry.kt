@@ -31,6 +31,7 @@ class Phase2ProviderGatewayRegistry(
     responseLimits: GatewayResponseLimits = GatewayResponseLimits(),
     anthropicCatalogPageSize: Int? = DEFAULT_CATALOG_PAGE_SIZE,
     geminiCatalogPageSize: Int? = DEFAULT_CATALOG_PAGE_SIZE,
+    clock: () -> Long = { System.currentTimeMillis() },
 ) : ProviderGatewayRegistry {
 
     private val openAiCompatibleDescriptor = ProviderDescriptor(
@@ -118,6 +119,7 @@ class Phase2ProviderGatewayRegistry(
         credentialVault = credentialVault,
         clientFactory = clientFactory,
         responseLimits = responseLimits,
+        clock = clock,
     )
 
     private val anthropicGateway = AnthropicClaudeGateway(
