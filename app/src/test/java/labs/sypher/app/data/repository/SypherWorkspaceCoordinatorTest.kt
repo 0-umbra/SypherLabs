@@ -29,6 +29,9 @@ import labs.sypher.app.domain.model.ChatRole
 import labs.sypher.app.domain.model.CloudAuthResult
 import labs.sypher.app.domain.model.CloudAuthState
 import labs.sypher.app.domain.model.CloudCatalogState
+import labs.sypher.app.domain.model.ConnectionStatus
+import labs.sypher.app.domain.model.CredentialStorageState
+import labs.sypher.app.domain.model.DiscoveryCategory
 import labs.sypher.app.domain.model.FreeProviderPresetId
 import labs.sypher.app.domain.model.GuestTransferOutcome
 import labs.sypher.app.domain.model.ModelDescriptor
@@ -36,6 +39,7 @@ import labs.sypher.app.domain.model.OAuthConnectionMetadata
 import labs.sypher.app.domain.model.OAuthExpiryState
 import labs.sypher.app.domain.model.OnboardingStepId
 import labs.sypher.app.domain.model.ProviderConnectionDraft
+import labs.sypher.app.domain.model.ProviderConnectionProfile
 import labs.sypher.app.domain.model.ProviderKind
 import labs.sypher.app.domain.model.ThemeMode
 import labs.sypher.app.domain.model.UserPreferences
@@ -176,7 +180,10 @@ class SypherWorkspaceCoordinatorTest {
         byokServer.shutdown()
     }
 
-    private fun createCoordinator(buildUrl: String = cloudServer.url("").toString().trimEnd('/')): SypherWorkspaceCoordinator {
+    private fun createCoordinator(
+        buildUrl: String = cloudServer.url("").toString().trimEnd('/'),
+        connRepo: FoundationConnectionRepository = connectionRepo,
+    ): SypherWorkspaceCoordinator {
         val clientFactory = ProviderHttpClientFactory(
             baseClient = OkHttpClient.Builder()
                 .connectTimeout(2, TimeUnit.SECONDS)
@@ -190,7 +197,7 @@ class SypherWorkspaceCoordinatorTest {
             sessionVault = sessionVault,
             accountCacheStore = accountCache,
             preferencesRepository = prefsRepo,
-            connectionRepository = connectionRepo,
+            connectionRepository = connRepo,
             byokChatRepository = byokChatRepo,
             buildCloudBaseUrl = buildUrl,
             scope = scope,
@@ -985,6 +992,98 @@ class SypherWorkspaceCoordinatorTest {
         withTimeout(5_000) {
             unsafeCoordinator.cloudCatalogState.first { it is CloudCatalogState.Unconfigured }
         }
+        Unit
+    }
+
+    @Test
+    fun `Phase 11 gateway discovery outage status error surfaces Error state and Retry recovers while verified local AI stays independent`(): Unit = runBlocking {
+        // Verify local on-device inference stays Ready independently of Sypher Cloud
+        val localConnStore = InMemoryConnectionProfileStore()
+        localConnStore.upsert(
+            ProviderConnectionProfile(
+                id = "conn-local-p11",
+                displayName = "On-Device Local AI",
+                kind = ProviderKind.LOCAL_INFERENCE,
+                baseUrl = "local://litert-lm",
+                authScheme = AuthScheme.NONE_LOCAL,
+                credentialState = CredentialStorageState.NOT_REQUIRED,
+                status = ConnectionStatus.VERIFIED,
+                notes = "On-device LiteRT-LM execution",
+                createdAtEpochMs = 100L,
+                billingMode = BillingMode.FREE_ONLY,
+                billingTier = BillingTier.FREE,
+                billingConfidence = BillingConfidence.VERIFIED_ZERO_PRICE,
+                availabilityState = AvailabilityState.AVAILABLE,
+                discoveredModels = listOf(
+                    ModelDescriptor(
+                        id = "gemma-local-1b",
+                        displayName = "Gemma Local 1B",
+                        sourceConnectionId = "conn-local-p11",
+                        sourceConnectionName = "On-Device Local AI",
+                        ownedBy = "On-Device",
+                        category = DiscoveryCategory.ON_DEVICE,
+                        billingTier = BillingTier.FREE,
+                        billingConfidence = BillingConfidence.VERIFIED_ZERO_PRICE,
+                        availabilityState = AvailabilityState.AVAILABLE,
+                    ),
+                ),
+            ),
+        )
+        val localConnRepo = FoundationConnectionRepository(
+            store = localConnStore,
+            gatewayRegistry = Phase2ProviderGatewayRegistry(vault),
+            credentialVault = vault,
+            clock = { 100L },
+        )
+        val localCoordinator = createCoordinator(buildUrl = "", connRepo = localConnRepo)
+        val localSelection = withTimeout(5_000) {
+            localCoordinator.activeSelection.first { it is ActiveChatSelection.Ready } as ActiveChatSelection.Ready
+        }
+        assertEquals("gemma-local-1b", localSelection.model.id)
+
+        // Gateway returns HTTP 200 status="error" when upstream providers are down -> Error(isOffline=false), then Retry recovers
+        var discoveryOutage = true
+        cloudServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when {
+                request.path == "/v1/auth/guest" -> MockResponse().setResponseCode(201).setBody(
+                    """{"mode":"guest","sessionId":"g-p11","guestId":"g-p11","accessToken":"gt-p11","accessExpiresAtEpochMs":9999999999999,"refreshToken":"rt-p11","refreshExpiresAtEpochMs":9999999999999}""",
+                )
+                request.path?.startsWith("/v1/models") == true -> {
+                    if (discoveryOutage) {
+                        MockResponse().setResponseCode(200).setBody(
+                            """{"status":"error","billingMode":"FREE_ONLY","configuredProviders":["openrouter"],"models":[],"warnings":["openrouter: OpenRouter discovery failed with HTTP 503"],"refreshedAtEpochMs":1000}""",
+                        )
+                    } else {
+                        MockResponse().setResponseCode(200).setBody(
+                            """{"status":"ready","billingMode":"FREE_ONLY","configuredProviders":["openrouter"],"models":[{"id":"openrouter/free","provider":"openrouter","sourceId":"openrouter","billingTier":"free"}],"warnings":[],"refreshedAtEpochMs":2000}""",
+                        )
+                    }
+                }
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+
+        val cloudCoordinator = createCoordinator(buildUrl = cloudServer.url("").toString().trimEnd('/'))
+        val errCatalog = withTimeout(10_000) {
+            cloudCoordinator.cloudCatalogState.first { it is CloudCatalogState.Error } as CloudCatalogState.Error
+        }
+        assertFalse(errCatalog.isOffline)
+        assertTrue(errCatalog.message.contains("OpenRouter discovery failed"))
+        val unavailable = withTimeout(5_000) {
+            cloudCoordinator.activeSelection.first { it is ActiveChatSelection.Unavailable } as ActiveChatSelection.Unavailable
+        }
+        assertEquals("Sypher Cloud Unavailable", unavailable.headline)
+
+        discoveryOutage = false
+        cloudCoordinator.refreshModels(force = true)
+        val recoveredCatalog = withTimeout(10_000) {
+            cloudCoordinator.cloudCatalogState.first { it is CloudCatalogState.Ready } as CloudCatalogState.Ready
+        }
+        assertEquals("openrouter/free", recoveredCatalog.models.first().id)
+        val cloudReady = withTimeout(5_000) {
+            cloudCoordinator.activeSelection.first { it is ActiveChatSelection.CloudReady } as ActiveChatSelection.CloudReady
+        }
+        assertEquals("openrouter/free", cloudReady.model.id)
         Unit
     }
 }

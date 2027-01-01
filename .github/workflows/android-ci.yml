@@ -12,6 +12,10 @@ on:
       - develop
   workflow_dispatch:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
@@ -46,6 +50,22 @@ jobs:
 
       - name: Verify Gradle version
         run: ./gradlew --version --no-daemon
+
+      - name: Warm Gradle plugin and build configuration
+        run: |
+          set -o pipefail
+          for attempt in 1 2 3; do
+            extra_flag=""
+            if [ "$attempt" -gt 1 ]; then
+              extra_flag="--refresh-dependencies"
+              echo "Retrying Gradle plugin/configuration warm-up (attempt ${attempt}/3 with --refresh-dependencies)..."
+              sleep 5
+            fi
+            if ./gradlew help ${extra_flag} --no-daemon --stacktrace 2>&1 | tee gradle-warm.log; then
+              exit 0
+            fi
+          done
+          exit 1
 
       - name: Fetch and cryptographically verify LiteRT-LM test model fixture
         env:
@@ -170,7 +190,7 @@ jobs:
               except Exception as exc:
                   messages.append(f"Lint parse err: {exc}")
 
-          for log_name in ("gradle-ci.log", "gradle-smoke.log", "fetch.log"):
+          for log_name in ("gradle-ci.log", "gradle-smoke.log", "fetch.log", "gradle-warm.log"):
               if not messages and os.path.exists(log_name):
                   lines = open(log_name, errors="replace").read().splitlines()
                   for idx, ln in enumerate(lines):
@@ -180,9 +200,11 @@ jobs:
                           messages.append(f"{s} | {nxt}" if nxt and not nxt.startswith("at ") else s)
                   if "* What went wrong:" in lines:
                       pos = lines.index("* What went wrong:")
-                      for ln in lines[pos + 1:pos + 12]:
+                      for ln in lines[pos + 1:pos + 24]:
                           st = ln.strip()
-                          if st and not st.startswith("* Try:"):
+                          if st.startswith("* Try:") or st.startswith("BUILD FAILED"):
+                              break
+                          if st:
                               messages.append(st)
                   if not messages:
                       for ln in lines[-20:]:
@@ -278,6 +300,22 @@ jobs:
       - name: Ensure Gradle wrapper and CI scripts are executable
         run: chmod +x gradlew scripts/ci-android-emulator-test.sh
 
+      - name: Warm Gradle plugin and build configuration
+        run: |
+          set -o pipefail
+          for attempt in 1 2 3; do
+            extra_flag=""
+            if [ "$attempt" -gt 1 ]; then
+              extra_flag="--refresh-dependencies"
+              echo "Retrying Gradle plugin/configuration warm-up (attempt ${attempt}/3 with --refresh-dependencies)..."
+              sleep 5
+            fi
+            if ./gradlew help ${extra_flag} --no-daemon --stacktrace 2>&1 | tee gradle-warm.log; then
+              exit 0
+            fi
+          done
+          exit 1
+
       - name: Enable KVM for hardware-accelerated x86_64 emulator
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
@@ -366,7 +404,7 @@ jobs:
               except Exception as exc:
                   messages.append(f"AndroidTest XML parse err {path}: {exc}")
 
-          for log_name in ("emulator-runner.log", "gradle-emulator.log"):
+          for log_name in ("emulator-runner.log", "gradle-emulator.log", "gradle-warm.log"):
               if not messages and os.path.exists(log_name):
                   lines = open(log_name, errors="replace").read().splitlines()
                   for idx, ln in enumerate(lines):

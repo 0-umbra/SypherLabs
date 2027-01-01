@@ -12,6 +12,7 @@
     "test": "node --test test/*.test.mjs",
     "test:postgres": "node --test test/postgres.integration.mjs",
     "test:live": "node --test test/liveProviders.integration.mjs",
+    "verify:deployed": "node scripts/verifyLiveDeployment.mjs",
     "security-check": "node test/security.test.mjs",
     "migrate": "node src/migrate.mjs"
   },

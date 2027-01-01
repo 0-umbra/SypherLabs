@@ -12,6 +12,20 @@ const FREE_ONLY_KNOWN_SOURCES = new Set(['openrouter', 'groq', 'gemini', 'cloudf
 const PAID_MODIFIERS = [':online', ':nitro', ':floor', ':extended', ':thinking'];
 const SAFE_MODEL_ID_REGEX = /^[a-zA-Z0-9._:@/-]+$/;
 
+export function looksLikePaidOrBlockedModelId(modelId) {
+  if (typeof modelId !== 'string') return false;
+  const lower = modelId.trim().toLowerCase();
+  if (!lower) return false;
+  if (lower === 'openrouter/auto' || lower.startsWith('openrouter/auto:')) return true;
+  if (PAID_MODIFIERS.some((modifier) => lower.includes(modifier))) return true;
+  if (lower.endsWith(':free')) return false;
+  return (
+    /^(?:openai|anthropic)::/i.test(lower) ||
+    /^anthropic\//i.test(lower) ||
+    /(?:^|\/|::)(?:gpt-4|gpt-3\.5|gpt-5|o1(?:-|$)|o3(?:-|$)|o4(?:-|$)|chatgpt-|claude-)/i.test(lower)
+  );
+}
+
 export function parseStrictZeroPrice(value) {
   if (typeof value === 'number') {
     return Number.isFinite(value) && value === 0 && !Object.is(value, -0);

@@ -1,4 +1,4 @@
-import { evaluateSourceModelEligibility } from './billingGuard.mjs';
+import { evaluateSourceModelEligibility, looksLikePaidOrBlockedModelId } from './billingGuard.mjs';
 
 const SOURCE_ORDER = ['openrouter', 'groq', 'anthropic', 'gemini', 'cloudflare', 'openai'];
 
@@ -684,10 +684,7 @@ export class ProviderCatalogService {
         null;
 
       const looksLikePaidProviderModel =
-        this.config.billingMode === 'FREE_ONLY' &&
-        (/^(?:gpt-|o1|o3|o4|chatgpt-|claude-)/i.test(modelId) ||
-          modelId === 'openrouter/auto' ||
-          /:(?:online|nitro|floor|extended)$/i.test(modelId));
+        this.config.billingMode === 'FREE_ONLY' && looksLikePaidOrBlockedModelId(modelId);
 
       if (blockedBySource || rejectedEntry || looksLikePaidProviderModel) {
         return {
