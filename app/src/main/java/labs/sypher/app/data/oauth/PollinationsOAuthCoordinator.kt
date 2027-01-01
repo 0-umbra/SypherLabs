@@ -432,10 +432,20 @@ class PollinationsOAuthCoordinator(
             return OAuthStartOutcome.Error(msg)
         }
         val expectedDeviceUri = runCatching { URI(normalizedDevice) }.getOrNull()
-        val verifiedUri = validateVerificationUrl(issued.verificationUri, expectedDeviceUri)
-        val verifiedCompleteUri = issued.verificationUriComplete?.let {
-            validateVerificationUrl(it, expectedDeviceUri)
-        } ?: verifiedUri
+        val verifiedUri = validateVerificationUrl(
+            rawUrl = issued.verificationUri,
+            expectedOriginUri = expectedDeviceUri,
+            allowQuery = false,
+        )
+        val verifiedCompleteUri = if (issued.verificationUriComplete != null) {
+            validateVerificationUrl(
+                rawUrl = issued.verificationUriComplete,
+                expectedOriginUri = expectedDeviceUri,
+                allowQuery = true,
+            )
+        } else {
+            verifiedUri
+        }
 
         if (verifiedUri == null || verifiedCompleteUri == null) {
             issued.deviceCodeChars.fill('\u0000')
@@ -846,19 +856,41 @@ class PollinationsOAuthCoordinator(
             ),
         )
 
-    private fun validateVerificationUrl(rawUrl: String?, expectedOriginUri: URI?): String? {
+    private fun validateVerificationUrl(
+        rawUrl: String?,
+        expectedOriginUri: URI?,
+        allowQuery: Boolean,
+    ): String? {
         val trimmed = rawUrl?.trim()?.takeIf { it.isNotEmpty() } ?: return null
-        val validation = validateEndpointUrl("Pollinations Verification", trimmed)
+        if (trimmed.any { it.isWhitespace() || it.isISOControl() } || trimmed.contains('\\')) {
+            return null
+        }
+        val parsed = runCatching { URI(trimmed) }.getOrNull() ?: return null
+        if (parsed.rawUserInfo != null || parsed.rawFragment != null) return null
+        if (!allowQuery && parsed.rawQuery != null) return null
+
+        val basePart = if (parsed.rawQuery != null) trimmed.substringBefore('?') else trimmed
+        val validation = validateEndpointUrl("Pollinations Verification", basePart)
         if (validation !is EndpointValidationResult.Valid) return null
-        val parsed = runCatching { URI(validation.normalizedBaseUrl) }.getOrNull() ?: return null
+
+        val validatedHttp = validation.normalizedBaseUrl.toHttpUrlOrNull() ?: return null
         if (expectedOriginUri != null) {
-            if (!parsed.scheme.equals(expectedOriginUri.scheme, ignoreCase = true) ||
-                !parsed.host.equals(expectedOriginUri.host, ignoreCase = true)
+            val expectedHttp = expectedOriginUri.toString().toHttpUrlOrNull() ?: return null
+            if (!validatedHttp.scheme.equals(expectedHttp.scheme, ignoreCase = true) ||
+                !validatedHttp.host.equals(expectedHttp.host, ignoreCase = true) ||
+                validatedHttp.port != expectedHttp.port
             ) {
                 return null
             }
         }
-        return validation.normalizedBaseUrl
+
+        return if (parsed.rawQuery != null) {
+            val fullHttp = "${validation.normalizedBaseUrl}?${parsed.rawQuery}".toHttpUrlOrNull()
+                ?: return null
+            fullHttp.toString()
+        } else {
+            validation.normalizedBaseUrl
+        }
     }
 
     private suspend fun requestDeviceCode(

@@ -448,6 +448,19 @@ class PollinationsOAuthCoordinatorTest {
         assertTrue(badHost is OAuthStartOutcome.Error)
         assertNull(pendingStore.read())
         assertEquals(CredentialRecordStatus.MISSING, vault.credentialStatus(PollinationsOAuthDefaults.PENDING_DEVICE_CODE_ALIAS))
+
+        // verification_uri_complete pointing to an unrelated origin fails closed (never silently downgraded)
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = MockResponse()
+                .setResponseCode(200)
+                .setBody(
+                    """{"device_code":"d_evil2","user_code":"EVIL-0002","verification_uri":"${server.url("/device")}","verification_uri_complete":"https://phishing.example.com/device?user_code=EVIL-0002","expires_in":600,"interval":5}""",
+                )
+        }
+        val badCompleteHost = coordinator.startDeviceAuthorization(autoStartPolling = false)
+        assertTrue(badCompleteHost is OAuthStartOutcome.Error)
+        assertNull(pendingStore.read())
+        assertEquals(CredentialRecordStatus.MISSING, vault.credentialStatus(PollinationsOAuthDefaults.PENDING_DEVICE_CODE_ALIAS))
     }
 
     @Test
