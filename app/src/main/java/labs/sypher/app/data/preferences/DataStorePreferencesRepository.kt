@@ -157,16 +157,18 @@ class DataStorePreferencesRepository(
 
 /**
  * Performs non-destructive, idempotent workspace migrations across schema versions
- * (`v1..v5 -> v6`) while preserving all existing connections, preferences,
- * Keystore vault references, agent blueprints, cloud preferences, and local BYOK chat history.
+ * (`v1..v6 -> v7`) while preserving all existing connections, preferences,
+ * Keystore vault references, agent blueprints, cloud preferences, local model records,
+ * and local BYOK chat history.
  */
 object WorkspaceDataMigrator {
-    const val CURRENT_SCHEMA_VERSION = 6
+    const val CURRENT_SCHEMA_VERSION = 7
 
     private val KEY_SCHEMA_VERSION = intPreferencesKey("workspace_schema_version")
     private val KEY_LEGACY_CHAT_HISTORY = stringPreferencesKey("chat_session_messages_v1")
     private val KEY_ACTIVE_CONNECTION_ID = stringPreferencesKey("active_connection_id")
     private val KEY_DEFAULT_BILLING_MODE = stringPreferencesKey("default_billing_mode_v6")
+    private val KEY_LOCAL_RUNTIME_BACKEND = stringPreferencesKey("local_runtime_backend_v1")
 
     suspend fun migrateIfNeeded(dataStore: DataStore<Preferences>) {
         dataStore.edit { prefs ->
@@ -175,7 +177,7 @@ object WorkspaceDataMigrator {
                 return@edit
             }
 
-            // Preserve all legacy v0.1.0–v0.5.0 keys untouched:
+            // Preserve all legacy v0.1.0–v0.6.0 keys untouched:
             // - theme_mode, compact_density, show_technical_details
             // - completed_onboarding_steps, active_connection_id, active_model_id
             // - has_chosen_access_mode_v4, cloud_endpoint_override_v4
@@ -183,6 +185,7 @@ object WorkspaceDataMigrator {
             // - agent_blueprints_v1
             // - chat_session_messages_v1
             // - account_chat_cache_v4_* and sypher_cloud_*_v4
+            // - local_installed_models_v1
             val hasLegacyChat = !prefs[KEY_LEGACY_CHAT_HISTORY].isNullOrBlank()
             val hasActiveByok = !prefs[KEY_ACTIVE_CONNECTION_ID].isNullOrBlank()
             if (hasLegacyChat && !hasActiveByok) {
@@ -191,6 +194,10 @@ object WorkspaceDataMigrator {
 
             if (prefs[KEY_DEFAULT_BILLING_MODE].isNullOrBlank()) {
                 prefs[KEY_DEFAULT_BILLING_MODE] = BillingMode.FREE_ONLY.name
+            }
+
+            if (prefs[KEY_LOCAL_RUNTIME_BACKEND].isNullOrBlank()) {
+                prefs[KEY_LOCAL_RUNTIME_BACKEND] = "AUTO"
             }
 
             prefs[KEY_SCHEMA_VERSION] = CURRENT_SCHEMA_VERSION

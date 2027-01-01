@@ -477,7 +477,7 @@ class Phase3MultiProviderIntegrationTest {
     }
 
     @Test
-    fun `local inference gateway preserves deferred probe behavior while enforcing free_only dispatch checks`() = runBlocking {
+    fun `local inference gateway when unattached returns unavailable while enforcing free_only dispatch checks`() = runBlocking {
         val localSave = connectionRepo.saveConnection(
             draft = ProviderConnectionDraft(
                 displayName = "On-Device Local",

@@ -52,8 +52,22 @@ Sypher Labs is built incrementally around real, verified capabilities rather tha
 
 ---
 
-## Phase 6 — Agent Execution, Workflows & Optional On-Device Inference *(Planned)*
+## Phase 6 — Agent Execution & Workflows *(Planned)*
 
 - [ ] **Agent Execution Engine:** Multi-step workflow pipelines executing saved `AgentBlueprint` definitions
 - [ ] **Tool Calling & Confirmation:** User-approved tool invocations with audit logs
-- [ ] **Optional On-Device Inference:** Pluggable `local://` runtime supporting local models with offline execution controls
+
+---
+
+## Phase 7 — Free AI Provider Presets, Billing Guard & OAuth Device Flow *(Completed)*
+
+- [x] **Free-Only Billing Policy (`FreeBillingPolicy`):** Strict enforcement across BYOK discovery, probes, and chat dispatch preventing surprise paid usage in `FREE_ONLY` mode
+- [x] **Zero-Cost Presets & Pollinations RFC 8628 Device Flow:** Keystore-sealed OAuth PKCE/Device Flow integration and verified free provider presets (`OpenRouter Free`, `Groq`, `Google Gemini Free`, `Ollama Loopback`, `Pollinations BYOP`)
+
+---
+
+## Phase 8 — On-Device Local AI Inference (`LiteRT-LM`) *(Completed)*
+
+- [x] **Real Offline `.litertlm` Execution (`LocalInferenceGateway` + `LiteRtLmLocalInferenceEngine`):** Resident single-model `Engine` (`litertlm-android:0.21.0`) with `Mutex` concurrency serialization, per-turn `Conversation` (`prefillPrefaceOnInit = false`), context-window prompt trimming (`CHAT_ML`/`GEMMA`/`LLAMA3`/`RAW`), `cancelProcess()` + bounded callback drain on cancellation, UTF-8 full-text reconciliation, off-main-thread `onTrimMemory` cleanup, and CPU (YNNPACK/XNNPACK) / GPU (OpenCL with CPU fallback) backend routing
+- [x] **Verified Catalog & Custom `.litertlm` Import (`DefaultLocalModelRepository` + `LocalModelDownloader` + `LocalModelIntegrity`):** Commit-pinned Apache-2.0 `.litertlm` catalog (`Qwen3 0.6B INT4`, `Qwen3 0.6B INT8`, `Qwen 2.5 1.5B Instruct`) with HTTPS-only SSRF-guarded `Range` resumption, `"LITERTLM"` magic-byte + SHA-256 validation (rejecting `.task`/ZIP and raw `.tflite`), 64-bit ABI & 4 GB-class RAM gating, and Android `OpenDocument` `.litertlm` import with explicit `LocalModelTrustState`
+- [x] **End-to-End Integration, Native JVM Smoke Test & UI Controls:** Non-destructive `v6 -> v7` `WorkspaceDataMigrator`, automatic `LOCAL_INFERENCE` connection synchronization, **Connections** download/import/runtime controls, **Discover** `On-Device` filtering, **Settings** accelerator settings, real `liblitertlm_jni.so` JVM smoke suite (`test_lm.litertlm`), and compiled `androidTest` instrumentation smoke suite

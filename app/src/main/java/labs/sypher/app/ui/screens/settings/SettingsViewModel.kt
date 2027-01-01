@@ -15,10 +15,12 @@ import labs.sypher.app.domain.gateway.CredentialVaultPosture
 import labs.sypher.app.domain.model.BillingMode
 import labs.sypher.app.domain.model.CloudAuthState
 import labs.sypher.app.domain.model.CloudEndpointInfo
+import labs.sypher.app.domain.model.LocalRuntimeBackend
 import labs.sypher.app.domain.model.ThemeMode
 import labs.sypher.app.domain.model.UserPreferences
 import labs.sypher.app.domain.repository.AgentRepository
 import labs.sypher.app.domain.repository.ConnectionRepository
+import labs.sypher.app.domain.repository.LocalModelRepository
 import labs.sypher.app.domain.repository.PreferencesRepository
 import labs.sypher.app.domain.repository.SypherCloudRepository
 
@@ -27,6 +29,10 @@ data class SettingsUiState(
     val connectionDraftCount: Int = 0,
     val verifiedConnectionCount: Int = 0,
     val agentBlueprintCount: Int = 0,
+    val localModelCount: Int = 0,
+    val localModelsDiskBytes: Long = 0L,
+    val localRuntimeBackend: LocalRuntimeBackend = LocalRuntimeBackend.AUTO,
+    val hasLocalModelRuntime: Boolean = false,
     val vaultPosture: CredentialVaultPosture,
     val cloudAuthState: CloudAuthState = CloudAuthState.Guest(),
     val cloudEndpointInfo: CloudEndpointInfo = CloudEndpointInfo(),
@@ -45,6 +51,7 @@ class SettingsViewModel(
     agentRepository: AgentRepository,
     credentialVault: CredentialVault,
     private val sypherCloudRepository: SypherCloudRepository? = null,
+    private val localModelRepository: LocalModelRepository? = null,
     private val resetWorkspaceAction: suspend () -> Unit,
 ) : ViewModel() {
 
@@ -74,25 +81,47 @@ class SettingsViewModel(
         }
     }
 
-    val uiState: StateFlow<SettingsUiState> = combine(
+    private val localRuntimePairFlow = if (localModelRepository == null) {
+        flowOf(Triple(0, 0L, LocalRuntimeBackend.AUTO))
+    } else {
+        combine(
+            localModelRepository.installedModels,
+            localModelRepository.runtimeBackend,
+        ) { models, backend ->
+            Triple(models.size, models.sumOf { it.sizeBytes }, backend)
+        }
+    }
+
+    private val baseWorkspaceFlow = combine(
         preferencesRepository.preferences,
         connectionRepository.connections,
         agentRepository.blueprints,
         dialogState,
+    ) { prefs, connections, blueprints, dialogs ->
+        BaseSettingsSnapshot(prefs, connections, blueprints, dialogs)
+    }
+
+    val uiState: StateFlow<SettingsUiState> = combine(
+        baseWorkspaceFlow,
         cloudPairFlow,
-    ) { prefs, connections, blueprints, dialogs, (auth, endpoint) ->
+        localRuntimePairFlow,
+    ) { base, (auth, endpoint), (localCount, localBytes, localBackend) ->
         SettingsUiState(
-            preferences = prefs,
-            connectionDraftCount = connections.size,
-            verifiedConnectionCount = connections.count { it.isVerified },
-            agentBlueprintCount = blueprints.size,
+            preferences = base.prefs,
+            connectionDraftCount = base.connections.size,
+            verifiedConnectionCount = base.connections.count { it.isVerified },
+            agentBlueprintCount = base.blueprints.size,
+            localModelCount = localCount,
+            localModelsDiskBytes = localBytes,
+            localRuntimeBackend = localBackend,
+            hasLocalModelRuntime = localModelRepository != null,
             vaultPosture = vaultPosture,
             cloudAuthState = auth,
             cloudEndpointInfo = endpoint,
-            showSecurityDialog = dialogs.security,
-            showReleaseScopeDialog = dialogs.scope,
-            showResetConfirmDialog = dialogs.reset,
-            statusNotice = dialogs.notice,
+            showSecurityDialog = base.dialogs.security,
+            showReleaseScopeDialog = base.dialogs.scope,
+            showResetConfirmDialog = base.dialogs.reset,
+            statusNotice = base.dialogs.notice,
         )
     }.stateIn(
         scope = viewModelScope,
@@ -148,17 +177,31 @@ class SettingsViewModel(
         showResetConfirmDialog.value = false
     }
 
+    fun setLocalRuntimeBackend(backend: LocalRuntimeBackend) {
+        val repo = localModelRepository ?: return
+        viewModelScope.launch {
+            repo.setRuntimeBackend(backend)
+        }
+    }
+
     fun confirmResetWorkspace() {
         showResetConfirmDialog.value = false
         viewModelScope.launch {
             resetWorkspaceAction()
-            statusNotice.value = "Workspace session, connections, Keystore credentials, chat cache, blueprints, and checklist cleared."
+            statusNotice.value = "Workspace session, connections, Keystore credentials, local models, chat cache, blueprints, and checklist cleared."
         }
     }
 
     fun clearStatusNotice() {
         statusNotice.value = null
     }
+
+    private data class BaseSettingsSnapshot(
+        val prefs: UserPreferences,
+        val connections: List<labs.sypher.app.domain.model.ProviderConnectionProfile>,
+        val blueprints: List<labs.sypher.app.domain.model.AgentBlueprint>,
+        val dialogs: DialogFlags,
+    )
 
     private data class DialogFlags(
         val security: Boolean,

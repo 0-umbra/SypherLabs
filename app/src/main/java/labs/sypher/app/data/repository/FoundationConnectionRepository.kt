@@ -174,6 +174,7 @@ private data class PersistedModelRecord(
     val cooldownUntilEpochMs: Long? = null,
     val dailyRemainingHint: Int? = null,
     val supportsTextOutput: Boolean? = null,
+    val localTrustState: String? = null,
 )
 
 class DataStoreConnectionProfileStore(
@@ -293,11 +294,7 @@ class DataStoreConnectionProfileStore(
                         } else {
                             CredentialStorageState.KEYSTORE_PENDING
                         },
-                        status = if (kind == ProviderKind.LOCAL_INFERENCE) {
-                            ConnectionStatus.GATEWAY_PENDING
-                        } else {
-                            ConnectionStatus.DRAFT_UNVERIFIED
-                        },
+                        status = ConnectionStatus.DRAFT_UNVERIFIED,
                         notes = decodeBase64(parts[5]),
                         createdAtEpochMs = decodeBase64(parts[6]).toLong(),
                     )
@@ -348,6 +345,7 @@ class DataStoreConnectionProfileStore(
                     cooldownUntilEpochMs = model.cooldownUntilEpochMs,
                     dailyRemainingHint = model.dailyRemainingHint,
                     supportsTextOutput = model.supportsTextOutput,
+                    localTrustState = model.localTrustState?.wireName,
                 )
             },
             presetId = presetId,
@@ -427,6 +425,11 @@ class DataStoreConnectionProfileStore(
                         cooldownUntilEpochMs = model.cooldownUntilEpochMs,
                         dailyRemainingHint = model.dailyRemainingHint,
                         supportsTextOutput = model.supportsTextOutput,
+                        localTrustState = model.localTrustState?.let { rawTrust ->
+                            labs.sypher.app.domain.model.LocalModelTrustState.entries.firstOrNull {
+                                it.wireName == rawTrust || it.name == rawTrust
+                            }
+                        },
                     )
                 },
                 presetId = presetId,
@@ -560,12 +563,14 @@ class FoundationConnectionRepository(
             }
             val resolvedBillingTier = when {
                 draft.billingTier != BillingTier.UNKNOWN -> draft.billingTier
+                draft.kind == ProviderKind.LOCAL_INFERENCE -> BillingTier.FREE
                 preset != null -> preset.billingTier
                 existing != null -> existing.billingTier
                 else -> BillingTier.UNKNOWN
             }
             val resolvedBillingConfidence = when {
                 draft.billingConfidence != BillingConfidence.UNKNOWN -> draft.billingConfidence
+                draft.kind == ProviderKind.LOCAL_INFERENCE -> BillingConfidence.VERIFIED_ZERO_PRICE
                 preset != null -> preset.billingConfidence
                 existing != null -> existing.billingConfidence
                 else -> BillingConfidence.UNKNOWN
@@ -588,7 +593,6 @@ class FoundationConnectionRepository(
                 clearStoredCredential
 
             val resolvedStatus = when {
-                draft.kind == ProviderKind.LOCAL_INFERENCE -> ConnectionStatus.GATEWAY_PENDING
                 endpointConfigChanged -> ConnectionStatus.DRAFT_UNVERIFIED
                 else -> existing!!.status
             }
@@ -645,11 +649,7 @@ class FoundationConnectionRepository(
                 } else {
                     CredentialStorageState.KEYSTORE_PENDING
                 },
-                status = if (current.kind == ProviderKind.LOCAL_INFERENCE) {
-                    ConnectionStatus.GATEWAY_PENDING
-                } else {
-                    ConnectionStatus.DRAFT_UNVERIFIED
-                },
+                status = ConnectionStatus.DRAFT_UNVERIFIED,
                 lastProbeInfo = null,
                 discoveredModels = emptyList(),
             )

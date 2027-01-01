@@ -243,7 +243,7 @@ class WorkspaceMigrationAndCacheTest {
             WorkspaceDataMigrator.migrateIfNeeded(ds)
 
             val raw = ds.data.first()
-            assertEquals(6, raw[intPreferencesKey("workspace_schema_version")])
+            assertEquals(WorkspaceDataMigrator.CURRENT_SCHEMA_VERSION, raw[intPreferencesKey("workspace_schema_version")])
             assertEquals(BillingMode.FREE_ONLY.name, raw[stringPreferencesKey("default_billing_mode_v6")])
             assertEquals("https://cloud.sypherlabs.example", raw[stringPreferencesKey("cloud_endpoint_override_v4")])
             assertEquals("""[{"id":"byok-1"}]""", raw[stringPreferencesKey("connection_profiles_v1")])
@@ -270,7 +270,7 @@ class WorkspaceMigrationAndCacheTest {
             WorkspaceDataMigrator.migrateIfNeeded(ds)
 
             val raw = ds.data.first()
-            assertEquals(6, raw[intPreferencesKey("workspace_schema_version")])
+            assertEquals(WorkspaceDataMigrator.CURRENT_SCHEMA_VERSION, raw[intPreferencesKey("workspace_schema_version")])
             assertEquals(BillingMode.FREE_ONLY.name, raw[stringPreferencesKey("default_billing_mode_v6")])
             assertEquals("""[{"id":"conn-v5"}]""", raw[stringPreferencesKey("connection_profiles_v2")])
             assertEquals("""{"userId":"u1"}""", raw[stringPreferencesKey("account_chat_cache_v4_u1")])
@@ -279,6 +279,31 @@ class WorkspaceMigrationAndCacheTest {
             assertEquals(BillingMode.FREE_ONLY, prefsRepo.preferences.first().defaultBillingMode)
             prefsRepo.setDefaultBillingMode(BillingMode.ALLOW_PAID)
             assertEquals(BillingMode.ALLOW_PAID, prefsRepo.preferences.first().defaultBillingMode)
+        } finally {
+            dsScope.cancel()
+        }
+    }
+
+    @Test
+    fun `workspace migrator v7 upgrades v6 datastore non-destructively and preserves local model state`() = runTest {
+        val dsScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val ds = createDataStore("upgrade_v6_to_v7", dsScope)
+            ds.edit { prefs ->
+                prefs[intPreferencesKey("workspace_schema_version")] = 6
+                prefs[stringPreferencesKey("theme_mode")] = "DARK"
+                prefs[stringPreferencesKey("default_billing_mode_v6")] = BillingMode.ALLOW_PAID.name
+                prefs[stringPreferencesKey("local_installed_models_v1")] = """[{"id":"smollm-135m-instruct-q8"}]"""
+            }
+
+            WorkspaceDataMigrator.migrateIfNeeded(ds)
+            WorkspaceDataMigrator.migrateIfNeeded(ds)
+
+            val raw = ds.data.first()
+            assertEquals(7, raw[intPreferencesKey("workspace_schema_version")])
+            assertEquals(BillingMode.ALLOW_PAID.name, raw[stringPreferencesKey("default_billing_mode_v6")])
+            assertEquals("""[{"id":"smollm-135m-instruct-q8"}]""", raw[stringPreferencesKey("local_installed_models_v1")])
+            assertEquals("AUTO", raw[stringPreferencesKey("local_runtime_backend_v1")])
         } finally {
             dsScope.cancel()
         }

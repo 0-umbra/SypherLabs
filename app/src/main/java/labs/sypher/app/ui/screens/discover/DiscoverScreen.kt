@@ -400,11 +400,16 @@ private fun DiscoveredModelCard(
         ) {
             if (model.isManagedCloud) {
                 StatusPill(text = "Sypher Cloud", inverted = false, leadingDot = true)
+            } else if (model.category == DiscoveryCategory.ON_DEVICE || model.sourceId == "local") {
+                StatusPill(text = "On-Device · Offline", leadingDot = true)
             } else if (model.sourceConnectionName.isNotBlank()) {
                 StatusPill(text = "BYOK · ${model.sourceConnectionName}", leadingDot = false)
             }
             discoverBillingPill(model)?.let { pill ->
                 StatusPill(text = pill, leadingDot = false)
+            }
+            model.localTrustState?.let { trust ->
+                StatusPill(text = trust.label, leadingDot = false)
             }
             discoverAvailabilityPill(model.availabilityState)?.let { pill ->
                 StatusPill(text = pill, leadingDot = false)

@@ -1,0 +1,585 @@
+package labs.sypher.app.data.gateway
+
+import android.app.Application
+import android.net.Uri
+import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.PreferenceDataStoreFactory
+import androidx.datastore.preferences.core.Preferences
+import androidx.test.core.app.ApplicationProvider
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.runBlocking
+import labs.sypher.app.data.local.DefaultLocalModelRepository
+import labs.sypher.app.data.local.InMemoryLocalModelStore
+import labs.sypher.app.data.local.LiteRtLmLocalInferenceEngine
+import labs.sypher.app.data.local.LocalModelDownloader
+import labs.sypher.app.data.local.LocalModelIntegrity
+import labs.sypher.app.data.repository.DataStoreConnectionProfileStore
+import labs.sypher.app.data.repository.FoundationConnectionRepository
+import labs.sypher.app.data.repository.InMemoryChatHistoryStore
+import labs.sypher.app.data.repository.InMemoryConnectionProfileStore
+import labs.sypher.app.data.repository.PersistentChatRepository
+import labs.sypher.app.domain.local.LocalInferenceEngine
+import labs.sypher.app.domain.local.LocalInferenceEngineEvent
+import labs.sypher.app.domain.local.LocalInferenceRunRequest
+import labs.sypher.app.domain.model.AuthScheme
+import labs.sypher.app.domain.model.BillingConfidence
+import labs.sypher.app.domain.model.BillingMode
+import labs.sypher.app.domain.model.BillingTier
+import labs.sypher.app.domain.model.ChatMessageStatus
+import labs.sypher.app.domain.model.ChatRole
+import labs.sypher.app.domain.model.CuratedLocalModels
+import labs.sypher.app.domain.model.DeviceHardwareProfile
+import labs.sypher.app.domain.model.DiscoveryCategory
+import labs.sypher.app.domain.model.GatewayCapabilities
+import labs.sypher.app.domain.model.GatewayChatMessage
+import labs.sypher.app.domain.model.GatewayChatRequest
+import labs.sypher.app.domain.model.GatewayFailure
+import labs.sypher.app.domain.model.GatewayMessageRole
+import labs.sypher.app.domain.model.GatewayProbeResult
+import labs.sypher.app.domain.model.GatewayStreamEvent
+import labs.sypher.app.domain.model.LocalDownloadStatus
+import labs.sypher.app.domain.model.LocalInstalledModel
+import labs.sypher.app.domain.model.LocalModelSourceType
+import labs.sypher.app.domain.model.LocalModelTrustState
+import labs.sypher.app.domain.model.LocalPromptFormat
+import labs.sypher.app.domain.model.LocalRuntimeBackend
+import labs.sypher.app.domain.model.ModelDescriptor
+import labs.sypher.app.domain.model.ProviderConnectionDraft
+import labs.sypher.app.domain.model.ProviderConnectionProfile
+import labs.sypher.app.domain.model.ProviderDescriptor
+import labs.sypher.app.domain.model.ProviderKind
+import labs.sypher.app.domain.model.ThemeMode
+import labs.sypher.app.domain.model.UserPreferences
+import labs.sypher.app.domain.repository.ConnectionMutationResult
+import labs.sypher.app.domain.repository.InMemoryLocalModelRepository
+import labs.sypher.app.domain.repository.PreferencesRepository
+import okhttp3.OkHttpClient
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import okio.Buffer
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import org.junit.runner.RunWith
+import org.robolectric.annotation.Config
+import java.io.File
+import java.security.MessageDigest
+import java.util.Locale
+import java.util.concurrent.TimeUnit
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+
+@RunWith(AndroidJUnit4::class)
+@Config(application = Application::class, sdk = [35])
+class LocalInferenceGatewayAndRepositoryTest {
+
+    @get:Rule
+    val tempFolder = TemporaryFolder()
+
+    private lateinit var appContext: Application
+    private lateinit var repoScope: CoroutineScope
+
+    private class FakeKeyProvider : KeyMaterialProvider {
+        private val keys = mutableMapOf<String, SecretKey>()
+        override fun getOrCreateKey(alias: String): SecretKey =
+            keys.getOrPut(alias) { KeyGenerator.getInstance("AES").apply { init(256) }.generateKey() }
+
+        override fun getExistingKey(alias: String): SecretKey? = keys[alias]
+        override fun deleteKey(alias: String) {
+            keys.remove(alias)
+        }
+    }
+
+    private class InMemPrefs(initial: UserPreferences = UserPreferences()) : PreferencesRepository {
+        private val flow = kotlinx.coroutines.flow.MutableStateFlow(initial)
+        override val preferences = flow
+        override suspend fun setThemeMode(mode: ThemeMode) = Unit
+        override suspend fun setCompactDensity(enabled: Boolean) = Unit
+        override suspend fun setShowTechnicalDetails(enabled: Boolean) = Unit
+        override suspend fun toggleStepCompleted(stepId: labs.sypher.app.domain.model.OnboardingStepId) = Unit
+        override suspend fun markStepCompleted(stepId: labs.sypher.app.domain.model.OnboardingStepId) = Unit
+        override suspend fun resetOnboarding() = Unit
+        override suspend fun setActiveSelection(connectionId: String?, modelId: String?) {
+            flow.value = flow.value.copy(activeConnectionId = connectionId, activeModelId = modelId)
+        }
+        override suspend fun setHasChosenAccessMode(chosen: Boolean) = Unit
+        override suspend fun setCloudEndpointOverride(url: String?) = Unit
+        override suspend fun setDefaultBillingMode(mode: BillingMode) = Unit
+    }
+
+    private class FakeLocalInferenceEngine(
+        private var hw: DeviceHardwareProfile = DeviceHardwareProfile(
+            supportedAbis = listOf("arm64-v8a"),
+            isAbiSupported = true,
+            totalRamMb = 6144L,
+            availableRamMb = 3072L,
+            availableDiskBytes = 8L * 1024L * 1024L * 1024L,
+            isLowRamDevice = false,
+        ),
+        private val streamedDeltas: List<String> = listOf("Hello ", "world ", "from ", "local"),
+        private val completedText: String = "Hello world from local 🚀",
+    ) : LocalInferenceEngine {
+        var lastRequest: LocalInferenceRunRequest? = null
+        override var loadedModelId: String? = null
+        override fun hardwareProfile(): DeviceHardwareProfile = hw
+        override suspend fun preloadModel(model: LocalInstalledModel, preferredBackend: LocalRuntimeBackend): Result<Unit> =
+            Result.success(Unit).also { loadedModelId = model.id }
+
+        override fun streamChat(request: LocalInferenceRunRequest): Flow<LocalInferenceEngineEvent> = flow {
+            lastRequest = request
+            loadedModelId = request.model.id
+            emit(LocalInferenceEngineEvent.Started)
+            streamedDeltas.forEach { emit(LocalInferenceEngineEvent.TokenDelta(it)) }
+            emit(LocalInferenceEngineEvent.Completed(fullText = completedText, inputTokens = 28, outputTokens = 6))
+        }
+
+        override suspend fun unloadModel() {
+            loadedModelId = null
+        }
+    }
+
+    private val localDescriptor = ProviderDescriptor(
+        kind = ProviderKind.LOCAL_INFERENCE,
+        protocolSummary = "On-device LiteRT-LM",
+        requiresTlsForRemote = false,
+        plannedCapabilities = GatewayCapabilities(
+            supportsStreaming = true,
+            supportsCancellation = true,
+            supportsModelDiscovery = true,
+            supportsToolCalling = false,
+            supportsLocalExecution = true,
+        ),
+        isOperationalInCurrentVersion = true,
+    )
+
+    private fun writeValidLiteRtLm(file: File, size: Int = 4096): Pair<Long, String> {
+        val bytes = ByteArray(size) { ((it * 5 + 3) % 251).toByte() }.also {
+            val magic = "LITERTLM".toByteArray(Charsets.US_ASCII)
+            System.arraycopy(magic, 0, it, 0, magic.size)
+        }
+        file.writeBytes(bytes)
+        val sha = MessageDigest.getInstance("SHA-256").digest(bytes)
+            .joinToString("") { "%02x".format(Locale.ROOT, it) }
+        return bytes.size.toLong() to sha
+    }
+
+    @Before
+    fun setUp() {
+        appContext = ApplicationProvider.getApplicationContext()
+        repoScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    }
+
+    @After
+    fun tearDown() {
+        repoScope.cancel()
+    }
+
+    @Test
+    fun `local gateway probes verified distinguishes trust state and persists through DataStoreConnectionProfileStore`() = runBlocking {
+        val modelFile = File(tempFolder.root, "custom-qwen.litertlm")
+        val (sizeBytes, shaHex) = writeValidLiteRtLm(modelFile)
+        val installed = LocalInstalledModel(
+            id = "custom-qwen3-test",
+            displayName = "Custom Qwen3",
+            filename = "custom-qwen.litertlm",
+            filePath = modelFile.absolutePath,
+            sizeBytes = sizeBytes,
+            sha256 = shaHex,
+            contextLengthTokens = 4096,
+            estimatedRamMb = 2123,
+            supportsGpu = false,
+            promptFormat = LocalPromptFormat.CHAT_ML,
+            sourceType = LocalModelSourceType.CUSTOM_IMPORT,
+            licenseLabel = "Custom .litertlm (Unverified)",
+            installedAtEpochMs = 100L,
+            trustState = LocalModelTrustState.UNVERIFIED_CUSTOM_IMPORT,
+        )
+
+        val localRepo = InMemoryLocalModelRepository(
+            initialModels = listOf(installed),
+            initialBackend = LocalRuntimeBackend.CPU,
+        )
+        val fakeEngine = FakeLocalInferenceEngine(
+            streamedDeltas = listOf("Hello ", "\uFFFD"),
+            completedText = "Hello 🚀",
+        )
+
+        val dsScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val ds: DataStore<Preferences> = PreferenceDataStoreFactory.create(
+                scope = dsScope,
+                produceFile = { tempFolder.newFile("conn_trust.preferences_pb") },
+            )
+            val vault = AndroidKeystoreCredentialVault(FakeKeyProvider(), InMemoryEncryptedCredentialStore())
+            val registry = Phase2ProviderGatewayRegistry(
+                credentialVault = vault,
+                localModelRepository = localRepo,
+                localInferenceEngine = fakeEngine,
+            )
+            val connectionStore = DataStoreConnectionProfileStore(ds)
+            val connectionRepo = FoundationConnectionRepository(
+                store = connectionStore,
+                gatewayRegistry = registry,
+                credentialVault = vault,
+            )
+            val saved = connectionRepo.saveConnection(
+                draft = ProviderConnectionDraft(
+                    displayName = "On-Device Local",
+                    kind = ProviderKind.LOCAL_INFERENCE,
+                    baseUrl = "local://on-device",
+                    authScheme = AuthScheme.NONE_LOCAL,
+                    billingMode = BillingMode.FREE_ONLY,
+                ),
+            ) as ConnectionMutationResult.Saved
+
+            val probe = connectionRepo.probeConnection(saved.profile.id)
+            assertTrue("Expected Verified probe, got $probe", probe is GatewayProbeResult.Verified)
+            val verifiedProbe = probe as GatewayProbeResult.Verified
+            assertEquals(1, verifiedProbe.models.size)
+            val modelDesc = verifiedProbe.models.single()
+            assertEquals(DiscoveryCategory.ON_DEVICE, modelDesc.category)
+            assertEquals(BillingTier.FREE, modelDesc.billingTier)
+            assertEquals(BillingConfidence.OPERATOR_ASSERTED_FREE, modelDesc.billingConfidence)
+            assertEquals(LocalModelTrustState.UNVERIFIED_CUSTOM_IMPORT, modelDesc.localTrustState)
+
+            // Verify PersistedModelRecord round-trips localTrustState faithfully
+            val persisted = connectionRepo.connections.first().single().discoveredModels.single()
+            assertEquals(LocalModelTrustState.UNVERIFIED_CUSTOM_IMPORT, persisted.localTrustState)
+
+            val prefs = InMemPrefs(
+                UserPreferences(
+                    activeConnectionId = saved.profile.id,
+                    activeModelId = installed.id,
+                ),
+            )
+            val chatRepo = PersistentChatRepository(
+                historyStore = InMemoryChatHistoryStore(),
+                connectionRepository = connectionRepo,
+                preferencesRepository = prefs,
+                gatewayRegistry = registry,
+            )
+            chatRepo.sendMessage("Say hi")
+            val finalMessages = chatRepo.messages.first { msgs ->
+                msgs.any { it.role == ChatRole.ASSISTANT && it.status == ChatMessageStatus.COMPLETED }
+            }
+            val assistantMsg = finalMessages.last()
+            assertEquals("Hello 🚀", assistantMsg.content)
+            assertEquals(28, assistantMsg.inputTokens)
+            assertEquals(6, assistantMsg.outputTokens)
+            assertEquals(LocalRuntimeBackend.CPU, fakeEngine.lastRequest?.preferredBackend)
+        } finally {
+            dsScope.cancel()
+        }
+    }
+
+    @Test
+    fun `local gateway blocks 32-bit abi low ram tampered sha256 and non-free models in free_only`() = runBlocking {
+        val localRepo = InMemoryLocalModelRepository()
+        val profile = ProviderConnectionProfile(
+            id = "local-1",
+            displayName = "Local",
+            kind = ProviderKind.LOCAL_INFERENCE,
+            baseUrl = "local://on-device",
+            authScheme = AuthScheme.NONE_LOCAL,
+            credentialState = labs.sypher.app.domain.model.CredentialStorageState.NOT_REQUIRED,
+            status = labs.sypher.app.domain.model.ConnectionStatus.DRAFT_UNVERIFIED,
+            notes = "",
+            createdAtEpochMs = 1L,
+            billingMode = BillingMode.FREE_ONLY,
+        )
+
+        // 32-bit armeabi-v7a must be rejected for LiteRT-LM (64-bit only)
+        val abi32Engine = FakeLocalInferenceEngine(
+            hw = DeviceHardwareProfile(
+                supportedAbis = listOf("armeabi-v7a"),
+                isAbiSupported = false,
+                totalRamMb = 4096L,
+                availableRamMb = 2048L,
+            ),
+        )
+        val abiProbe = LocalInferenceGateway(localDescriptor, localRepo, abi32Engine).probeConnection(profile)
+        assertTrue(abiProbe is GatewayProbeResult.Failed)
+        assertTrue((abiProbe as GatewayProbeResult.Failed).failure is GatewayFailure.UnsupportedProvider)
+
+        // isLowRamDevice must be rejected
+        val lowRamEngine = FakeLocalInferenceEngine(
+            hw = DeviceHardwareProfile(
+                supportedAbis = listOf("arm64-v8a"),
+                isAbiSupported = true,
+                totalRamMb = 4096L,
+                availableRamMb = 2048L,
+                isLowRamDevice = true,
+            ),
+        )
+        val lowRamProbe = LocalInferenceGateway(localDescriptor, localRepo, lowRamEngine).probeConnection(profile)
+        assertTrue(lowRamProbe is GatewayProbeResult.Failed)
+        assertTrue((lowRamProbe as GatewayProbeResult.Failed).failure is GatewayFailure.UnsupportedProvider)
+
+        // Tampered model SHA-256 must fail streamCompletion before calling inferenceEngine
+        val modelFile = File(tempFolder.root, "tampered.litertlm")
+        val (sizeBytes, _) = writeValidLiteRtLm(modelFile)
+        val tamperedModel = LocalInstalledModel(
+            id = "tampered-1",
+            displayName = "Tampered",
+            filename = "tampered.litertlm",
+            filePath = modelFile.absolutePath,
+            sizeBytes = sizeBytes,
+            sha256 = "f".repeat(64),
+            contextLengthTokens = 4096,
+            estimatedRamMb = 2123,
+            supportsGpu = false,
+            promptFormat = LocalPromptFormat.CHAT_ML,
+            sourceType = LocalModelSourceType.CUSTOM_IMPORT,
+            installedAtEpochMs = 1L,
+        )
+        val tamperedRepo = InMemoryLocalModelRepository(initialModels = listOf(tamperedModel))
+        val healthyEngine = FakeLocalInferenceEngine()
+        val gateway = LocalInferenceGateway(localDescriptor, tamperedRepo, healthyEngine)
+        val tamperedProfile = profile.copy(
+            discoveredModels = listOf(
+                ModelDescriptor(
+                    id = tamperedModel.id,
+                    displayName = tamperedModel.displayName,
+                    sourceConnectionId = profile.id,
+                    category = DiscoveryCategory.ON_DEVICE,
+                    billingTier = BillingTier.FREE,
+                    billingConfidence = BillingConfidence.OPERATOR_ASSERTED_FREE,
+                    localTrustState = LocalModelTrustState.UNVERIFIED_CUSTOM_IMPORT,
+                ),
+            ),
+        )
+        val tamperedStream = gateway.streamCompletion(
+            tamperedProfile,
+            GatewayChatRequest("r1", tamperedModel.id, listOf(GatewayChatMessage(GatewayMessageRole.USER, "hi"))),
+        ).toList().single() as GatewayStreamEvent.Failed
+        assertTrue(tamperedStream.failure is GatewayFailure.SecurityBlocked)
+        assertTrue(tamperedStream.failure.userMessage.contains("SHA-256"))
+
+        // Spoofed paid model blocked by FREE_ONLY policy
+        val spoofedProfile = profile.copy(
+            discoveredModels = listOf(
+                ModelDescriptor(
+                    id = "spoof-paid",
+                    displayName = "Spoof Paid",
+                    sourceConnectionId = profile.id,
+                    category = DiscoveryCategory.ON_DEVICE,
+                    billingTier = BillingTier.PAID,
+                    billingConfidence = BillingConfidence.PAID_ALLOWED,
+                ),
+            ),
+        )
+        val blocked = gateway.streamCompletion(
+            spoofedProfile,
+            GatewayChatRequest("r2", "spoof-paid", listOf(GatewayChatMessage(GatewayMessageRole.USER, "hi"))),
+        ).toList().single() as GatewayStreamEvent.Failed
+        assertTrue(blocked.failure is GatewayFailure.Http)
+        assertEquals(403, (blocked.failure as GatewayFailure.Http).httpStatus)
+    }
+
+    @Test
+    fun `litertlm engine rejects unsupported abi low available ram and non-LITERTLM files without native jni crash`() = runBlocking {
+        val validFile = File(tempFolder.root, "test.litertlm")
+        val (sizeBytes, shaHex) = writeValidLiteRtLm(validFile)
+        val validModel = LocalInstalledModel(
+            id = "test-model",
+            displayName = "Test Qwen3",
+            filename = "test.litertlm",
+            filePath = validFile.absolutePath,
+            sizeBytes = sizeBytes,
+            sha256 = shaHex,
+            contextLengthTokens = 4096,
+            estimatedRamMb = 2123,
+            recommendedMinDeviceRamMb = 3584,
+            minAvailableRamMb = 1200,
+            supportsGpu = false,
+            promptFormat = LocalPromptFormat.CHAT_ML,
+            sourceType = LocalModelSourceType.CUSTOM_IMPORT,
+            installedAtEpochMs = 1L,
+        )
+
+        val engine32 = LiteRtLmLocalInferenceEngine(
+            modelsDirectory = tempFolder.root,
+            hardwareProfileProvider = {
+                DeviceHardwareProfile(
+                    supportedAbis = listOf("armeabi-v7a"),
+                    isAbiSupported = false,
+                    totalRamMb = 6144L,
+                    availableRamMb = 3000L,
+                )
+            },
+        )
+        val abiEvents = engine32.streamChat(
+            LocalInferenceRunRequest(validModel, listOf(GatewayChatMessage(GatewayMessageRole.USER, "Hello"))),
+        ).toList()
+        assertEquals(1, abiEvents.size)
+        assertTrue((abiEvents.single() as LocalInferenceEngineEvent.Failed).failure is GatewayFailure.UnsupportedProvider)
+
+        val lowAvailEngine = LiteRtLmLocalInferenceEngine(
+            modelsDirectory = tempFolder.root,
+            hardwareProfileProvider = {
+                DeviceHardwareProfile(
+                    supportedAbis = listOf("arm64-v8a"),
+                    isAbiSupported = true,
+                    totalRamMb = 4096L,
+                    availableRamMb = 600L, // below 1200 MB headroom
+                )
+            },
+        )
+        val availEvents = lowAvailEngine.streamChat(
+            LocalInferenceRunRequest(validModel, listOf(GatewayChatMessage(GatewayMessageRole.USER, "Hello"))),
+        ).toList()
+        assertEquals(1, availEvents.size)
+        assertTrue((availEvents.single() as LocalInferenceEngineEvent.Failed).failure is GatewayFailure.UnsupportedProvider)
+
+        // Legacy ZIP/.task header disguised as .litertlm rejected before native Engine
+        val fakeZip = File(tempFolder.root, "disguised.litertlm").apply {
+            writeBytes(ByteArray(2048).apply {
+                this[0] = 'P'.code.toByte()
+                this[1] = 'K'.code.toByte()
+            })
+        }
+        val fakeZipSha = MessageDigest.getInstance("SHA-256").digest(fakeZip.readBytes())
+            .joinToString("") { "%02x".format(Locale.ROOT, it) }
+        val zipModel = validModel.copy(filePath = fakeZip.absolutePath, sizeBytes = fakeZip.length(), sha256 = fakeZipSha)
+        val eligibleEngine = LiteRtLmLocalInferenceEngine(
+            modelsDirectory = tempFolder.root,
+            hardwareProfileProvider = {
+                DeviceHardwareProfile(
+                    supportedAbis = listOf("arm64-v8a"),
+                    isAbiSupported = true,
+                    totalRamMb = 6144L,
+                    availableRamMb = 3000L,
+                )
+            },
+        )
+        val zipEvents = eligibleEngine.streamChat(
+            LocalInferenceRunRequest(zipModel, listOf(GatewayChatMessage(GatewayMessageRole.USER, "Hello"))),
+        ).toList()
+        assertTrue(zipEvents.single() is LocalInferenceEngineEvent.Failed)
+    }
+
+    @Test
+    fun `default local model repository enforces hardware gating validates LITERTLM imports and awaits cancel cleanup`() = runBlocking {
+        val store = InMemoryLocalModelStore()
+        val modelsDir = File(tempFolder.root, "imported_models").apply { mkdirs() }
+
+        // Low-RAM (2048 MB) repository blocks curated downloads cleanly without network calls
+        val lowRamRepo = DefaultLocalModelRepository(
+            context = appContext,
+            store = store,
+            downloader = LocalModelDownloader(),
+            inferenceEngine = FakeLocalInferenceEngine(
+                hw = DeviceHardwareProfile(
+                    supportedAbis = listOf("arm64-v8a"),
+                    isAbiSupported = true,
+                    totalRamMb = 2048L,
+                    availableRamMb = 900L,
+                    availableDiskBytes = 8L * 1024L * 1024L * 1024L,
+                ),
+            ),
+            modelsDir = modelsDir,
+            repositoryScope = repoScope,
+        )
+        lowRamRepo.startDownload(CuratedLocalModels.QWEN3_0_6B_INT4)
+        val blockedTransfer = lowRamRepo.transferStates.value[CuratedLocalModels.QWEN3_0_6B_INT4.id]
+        assertEquals(LocalDownloadStatus.FAILED, blockedTransfer?.status)
+        assertTrue(blockedTransfer?.errorMessage?.contains("RAM") == true)
+
+        // Eligible 6 GB repository validates custom .litertlm import rigorously
+        val repo = DefaultLocalModelRepository(
+            context = appContext,
+            store = store,
+            downloader = LocalModelDownloader(),
+            inferenceEngine = FakeLocalInferenceEngine(),
+            modelsDir = modelsDir,
+            repositoryScope = repoScope,
+        )
+
+        // Reject .task extension
+        val taskFile = File(tempFolder.root, "legacy.task").apply { writeBytes(ByteArray(2048) { 9 }) }
+        assertTrue(repo.importLocalModelFile(Uri.fromFile(taskFile)).isFailure)
+
+        // Reject ZIP magic disguised as .litertlm
+        val disguisedZip = File(tempFolder.root, "disguised.litertlm").apply {
+            writeBytes(ByteArray(2048).apply {
+                this[0] = 'P'.code.toByte()
+                this[1] = 'K'.code.toByte()
+            })
+        }
+        val zipImport = repo.importLocalModelFile(Uri.fromFile(disguisedZip))
+        assertTrue(zipImport.isFailure)
+        assertTrue(zipImport.exceptionOrNull()?.message?.contains(".task") == true)
+
+        // Reject HTML pretending to be .litertlm
+        val htmlModel = File(tempFolder.root, "fake_error.litertlm").apply {
+            writeText("<html><body>404 Not Found</body></html>" + " ".repeat(2048))
+        }
+        assertTrue(repo.importLocalModelFile(Uri.fromFile(htmlModel)).isFailure)
+
+        // Accept valid LITERTLM file with UNVERIFIED_CUSTOM_IMPORT trust state
+        val validModel = File(tempFolder.root, "gemma-3-1b.litertlm")
+        writeValidLiteRtLm(validModel)
+        val okResult = repo.importLocalModelFile(Uri.fromFile(validModel))
+        assertTrue("Import failed: ${okResult.exceptionOrNull()}", okResult.isSuccess)
+        val imported = okResult.getOrThrow()
+        assertEquals(LocalPromptFormat.GEMMA, imported.promptFormat)
+        assertEquals(LocalModelSourceType.CUSTOM_IMPORT, imported.sourceType)
+        assertEquals(LocalModelTrustState.UNVERIFIED_CUSTOM_IMPORT, imported.trustState)
+        assertTrue(LocalModelIntegrity.hasValidLiteRtLmHeader(File(imported.filePath)))
+        assertEquals(1, repo.installedModels.first().size)
+
+        repo.deleteInstalledModel(imported.id)
+        assertFalse(File(imported.filePath).exists())
+        assertTrue(repo.installedModels.first().isEmpty())
+
+        // Verify cancelDownloadAndAwait joins active job before deleting .part file
+        val slowServer = MockWebServer().apply {
+            start()
+            enqueue(
+                MockResponse()
+                    .setResponseCode(200)
+                    .setBody(Buffer().write(ByteArray(4 * 1024 * 1024) { 1 }))
+                    .throttleBody(16 * 1024, 50, TimeUnit.MILLISECONDS),
+            )
+        }
+        try {
+            val spec = CuratedLocalModels.QWEN3_0_6B_INT4.copy(
+                downloadUrl = slowServer.url("/slow.litertlm").toString(),
+                sizeBytes = 4L * 1024L * 1024L,
+            )
+            val dlRepo = DefaultLocalModelRepository(
+                context = appContext,
+                store = InMemoryLocalModelStore(),
+                downloader = LocalModelDownloader(
+                    baseClient = OkHttpClient(),
+                    allowLoopbackHttpForTesting = true,
+                    diskSpaceProvider = { 8L * 1024L * 1024L * 1024L },
+                ),
+                inferenceEngine = FakeLocalInferenceEngine(),
+                modelsDir = modelsDir,
+                repositoryScope = repoScope,
+            )
+            dlRepo.startDownload(spec)
+            delay(120)
+            dlRepo.cancelDownloadAndAwait(spec.id, discardPartial = true)
+            assertFalse(File(modelsDir, "${spec.filename}.part").exists())
+            assertFalse(dlRepo.transferStates.value.containsKey(spec.id))
+        } finally {
+            slowServer.shutdown()
+        }
+    }
+}

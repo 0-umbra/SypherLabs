@@ -8,6 +8,7 @@ import labs.sypher.app.domain.gateway.CredentialVault
 import labs.sypher.app.domain.gateway.FreeBillingPolicy
 import labs.sypher.app.domain.gateway.ProviderGateway
 import labs.sypher.app.domain.gateway.ProviderGatewayRegistry
+import labs.sypher.app.domain.local.LocalInferenceEngine
 import labs.sypher.app.domain.model.DiscoveryCategory
 import labs.sypher.app.domain.model.GatewayCapabilities
 import labs.sypher.app.domain.model.GatewayChatRequest
@@ -20,11 +21,12 @@ import labs.sypher.app.domain.model.PlannedCatalogSource
 import labs.sypher.app.domain.model.ProviderConnectionProfile
 import labs.sypher.app.domain.model.ProviderDescriptor
 import labs.sypher.app.domain.model.ProviderKind
+import labs.sypher.app.domain.repository.LocalModelRepository
 
 /**
  * Multi-provider gateway registry supporting OpenAI-compatible endpoints, native Anthropic Claude
- * Messages API, and native Google Gemini GenerateContent API while leaving on-device `local://`
- * inference honestly deferred to a future release.
+ * Messages API, native Google Gemini GenerateContent API, and on-device `local://` LiteRT-LM
+ * inference.
  */
 class Phase2ProviderGatewayRegistry(
     credentialVault: CredentialVault,
@@ -33,6 +35,8 @@ class Phase2ProviderGatewayRegistry(
     anthropicCatalogPageSize: Int? = DEFAULT_CATALOG_PAGE_SIZE,
     geminiCatalogPageSize: Int? = DEFAULT_CATALOG_PAGE_SIZE,
     clock: () -> Long = { System.currentTimeMillis() },
+    localModelRepository: LocalModelRepository? = null,
+    localInferenceEngine: LocalInferenceEngine? = null,
 ) : ProviderGatewayRegistry {
 
     private val openAiCompatibleDescriptor = ProviderDescriptor(
@@ -103,7 +107,7 @@ class Phase2ProviderGatewayRegistry(
 
     private val localDescriptor = ProviderDescriptor(
         kind = ProviderKind.LOCAL_INFERENCE,
-        protocolSummary = "On-device GGUF / NNAPI inference contract scheduled for a future release.",
+        protocolSummary = "On-device offline .litertlm model execution via LiteRT-LM (CPU YNNPACK / GPU OpenCL).",
         requiresTlsForRemote = false,
         plannedCapabilities = GatewayCapabilities(
             supportsStreaming = true,
@@ -112,7 +116,7 @@ class Phase2ProviderGatewayRegistry(
             supportsToolCalling = false,
             supportsLocalExecution = true,
         ),
-        isOperationalInCurrentVersion = false,
+        isOperationalInCurrentVersion = true,
     )
 
     private val openAiGateway = OpenAiCompatibleGateway(
@@ -141,47 +145,56 @@ class Phase2ProviderGatewayRegistry(
         clock = clock,
     )
 
-    private val unavailableLocalGateway = object : ProviderGateway {
-        override val descriptor: ProviderDescriptor = localDescriptor
+    private val localGateway: ProviderGateway = if (localModelRepository != null && localInferenceEngine != null) {
+        LocalInferenceGateway(
+            descriptor = localDescriptor,
+            localModelRepository = localModelRepository,
+            localInferenceEngine = localInferenceEngine,
+            clock = clock,
+        )
+    } else {
+        object : ProviderGateway {
+            override val descriptor: ProviderDescriptor = localDescriptor
 
-        override suspend fun probeConnection(profile: ProviderConnectionProfile): GatewayProbeResult =
-            GatewayProbeResult.GatewayUnavailable(
-                summary = "On-device runtime scheduled for a future release",
-                detail = "Sypher Labs v0.5.0 supports Sypher Cloud, native BYOK cloud APIs, and self-hosted adapters. Local GGUF/NNAPI inference arrives in a future release.",
-            )
+            override suspend fun probeConnection(profile: ProviderConnectionProfile): GatewayProbeResult =
+                GatewayProbeResult.GatewayUnavailable(
+                    summary = "Local inference runtime not attached",
+                    detail = "No local model repository or inference engine was provided to the gateway registry.",
+                )
 
-        override suspend fun fetchCatalog(profile: ProviderConnectionProfile): ModelCatalogState =
-            ModelCatalogState.Unconfigured(
-                reason = "On-device local:// model execution arrives in a future release.",
-                plannedSources = defaultPlannedSources(),
-            )
+            override suspend fun fetchCatalog(profile: ProviderConnectionProfile): ModelCatalogState =
+                ModelCatalogState.Unconfigured(
+                    reason = "No local model repository or inference engine attached.",
+                    plannedSources = defaultPlannedSources(),
+                )
 
-        override fun streamCompletion(
-            profile: ProviderConnectionProfile,
-            request: GatewayChatRequest,
-        ): Flow<GatewayStreamEvent> {
-            FreeBillingPolicy.assertDispatchEligible(profile, request.modelId, clock())?.let { failure ->
-                return flowOf(GatewayStreamEvent.Failed(failure))
-            }
-            return flowOf(
-                GatewayStreamEvent.Failed(
-                    GatewayFailure.UnsupportedProvider(
-                        "On-device local:// inference is not implemented in v0.5.0 (scheduled for a future release).",
+            override fun streamCompletion(
+                profile: ProviderConnectionProfile,
+                request: GatewayChatRequest,
+            ): Flow<GatewayStreamEvent> {
+                FreeBillingPolicy.assertDispatchEligible(profile, request.modelId, clock())?.let { failure ->
+                    return flowOf(GatewayStreamEvent.Failed(failure))
+                }
+                return flowOf(
+                    GatewayStreamEvent.Failed(
+                        GatewayFailure.UnsupportedProvider(
+                            "On-device local inference runtime is not attached in this environment.",
+                        ),
                     ),
-                ),
-            )
-        }
-
-        override suspend fun sendCompletion(
-            profile: ProviderConnectionProfile,
-            request: GatewayChatRequest,
-        ): GatewayChatResponse {
-            FreeBillingPolicy.assertDispatchEligible(profile, request.modelId, clock())?.let { failure ->
-                return GatewayChatResponse.Failed(failure)
+                )
             }
-            return GatewayChatResponse.Unavailable(
-                "On-device local:// inference arrives in a future release.",
-            )
+
+            override suspend fun sendCompletion(
+                profile: ProviderConnectionProfile,
+                request: GatewayChatRequest,
+            ): GatewayChatResponse {
+                FreeBillingPolicy.assertDispatchEligible(profile, request.modelId, clock())?.let { failure ->
+                    return GatewayChatResponse.Failed(failure)
+                }
+                return GatewayChatResponse.Unavailable(
+                    "On-device local inference runtime is not attached.",
+                )
+            }
         }
     }
 
@@ -210,7 +223,7 @@ class Phase2ProviderGatewayRegistry(
             responseLimits = responseLimits,
             clock = clock,
         ),
-        ProviderKind.LOCAL_INFERENCE to unavailableLocalGateway,
+        ProviderKind.LOCAL_INFERENCE to localGateway,
     )
 
     override fun listDescriptors(): List<ProviderDescriptor> = listOf(
@@ -264,9 +277,9 @@ class Phase2ProviderGatewayRegistry(
             PlannedCatalogSource(
                 id = "src-local",
                 title = "On-Device Inference Runtime",
-                mechanism = "Direct hardware-accelerated local:// model execution and indexing.",
+                mechanism = "Offline .litertlm execution via LiteRT-LM (download catalog or import .litertlm).",
                 category = DiscoveryCategory.ON_DEVICE,
-                readinessLabel = "Planned",
+                readinessLabel = "Active · Offline",
             ),
         )
     }

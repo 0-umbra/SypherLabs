@@ -24,21 +24,21 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v6
 
-      - name: Set up JDK 17
+      - name: Set up JDK 25
         uses: actions/setup-java@v5
         with:
           distribution: temurin
-          java-version: '17'
+          java-version: '25'
 
       - name: Set up Android SDK 35
         uses: android-actions/setup-android@v4
         with:
-          packages: 'platform-tools platforms;android-35 build-tools;35.0.0'
+          packages: 'platform-tools platforms;android-35 build-tools;35.0.0 build-tools;36.0.0'
 
-      - name: Set up Gradle 8.11.1
+      - name: Set up Gradle 9.8.1
         uses: gradle/actions/setup-gradle@v6
         with:
-          gradle-version: '8.11.1'
+          gradle-version: '9.8.1'
           cache-provider: basic
 
       - name: Ensure Gradle wrapper is executable
@@ -47,12 +47,73 @@ jobs:
       - name: Verify Gradle version
         run: ./gradlew --version --no-daemon
 
-      - name: Run unit tests, lint, and debug build
+      - name: Fetch and cryptographically verify LiteRT-LM test model fixture
         env:
-          SYPHER_CLOUD_BASE_URL: ${{ vars.SYPHER_CLOUD_BASE_URL }}
+          SMOKE_MODEL_PATH: ${{ runner.temp }}/litertlm-smoke/test_lm.litertlm
+        run: |
+          set -eo pipefail
+          mkdir -p "$(dirname "$SMOKE_MODEL_PATH")"
+          (
+            set -eo pipefail
+            if ! curl --fail --silent --show-error --retry 3 -L \
+              "https://raw.githubusercontent.com/google-ai-edge/LiteRT-LM/v0.21.0/runtime/testdata/test_lm.litertlm" \
+              -o "$SMOKE_MODEL_PATH"; then
+              echo "Direct raw download failed; falling back to sparse git checkout over github.com..."
+              rm -rf /tmp/litertlm-fixture
+              git clone --depth=1 --filter=blob:none --sparse --branch v0.21.0 \
+                https://github.com/google-ai-edge/LiteRT-LM.git /tmp/litertlm-fixture
+              git -C /tmp/litertlm-fixture sparse-checkout set --no-cone /runtime/testdata/test_lm.litertlm
+              cp /tmp/litertlm-fixture/runtime/testdata/test_lm.litertlm "$SMOKE_MODEL_PATH"
+              rm -rf /tmp/litertlm-fixture
+            fi
+          python3 - <<'PY'
+          import hashlib, os
+
+          path = os.environ["SMOKE_MODEL_PATH"]
+          data = open(path, "rb").read()
+          assert len(data) == 48696498, f"Unexpected byte length: {len(data)}"
+          assert data[:8] == b"LITERTLM", f"Unexpected header: {data[:16]!r}"
+          git_blob_sha1 = hashlib.sha1(f"blob {len(data)}\0".encode() + data).hexdigest()
+          assert git_blob_sha1 == "e4e3ebcee75da6b73638973c264bec093bdcbafc", (
+              f"Unexpected git blob sha1: {git_blob_sha1}"
+          )
+          sha256 = hashlib.sha256(data).hexdigest()
+          assert sha256 == "36c6cc10f140e5e3526c0838ebb5ce74142b3c0ce8d1356c7d6d0ff50de6a288", (
+              f"Unexpected sha256: {sha256}"
+          )
+          print(f"Verified test_lm.litertlm: bytes={len(data)} git_sha1={git_blob_sha1} sha256={sha256}")
+          PY
+          ) 2>&1 | tee fetch.log
+
+      - name: Run LiteRT-LM native runtime smoke test (JVM x86_64)
+        env:
+          SYPHER_LITERTLM_SMOKE_MODEL: ${{ runner.temp }}/litertlm-smoke/test_lm.litertlm
         run: |
           set -o pipefail
-          ./gradlew testDebugUnitTest lintDebug assembleDebug --no-daemon --stacktrace 2>&1 | tee gradle-ci.log
+          ./gradlew testDebugUnitTest \
+            --tests "labs.sypher.app.data.local.LiteRtLmRuntimeSmokeTest" \
+            -Dsypher.litertlm.smoke.required=true \
+            --no-daemon --stacktrace 2>&1 | tee gradle-smoke.log
+          python3 - <<'PY'
+          import xml.etree.ElementTree as ET
+          root = ET.parse("app/build/test-results/testDebugUnitTest/TEST-labs.sypher.app.data.local.LiteRtLmRuntimeSmokeTest.xml").getroot()
+          tests = int(root.attrib.get("tests", 0))
+          failures = int(root.attrib.get("failures", 0))
+          errors = int(root.attrib.get("errors", 0))
+          skipped = int(root.attrib.get("skipped", 0))
+          print(f"SMOKE TEST RESULT: tests={tests} failures={failures} errors={errors} skipped={skipped}")
+          assert tests >= 3 and failures == 0 and errors == 0 and skipped == 0
+          PY
+
+      - name: Run full unit tests, AndroidTest compilation, lint, and debug build
+        env:
+          SYPHER_CLOUD_BASE_URL: ${{ vars.SYPHER_CLOUD_BASE_URL }}
+          SYPHER_LITERTLM_SMOKE_MODEL: ${{ runner.temp }}/litertlm-smoke/test_lm.litertlm
+        run: |
+          set -o pipefail
+          ./gradlew testDebugUnitTest compileDebugAndroidTestKotlin lintDebug assembleDebug \
+            -Dsypher.litertlm.smoke.required=true \
+            --no-daemon --stacktrace 2>&1 | tee gradle-ci.log
 
       - name: Verify APK signature and package metadata
         if: success()
@@ -109,22 +170,25 @@ jobs:
               except Exception as exc:
                   messages.append(f"Lint parse err: {exc}")
 
-          if not messages and os.path.exists("gradle-ci.log"):
-              lines = open("gradle-ci.log", errors="replace").read().splitlines()
-              for idx, ln in enumerate(lines):
-                  s = ln.strip()
-                  if s.startswith("e:") or "Unresolved reference" in s or s.startswith("> Task ") and "FAILED" in s:
-                      nxt = lines[idx + 1].strip() if idx + 1 < len(lines) else ""
-                      messages.append(f"{s} | {nxt}" if nxt and not nxt.startswith("at ") else s)
-              if "* What went wrong:" in lines:
-                  pos = lines.index("* What went wrong:")
-                  for ln in lines[pos + 1:pos + 10]:
-                      st = ln.strip()
-                      if st and not st.startswith("* Try:"):
-                          messages.append(st)
-              if not messages:
-                  for ln in lines[-15:]:
-                      messages.append(ln.strip())
+          for log_name in ("gradle-ci.log", "gradle-smoke.log", "fetch.log"):
+              if not messages and os.path.exists(log_name):
+                  lines = open(log_name, errors="replace").read().splitlines()
+                  for idx, ln in enumerate(lines):
+                      s = ln.strip()
+                      if s.startswith("e:") or "Unresolved reference" in s or (s.startswith("> Task ") and "FAILED" in s):
+                          nxt = lines[idx + 1].strip() if idx + 1 < len(lines) else ""
+                          messages.append(f"{s} | {nxt}" if nxt and not nxt.startswith("at ") else s)
+                  if "* What went wrong:" in lines:
+                      pos = lines.index("* What went wrong:")
+                      for ln in lines[pos + 1:pos + 12]:
+                          st = ln.strip()
+                          if st and not st.startswith("* Try:"):
+                              messages.append(st)
+                  if not messages:
+                      for ln in lines[-20:]:
+                          if ln.strip():
+                              messages.append(ln.strip())
+                  break
 
           for msg in messages[:10]:
               clean = msg.replace("%", "%25").replace("\r", "").replace("\n", " ")[:400]
@@ -184,3 +248,157 @@ jobs:
           name: sypher-labs-v0.5.0-debug-apk
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
+
+  android-emulator:
+    name: Android Emulator Instrumentation (litertlm-android x86_64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Set up JDK 25
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '25'
+
+      - name: Set up Android SDK 35 & Emulator Image
+        uses: android-actions/setup-android@v4
+        with:
+          packages: 'platform-tools platforms;android-35 build-tools;35.0.0 build-tools;36.0.0 emulator system-images;android-35;google_apis;x86_64'
+
+      - name: Set up Gradle 9.8.1
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: '9.8.1'
+          cache-provider: basic
+
+      - name: Ensure Gradle wrapper and CI scripts are executable
+        run: chmod +x gradlew scripts/ci-android-emulator-test.sh
+
+      - name: Enable KVM for hardware-accelerated x86_64 emulator
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          if [ -e /dev/kvm ]; then
+            sudo chmod 666 /dev/kvm
+          fi
+          ls -la /dev/kvm
+          test -r /dev/kvm && test -w /dev/kvm
+
+      - name: Fetch and cryptographically verify LiteRT-LM test model fixture
+        env:
+          SMOKE_MODEL_PATH: ${{ runner.temp }}/litertlm-smoke/test_lm.litertlm
+        run: |
+          set -eo pipefail
+          mkdir -p "$(dirname "$SMOKE_MODEL_PATH")"
+          if ! curl --fail --silent --show-error --retry 3 -L \
+            "https://raw.githubusercontent.com/google-ai-edge/LiteRT-LM/v0.21.0/runtime/testdata/test_lm.litertlm" \
+            -o "$SMOKE_MODEL_PATH"; then
+            echo "Direct raw download failed; falling back to sparse git checkout over github.com..."
+            rm -rf /tmp/litertlm-fixture
+            git clone --depth=1 --filter=blob:none --sparse --branch v0.21.0 \
+              https://github.com/google-ai-edge/LiteRT-LM.git /tmp/litertlm-fixture
+            git -C /tmp/litertlm-fixture sparse-checkout set --no-cone /runtime/testdata/test_lm.litertlm
+            cp /tmp/litertlm-fixture/runtime/testdata/test_lm.litertlm "$SMOKE_MODEL_PATH"
+            rm -rf /tmp/litertlm-fixture
+          fi
+          python3 - <<'PY'
+          import hashlib, os
+
+          path = os.environ["SMOKE_MODEL_PATH"]
+          data = open(path, "rb").read()
+          assert len(data) == 48696498, f"Unexpected byte length: {len(data)}"
+          assert data[:8] == b"LITERTLM", f"Unexpected header: {data[:16]!r}"
+          git_blob_sha1 = hashlib.sha1(f"blob {len(data)}\0".encode() + data).hexdigest()
+          assert git_blob_sha1 == "e4e3ebcee75da6b73638973c264bec093bdcbafc", (
+              f"Unexpected git blob sha1: {git_blob_sha1}"
+          )
+          sha256 = hashlib.sha256(data).hexdigest()
+          assert sha256 == "36c6cc10f140e5e3526c0838ebb5ce74142b3c0ce8d1356c7d6d0ff50de6a288", (
+              f"Unexpected sha256: {sha256}"
+          )
+          print(f"Verified emulator fixture test_lm.litertlm: bytes={len(data)} sha256={sha256}")
+          PY
+
+      - name: Run LiteRT-LM Android instrumentation suite on 64-bit emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        env:
+          SMOKE_MODEL_PATH: ${{ runner.temp }}/litertlm-smoke/test_lm.litertlm
+          SYPHER_CLOUD_BASE_URL: ${{ vars.SYPHER_CLOUD_BASE_URL }}
+        with:
+          api-level: 35
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          cores: 2
+          ram-size: 4096M
+          disk-size: 4096M
+          disable-animations: true
+          emulator-boot-timeout: 600
+          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim -camera-back none -camera-front none
+          script: bash scripts/ci-android-emulator-test.sh
+
+      - name: Summarize instrumentation failures in annotations
+        if: failure()
+        run: |
+          python3 - <<'EOF'
+          import glob, os, xml.etree.ElementTree as ET
+
+          messages = []
+          for path in sorted(glob.glob("app/build/outputs/androidTest-results/connected/**/*.xml", recursive=True)):
+              try:
+                  root = ET.parse(path).getroot()
+                  suites = [root] if root.tag == "testsuite" else root.findall("testsuite")
+                  for suite in suites:
+                      for tc in suite.findall("testcase"):
+                          fail = tc.find("failure")
+                          if fail is None:
+                              fail = tc.find("error")
+                          if fail is not None:
+                              cls = tc.attrib.get("classname", "")
+                              name = tc.attrib.get("name", "")
+                              msg = (fail.attrib.get("message") or fail.text or "").strip().splitlines()[0:3]
+                              messages.append(f"ANDROIDTEST FAIL {cls}.{name}: {' | '.join(msg)}")
+              except Exception as exc:
+                  messages.append(f"AndroidTest XML parse err {path}: {exc}")
+
+          for log_name in ("emulator-runner.log", "gradle-emulator.log"):
+              if not messages and os.path.exists(log_name):
+                  lines = open(log_name, errors="replace").read().splitlines()
+                  for idx, ln in enumerate(lines):
+                      s = ln.strip()
+                      if (
+                          s.startswith("e:")
+                          or "Unresolved reference" in s
+                          or "FAILED" in s
+                          or s.startswith("ERROR:")
+                          or "AssertionError" in s
+                          or "INSTRUMENTATION_" in s
+                          or "ClassNotFoundException" in s
+                      ):
+                          nxt = lines[idx + 1].strip() if idx + 1 < len(lines) else ""
+                          messages.append(f"{s} | {nxt}" if nxt and not nxt.startswith("at ") else s)
+                  if not messages:
+                      messages.extend(ln.strip() for ln in lines[-20:] if ln.strip())
+                  if messages:
+                      break
+
+          for msg in messages[:10]:
+              clean = msg.replace("%", "%25").replace("\r", "").replace("\n", " ")[:400]
+              print(f"::error::{clean}")
+          EOF
+
+      - name: Upload Android instrumentation test results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: sypher-labs-android-emulator-results
+          path: |
+            app/build/reports/androidTests/
+            app/build/outputs/androidTest-results/
+            emulator-runner.log
+          if-no-files-found: ignore
