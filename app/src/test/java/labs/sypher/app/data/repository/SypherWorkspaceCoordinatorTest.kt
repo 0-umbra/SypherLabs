@@ -1019,7 +1019,7 @@ class SypherWorkspaceCoordinatorTest {
                         sourceConnectionId = "conn-local-p11",
                         sourceConnectionName = "On-Device Local AI",
                         ownedBy = "On-Device",
-                        category = DiscoveryCategory.LOCAL_INFERENCE,
+                        category = DiscoveryCategory.ON_DEVICE,
                         billingTier = BillingTier.FREE,
                     ),
                 ),
