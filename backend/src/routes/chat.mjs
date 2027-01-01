@@ -123,6 +123,13 @@ export async function handleChatStream(
   });
 
   if (resolution.outcome === 'NOT_FOUND') {
+    if (catalog.status === 'error' && (catalog._internalModels?.length ?? 0) === 0) {
+      throw new HttpError(
+        503,
+        'UPSTREAM_UNAVAILABLE',
+        'Configured upstream AI providers are currently unreachable. Please try again shortly.',
+      );
+    }
     throw new HttpError(400, 'MODEL_NOT_AVAILABLE', resolution.reason);
   }
   if (resolution.outcome === 'BILLING_BLOCKED') {

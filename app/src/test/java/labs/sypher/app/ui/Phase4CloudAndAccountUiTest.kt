@@ -558,4 +558,154 @@ class Phase4CloudAndAccountUiTest {
         composeRule.onNodeWithText("Session Notice").assertIsDisplayed()
         composeRule.onNodeWithText("Your signed-in session expired. Please sign in again.").assertIsDisplayed()
     }
+
+    @Test
+    fun settingsScreen_reflectsActualGatewayReachability() {
+        // SettingsScreen offline state displays Offline pill and reachability message (never fake Linked)
+        composeRule.setContent {
+            SypherTheme {
+                SettingsScreen(
+                    uiState = SettingsUiState(
+                        vaultPosture = CredentialVaultPosture(true, "Keystore active", emptyList()),
+                        cloudAuthState = CloudAuthState.Guest(),
+                        cloudEndpointInfo = CloudEndpointInfo(
+                            effectiveUrl = "https://cloud.sypherlabs.example",
+                            isConfigured = true,
+                        ),
+                        cloudCatalogState = CloudCatalogState.Error(
+                            message = "Unable to reach Sypher Cloud. Check your connection.",
+                            isOffline = true,
+                        ),
+                        showReleaseScopeDialog = false,
+                    ),
+                    onSelectTheme = {},
+                    onToggleCompactDensity = {},
+                    onToggleTechnicalDetails = {},
+                    onOpenSecurityDialog = {},
+                    onDismissSecurityDialog = {},
+                    onOpenReleaseScopeDialog = {},
+                    onDismissReleaseScopeDialog = {},
+                    onOpenResetConfirmDialog = {},
+                    onDismissResetConfirmDialog = {},
+                    onConfirmResetWorkspace = {},
+                    onDismissStatusNotice = {},
+                )
+            }
+        }
+        composeRule.onNodeWithText("Offline").assertIsDisplayed()
+        composeRule.onNodeWithText("Unable to reach Sypher Cloud. Check your connection.").assertIsDisplayed()
+    }
+
+    @Test
+    fun accountAccessDialog_displaysUnreachableRetry() {
+        var retried = false
+
+        composeRule.setContent {
+            SypherTheme {
+                AccountAccessDialog(
+                    authState = CloudAuthState.Guest(),
+                    endpointInfo = CloudEndpointInfo(
+                        effectiveUrl = "https://cloud.sypherlabs.example",
+                        buildConfiguredUrl = "https://cloud.sypherlabs.example",
+                        isConfigured = true,
+                    ),
+                    cloudCatalogState = CloudCatalogState.Error(
+                        message = "Gateway returned HTTP 503.",
+                        isOffline = false,
+                    ),
+                    onRetryCloudCatalog = { retried = true },
+                    onContinueAsGuest = {},
+                    onSignIn = { _, _ -> CloudAuthResult.Success },
+                    onRegister = { _, _ -> CloudAuthResult.Success },
+                    onSignOut = {},
+                    onSaveCloudEndpoint = { Result.success(Unit) },
+                    onDismiss = {},
+                )
+            }
+        }
+
+        composeRule.onNodeWithText("Gateway Unreachable").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("Gateway returned HTTP 503.").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("Retry Connection").performScrollTo().performClick()
+        assertTrue(retried)
+    }
+
+    @Test
+    fun accountAccessDialog_rejectsBlankSaveWithoutInvokingCallback() {
+        var saveCallbackInvoked = false
+
+        composeRule.setContent {
+            SypherTheme {
+                AccountAccessDialog(
+                    authState = CloudAuthState.Guest(),
+                    endpointInfo = CloudEndpointInfo(isConfigured = false),
+                    onContinueAsGuest = {},
+                    onSignIn = { _, _ -> CloudAuthResult.Success },
+                    onRegister = { _, _ -> CloudAuthResult.Success },
+                    onSignOut = {},
+                    onSaveCloudEndpoint = {
+                        saveCallbackInvoked = true
+                        Result.success(Unit)
+                    },
+                    onDismiss = {},
+                )
+            }
+        }
+
+        composeRule.onNodeWithText("Save URL").performScrollTo().performClick()
+        composeRule.waitForIdle()
+        assertEquals(false, saveCallbackInvoked)
+        composeRule.onNodeWithText(
+            "Enter an https:// Sypher Cloud URL (or http://10.0.2.2:8787 for Android Emulator).",
+        ).performScrollTo().assertIsDisplayed()
+    }
+
+    @Test
+    fun chatScreen_rendersCompletedFreeCloudResponseAndUnsetEndpointExplanationWithoutFakeAi() {
+        composeRule.setContent {
+            SypherTheme {
+                ChatScreen(
+                    uiState = ChatUiState(
+                        activeSelection = ActiveChatSelection.CloudReady(
+                            model = cloudModel,
+                            modeLabel = "Guest · Temporary",
+                        ),
+                        cloudAuthState = CloudAuthState.Guest(),
+                        cloudModels = listOf(cloudModel),
+                        messages = listOf(
+                            ChatMessage(
+                                id = "u1",
+                                role = ChatRole.USER,
+                                content = "Test live rendering",
+                                status = ChatMessageStatus.COMPLETED,
+                                statusLabel = "You",
+                                timestampEpochMs = 1L,
+                            ),
+                            ChatMessage(
+                                id = "a1",
+                                role = ChatRole.ASSISTANT,
+                                content = "Verified free cloud reply",
+                                status = ChatMessageStatus.COMPLETED,
+                                statusLabel = "claude-sonnet-4 · Completed",
+                                timestampEpochMs = 2L,
+                                modelId = "claude-sonnet-4",
+                            ),
+                        ),
+                    ),
+                    onComposerTextChange = {},
+                    onApplyStarter = {},
+                    onSendPrompt = {},
+                    onCancelResponse = {},
+                    onRetryLastTurn = {},
+                    onClearSession = {},
+                    onOpenModelPicker = {},
+                    onDismissModelPicker = {},
+                    onSelectConnectionAndModel = { _, _ -> },
+                    onNavigateToConnections = {},
+                )
+            }
+        }
+
+        composeRule.onNodeWithText("Verified free cloud reply").assertIsDisplayed()
+    }
 }

@@ -83,7 +83,7 @@ export async function createSypherCloudServer(config, { store: injectedStore } =
         return res.end();
       }
 
-      if (method === 'GET' && path === '/health') {
+      if (method === 'GET' && (path === '/health' || path === '/ready')) {
         return await handleHealth(req, res, ctx);
       }
 

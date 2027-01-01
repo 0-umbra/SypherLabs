@@ -30,6 +30,19 @@ const PROVIDERS = [
     overrideModelEnv: 'SYPHER_LIVE_TEST_MODEL_GEMINI',
   },
   {
+    name: 'cloudflare',
+    envKey: 'CLOUDFLARE_API_TOKEN',
+    requiresAllowPaid: false,
+    requiresEnvFlags: [
+      'CLOUDFLARE_ACCOUNT_ID',
+      'SYPHER_CLOUDFLARE_FREE_PLAN_CONFIRMED',
+      'SYPHER_CLOUDFLARE_OVERAGE_PROTECTED',
+      'SYPHER_CLOUDFLARE_FREE_MODELS',
+    ],
+    preferredModels: ['@cf/meta/llama-3.1-8b-instruct', '@cf/openai/gpt-oss-120b'],
+    overrideModelEnv: 'SYPHER_LIVE_TEST_MODEL_CLOUDFLARE',
+  },
+  {
     name: 'openai',
     envKey: 'OPENAI_API_KEY',
     requiresAllowPaid: true,
@@ -77,9 +90,10 @@ for (const provider of PROVIDERS) {
     }
 
     for (const flag of provider.requiresEnvFlags ?? []) {
-      if (!(process.env[flag] ?? '').trim()) {
-        console.log(`[sypher-live-test] ${provider.name}: BLOCKED (missing ${flag})`);
-        t.skip(`BLOCKED: missing ${flag}`);
+      const val = (process.env[flag] ?? '').trim();
+      if (!val || (flag.endsWith('_CONFIRMED') && val.toLowerCase() !== 'true') || (flag.endsWith('_PROTECTED') && val.toLowerCase() !== 'true')) {
+        console.log(`[sypher-live-test] ${provider.name}: BLOCKED (missing or false ${flag})`);
+        t.skip(`BLOCKED: missing or false ${flag}`);
         return;
       }
     }
@@ -99,6 +113,13 @@ for (const provider of PROVIDERS) {
       geminiBillingDisabledConfirmed:
         provider.name === 'gemini' ? process.env.SYPHER_GEMINI_BILLING_DISABLED_CONFIRMED : false,
       geminiFreeModels: provider.name === 'gemini' ? process.env.SYPHER_GEMINI_FREE_MODELS : '',
+      cloudflareAccountId: provider.name === 'cloudflare' ? process.env.CLOUDFLARE_ACCOUNT_ID : '',
+      cloudflareApiToken: provider.name === 'cloudflare' ? apiKey : '',
+      cloudflareFreePlanConfirmed:
+        provider.name === 'cloudflare' ? process.env.SYPHER_CLOUDFLARE_FREE_PLAN_CONFIRMED : false,
+      cloudflareOverageProtected:
+        provider.name === 'cloudflare' ? process.env.SYPHER_CLOUDFLARE_OVERAGE_PROTECTED : false,
+      cloudflareFreeModels: provider.name === 'cloudflare' ? process.env.SYPHER_CLOUDFLARE_FREE_MODELS : '',
       openaiApiKey: provider.name === 'openai' ? apiKey : '',
     };
     const config = loadConfig({ NODE_ENV: 'test', SQLITE_PATH: ':memory:' }, overrides);
@@ -111,6 +132,10 @@ for (const provider of PROVIDERS) {
       assert.equal(health.status, 200);
       assert.equal(health.json.database.ok, true);
       assert.deepEqual(health.json.configuredProviders, [provider.name]);
+
+      const ready = await apiJson(baseUrl, '/ready');
+      assert.equal(ready.status, 200);
+      assert.equal(ready.json.status, 'ok');
 
       const guest = await apiJson(baseUrl, '/v1/auth/guest', { method: 'POST', body: {} });
       assert.equal(guest.status, 201);
@@ -150,6 +175,54 @@ for (const provider of PROVIDERS) {
       assert.ok(guestDone, 'Expected terminal done event');
       assert.ok(guestDone.data.quota.requestsUsedToday >= 1);
       assert.ok(guestDone.data.quota.tokensUsedToday > 0);
+
+      // Registered-user persisted chat + cross-user isolation check against live provider
+      const alice = await apiJson(baseUrl, '/v1/auth/register', {
+        method: 'POST',
+        body: { username: `live_alice_${provider.name}`, password: 'LiveTestStrongPassword!123' },
+      });
+      const bob = await apiJson(baseUrl, '/v1/auth/register', {
+        method: 'POST',
+        body: { username: `live_bob_${provider.name}`, password: 'LiveTestStrongPassword!456' },
+      });
+      assert.equal(alice.status, 201);
+      assert.equal(bob.status, 201);
+
+      const conv = await apiJson(baseUrl, '/v1/conversations', {
+        method: 'POST',
+        token: alice.json.accessToken,
+        body: { title: `Live ${provider.name}`, activeModelId: chosen.id },
+      });
+      assert.equal(conv.status, 201);
+      const convId = conv.json.conversation.id;
+
+      const userStreamRes = await fetch(`${baseUrl}/v1/chat/stream`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${alice.json.accessToken}`,
+        },
+        body: JSON.stringify({
+          modelId: chosen.id,
+          conversationId: convId,
+          messages: [{ role: 'user', content: 'Reply with the single word OK.' }],
+        }),
+      });
+      assert.equal(userStreamRes.status, 200);
+      const userEvents = await collectSseEvents(userStreamRes);
+      const userErr = userEvents.find((e) => e.event === 'error');
+      assert.equal(userErr, undefined, `Unexpected registered error event: ${JSON.stringify(userErr)}`);
+
+      const aliceMsgs = await apiJson(baseUrl, `/v1/conversations/${convId}/messages`, {
+        token: alice.json.accessToken,
+      });
+      assert.equal(aliceMsgs.status, 200);
+      assert.equal(aliceMsgs.json.messages.length, 2);
+
+      const bobCrossRead = await apiJson(baseUrl, `/v1/conversations/${convId}/messages`, {
+        token: bob.json.accessToken,
+      });
+      assert.equal(bobCrossRead.status, 404);
 
       console.log(`[sypher-live-test] ${provider.name}: PASS (model=${chosen.id})`);
     } finally {

@@ -907,4 +907,84 @@ class SypherWorkspaceCoordinatorTest {
         assertFalse(visibleGuestMsgs.any { it.content == "Recovered reply" })
         assertTrue(visibleGuestMsgs.any { it.role == ChatRole.ERROR && it.statusLabel.contains("Session Expired") })
     }
+
+    @Test
+    fun `Phase 10 endpoint validation rejects unsafe endpoints filters unsafe persisted URLs explains unset state without fake AI and probes recovery`(): Unit = runBlocking {
+        // 1. Pre-populated unsafe remote HTTP override & unsafe buildUrl are sanitized to unconfigured
+        prefsRepo.setCloudEndpointOverride("http://insecure-remote.example.com")
+        val unsafeCoordinator = createCoordinator(buildUrl = "https://169.254.169.254")
+        assertFalse(unsafeCoordinator.endpointInfo.value.isConfigured)
+        assertNull(unsafeCoordinator.endpointInfo.value.effectiveUrl)
+
+        val unsetSel = withTimeout(5_000) {
+            unsafeCoordinator.activeSelection.first { it is ActiveChatSelection.Unavailable } as ActiveChatSelection.Unavailable
+        }
+        assertEquals("No Active AI Provider", unsetSel.headline)
+        assertTrue(unsetSel.explanation.contains("Sypher Cloud", ignoreCase = true))
+        val dispatchUnset = unsafeCoordinator.sendMessage("Should never fake AI")
+        assertTrue(dispatchUnset is ChatDispatchResult.ProviderUnavailable)
+        assertTrue(unsafeCoordinator.messages.first().isEmpty())
+
+        // 2. Reject every unsafe or non-HTTPS remote URL scheme/SSRF/credential/query variant
+        for (badUrl in listOf(
+            "http://cloud.sypherlabs.example",
+            "http://192.168.1.50:8787",
+            "https://user:pass@cloud.sypherlabs.example",
+            "https://cloud.sypherlabs.example?token=abc",
+            "https://169.254.169.254",
+            "ftp://cloud.sypherlabs.example",
+            "not-a-valid-url",
+        )) {
+            assertTrue("Expected rejection for $badUrl", unsafeCoordinator.setCloudEndpointOverride(badUrl).isFailure)
+        }
+        // Valid HTTPS URL is accepted by EndpointValidator
+        assertTrue(
+            SypherCloudApiClient().validateEndpoint("https://cloud.sypherlabs.example/").getOrNull()?.baseUrl ==
+                "https://cloud.sypherlabs.example",
+        )
+
+        // 3. Point to unreachable -> Error, then recover backend & re-save same URL -> immediately re-probes to Ready!
+        var modelsStatus = 503
+        cloudServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when {
+                request.path == "/v1/auth/guest" -> MockResponse().setResponseCode(201).setBody(
+                    """{"mode":"guest","sessionId":"g-p10","guestId":"g-p10","accessToken":"gt-p10","accessExpiresAtEpochMs":9999999999999,"refreshToken":"rt-p10","refreshExpiresAtEpochMs":9999999999999}""",
+                )
+                request.path?.startsWith("/v1/models") == true -> {
+                    if (modelsStatus != 200) {
+                        MockResponse().setResponseCode(503).setBody("""{"error":{"code":"UNAVAILABLE","message":"Gateway booting"}}""")
+                    } else {
+                        MockResponse().setResponseCode(200).setBody(
+                            """{"status":"ready","billingMode":"FREE_ONLY","configuredProviders":["openrouter"],"models":[{"id":"openrouter/free","provider":"openrouter","sourceId":"openrouter","billingTier":"free"}]}""",
+                        )
+                    }
+                }
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+
+        val loopbackUrl = cloudServer.url("").toString().trimEnd('/')
+        assertTrue(unsafeCoordinator.setCloudEndpointOverride(loopbackUrl).isSuccess)
+        assertEquals(loopbackUrl, prefsRepo.preferences.value.cloudEndpointOverride)
+        val errCatalog = withTimeout(10_000) {
+            unsafeCoordinator.cloudCatalogState.first { it is CloudCatalogState.Error }
+        }
+        assertTrue(errCatalog is CloudCatalogState.Error)
+
+        modelsStatus = 200
+        assertTrue(unsafeCoordinator.setCloudEndpointOverride(loopbackUrl).isSuccess)
+        val readyCatalog = withTimeout(10_000) {
+            unsafeCoordinator.cloudCatalogState.first { it is CloudCatalogState.Ready } as CloudCatalogState.Ready
+        }
+        assertEquals(1, readyCatalog.models.size)
+        assertEquals("openrouter/free", readyCatalog.models.first().id)
+
+        // Clearing override restores build default (unconfigured in this test)
+        assertTrue(unsafeCoordinator.setCloudEndpointOverride(null).isSuccess)
+        assertNull(prefsRepo.preferences.value.cloudEndpointOverride)
+        withTimeout(5_000) {
+            unsafeCoordinator.cloudCatalogState.first { it is CloudCatalogState.Unconfigured }
+        }
+        Unit
+    }
 }

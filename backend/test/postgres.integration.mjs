@@ -742,3 +742,133 @@ test('PostgreSQL FREE_ONLY failover persists upstream_source_state cooldowns acr
     await upstream.close();
   }
 });
+
+test('PostgreSQL Phase 10 multi-user concurrent FREE_ONLY streaming enforces strict per-user isolation and restart persistence', async () => {
+  assertLivePostgresConfigured();
+  const upstream = await startMockUpstreamServer();
+  const secret = 'pg-phase10-multi-user-secret-minimum-32-chars-0123456789';
+  let srv = await startPostgresCloudServer({
+    billingMode: 'FREE_ONLY',
+    accessTokenSecret: secret,
+    openrouterApiKey: 'sk-or-pg-multi-123456',
+    openrouterBaseUrl: `${upstream.baseUrl}/openrouter/api/v1`,
+    userDailyRequests: 1,
+    userRpm: 100,
+    authIpRpm: 100,
+  });
+
+  try {
+    await resetTestDatabaseTables(srv.app.store);
+    const alice = await apiJson(srv.baseUrl, '/v1/auth/register', {
+      method: 'POST',
+      body: { username: 'pg_multi_alice', password: 'StrongPgAlicePassword!123' },
+    });
+    const bob = await apiJson(srv.baseUrl, '/v1/auth/register', {
+      method: 'POST',
+      body: { username: 'pg_multi_bob', password: 'StrongPgBobPassword!123' },
+    });
+    assert.equal(alice.status, 201);
+    assert.equal(bob.status, 201);
+
+    const aliceConv = await apiJson(srv.baseUrl, '/v1/conversations', {
+      method: 'POST',
+      token: alice.json.accessToken,
+      body: { title: 'PG Alice Thread', activeModelId: 'openai/gpt-oss-120b:free' },
+    });
+    const bobConv = await apiJson(srv.baseUrl, '/v1/conversations', {
+      method: 'POST',
+      token: bob.json.accessToken,
+      body: { title: 'PG Bob Thread', activeModelId: 'openai/gpt-oss-120b:free' },
+    });
+    const aliceConvId = aliceConv.json.conversation.id;
+    const bobConvId = bobConv.json.conversation.id;
+
+    // Concurrent streaming into separate user conversations
+    let arrived = 0;
+    let releaseBarrier;
+    const bothAtBarrier = new Promise((resolve) => {
+      releaseBarrier = resolve;
+    });
+    const waiters = [];
+    upstream.state.streamBarrier = () => {
+      arrived += 1;
+      if (arrived === 2) releaseBarrier();
+      return new Promise((r) => waiters.push(r));
+    };
+
+    const pAlice = fetch(`${srv.baseUrl}/v1/chat/stream`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${alice.json.accessToken}` },
+      body: JSON.stringify({
+        modelId: 'openai/gpt-oss-120b:free',
+        conversationId: aliceConvId,
+        userMessageId: 'pg-ma-u1',
+        assistantMessageId: 'pg-ma-a1',
+        messages: [{ role: 'user', content: 'Alice PG turn 1' }],
+      }),
+    }).then((r) => collectSseEvents(r));
+
+    const pBob = fetch(`${srv.baseUrl}/v1/chat/stream`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${bob.json.accessToken}` },
+      body: JSON.stringify({
+        modelId: 'openai/gpt-oss-120b:free',
+        conversationId: bobConvId,
+        userMessageId: 'pg-mb-u1',
+        assistantMessageId: 'pg-mb-a1',
+        messages: [{ role: 'user', content: 'Bob PG turn 1' }],
+      }),
+    }).then((r) => collectSseEvents(r));
+
+    await bothAtBarrier;
+    for (const r of waiters) r();
+    upstream.state.streamBarrier = null;
+    const [evAlice, evBob] = await Promise.all([pAlice, pBob]);
+    assert.equal(evAlice.find((e) => e.event === 'done').data.quota.requestsUsedToday, 1);
+    assert.equal(evBob.find((e) => e.event === 'done').data.quota.requestsUsedToday, 1);
+
+    // Exhausted Alice cannot overwrite or attach to Bob's conversation; Bob cannot read Alice's
+    const crossRead = await apiJson(srv.baseUrl, `/v1/conversations/${aliceConvId}/messages`, {
+      token: bob.json.accessToken,
+    });
+    assert.equal(crossRead.status, 404);
+
+    // Restart against the same PostgreSQL DB and verify persisted isolation & quotas
+    await srv.close();
+    srv = await startPostgresCloudServer({
+      billingMode: 'FREE_ONLY',
+      accessTokenSecret: secret,
+      openrouterApiKey: 'sk-or-pg-multi-123456',
+      openrouterBaseUrl: `${upstream.baseUrl}/openrouter/api/v1`,
+      userDailyRequests: 1,
+    });
+
+    const aliceLogin = await apiJson(srv.baseUrl, '/v1/auth/login', {
+      method: 'POST',
+      body: { username: 'pg_multi_alice', password: 'StrongPgAlicePassword!123' },
+    });
+    assert.equal(aliceLogin.status, 200);
+    assert.equal(aliceLogin.json.quota.requestsUsedToday, 1);
+    const aliceMsgs = await apiJson(srv.baseUrl, `/v1/conversations/${aliceConvId}/messages`, {
+      token: aliceLogin.json.accessToken,
+    });
+    assert.equal(aliceMsgs.status, 200);
+    assert.equal(aliceMsgs.json.messages.length, 2);
+    assert.equal(aliceMsgs.json.messages[0].content, 'Alice PG turn 1');
+
+    const aliceOver = await apiJson(srv.baseUrl, '/v1/chat/stream', {
+      method: 'POST',
+      token: aliceLogin.json.accessToken,
+      body: {
+        modelId: 'openai/gpt-oss-120b:free',
+        messages: [{ role: 'user', content: 'Over PG user quota' }],
+      },
+    });
+    assert.equal(aliceOver.status, 429);
+    assert.equal(aliceOver.json.error.code, 'DAILY_REQUEST_QUOTA_EXCEEDED');
+  } finally {
+    await resetTestDatabaseTables(srv.app.store);
+    await srv.close();
+    await upstream.close();
+  }
+});

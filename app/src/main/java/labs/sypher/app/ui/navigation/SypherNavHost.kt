@@ -84,6 +84,7 @@ fun SypherAppShell(
     val cloudRepo = container.sypherCloudRepository
     val authState by cloudRepo.authState.collectAsStateWithLifecycle()
     val endpointInfo by cloudRepo.endpointInfo.collectAsStateWithLifecycle()
+    val cloudCatalogState by cloudRepo.cloudCatalogState.collectAsStateWithLifecycle()
     val pendingTransfer by cloudRepo.pendingGuestTransfer.collectAsStateWithLifecycle()
     val transferError by cloudRepo.transferError.collectAsStateWithLifecycle()
     val isTransferring by cloudRepo.isTransferringGuest.collectAsStateWithLifecycle()
@@ -190,6 +191,12 @@ fun SypherAppShell(
             onSignOut = { cloudRepo.signOut() },
             onSaveCloudEndpoint = { url -> cloudRepo.setCloudEndpointOverride(url) },
             onDismiss = { showAccountDialog = false },
+            cloudCatalogState = cloudCatalogState,
+            onRetryCloudCatalog = {
+                scope.launch {
+                    cloudRepo.refreshModels(force = true)
+                }
+            },
         )
     }
 
