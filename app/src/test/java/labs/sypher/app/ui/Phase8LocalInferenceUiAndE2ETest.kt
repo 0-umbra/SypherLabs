@@ -15,6 +15,7 @@ import androidx.compose.ui.test.performScrollToNode
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
@@ -253,7 +254,7 @@ class Phase8LocalInferenceUiAndE2ETest {
     }
 
     @Test
-    fun connectionsScreen_disablesDownloadsOnUnsupported2GbDevice() {
+    fun connectionsScreen_disablesDownloadsAndLocalControlsOnUnsupportedGoAnd2GbDevices() {
         val localState = LocalModelsUiState(
             isAvailable = true,
             curatedCatalog = listOf(CuratedLocalModels.QWEN3_0_6B_INT4),
@@ -264,6 +265,7 @@ class Phase8LocalInferenceUiAndE2ETest {
                 totalRamMb = 2048L,
                 availableRamMb = 900L,
                 availableDiskBytes = 8L * 1024L * 1024L * 1024L,
+                isLowRamDevice = true,
             ),
         )
 
@@ -294,6 +296,11 @@ class Phase8LocalInferenceUiAndE2ETest {
             }
         }
 
+        composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("LiteRT-LM Runtime"))
+        composeRule.onNodeWithText("Unsupported Device").assertIsDisplayed()
+        composeRule.onNodeWithText("Import .litertlm").assertIsNotEnabled()
+        composeRule.onNode(hasText("CPU") and hasClickAction()).assertIsNotEnabled()
+        composeRule.onNode(hasText("GPU") and hasClickAction()).assertIsNotEnabled()
         composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("Download"))
         composeRule.onNode(hasText("Download")).assertIsNotEnabled()
     }
@@ -579,6 +586,7 @@ class Phase8LocalInferenceUiAndE2ETest {
     fun phase14_chatScreenShowsLocalDownloadingInitFailedAndLoadedUnloadControls() {
         var warmupClicked = false
         var unloadClicked = false
+        var connectionsClicked = false
         val installed = LocalInstalledModel(
             id = CuratedLocalModels.QWEN3_0_6B_INT4.id,
             displayName = CuratedLocalModels.QWEN3_0_6B_INT4.displayName,
@@ -638,7 +646,7 @@ class Phase8LocalInferenceUiAndE2ETest {
                     onOpenModelPicker = {},
                     onDismissModelPicker = {},
                     onSelectConnectionAndModel = { _, _ -> },
-                    onNavigateToConnections = {},
+                    onNavigateToConnections = { connectionsClicked = true },
                     onWarmupLocalModel = { warmupClicked = true },
                     onUnloadLocalModel = { unloadClicked = true },
                 )
@@ -647,6 +655,20 @@ class Phase8LocalInferenceUiAndE2ETest {
 
         composeRule.onNodeWithText("Retry Local Engine").performClick()
         assertTrue(warmupClicked)
+
+        stateFlow.value = ChatUiState(
+            activeSelection = ActiveChatSelection.Unavailable(
+                headline = "Local Model Bundle Corrupted",
+                explanation = "SHA-256 verification failed.",
+                configuredDraftCount = 1,
+                verifiedCount = 0,
+                reason = ChatUnavailableReason.LOCAL_CORRUPTED,
+            ),
+        )
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("Retry Local Engine").assertDoesNotExist()
+        composeRule.onNodeWithText("Open Connections").performClick()
+        assertTrue(connectionsClicked)
 
         stateFlow.value = ChatUiState(
             activeSelection = ActiveChatSelection.Ready(localConn, localDesc),
@@ -703,5 +725,80 @@ class Phase8LocalInferenceUiAndE2ETest {
         composeRule.onNodeWithText("Loaded (CPU)").assertIsDisplayed()
         composeRule.onNodeWithText("Unload Engine").performClick()
         assertTrue(unloaded)
+    }
+
+    @Test
+    fun phase15_connectionsViewModelRefreshesHardwareTelemetryWhenRepositoryNotifies() = runBlocking {
+        val dynamicHw = MutableStateFlow(
+            DeviceHardwareProfile(
+                supportedAbis = listOf("arm64-v8a"),
+                isAbiSupported = true,
+                totalRamMb = 4096L,
+                availableRamMb = 700L,
+                availableDiskBytes = 8L * 1024L * 1024L * 1024L,
+                isLowRamDevice = false,
+                isLowMemory = true,
+            ),
+        )
+        val installedState = MutableSharedFlow<List<LocalInstalledModel>>(replay = 1).apply {
+            tryEmit(emptyList())
+        }
+        val dynamicRepo = object : labs.sypher.app.domain.repository.LocalModelRepository {
+            override val curatedCatalog = CuratedLocalModels.ALL
+            override val installedModels = installedState
+            override val transferStates = MutableStateFlow<Map<String, LocalModelTransferState>>(emptyMap())
+            override val runtimeBackend = MutableStateFlow(LocalRuntimeBackend.AUTO)
+            override fun hardwareProfile(): DeviceHardwareProfile = dynamicHw.value
+            override fun refreshHardwareStatus() {
+                installedState.tryEmit(emptyList())
+            }
+            override fun startDownload(spec: CuratedLocalModelSpec) = Unit
+            override fun cancelDownload(modelId: String, discardPartial: Boolean) = Unit
+            override suspend fun cancelDownloadAndAwait(modelId: String, discardPartial: Boolean) = Unit
+            override suspend fun importLocalModelFile(
+                uri: android.net.Uri,
+                displayNameOverride: String?,
+                promptFormat: LocalPromptFormat?,
+            ) = Result.failure<LocalInstalledModel>(UnsupportedOperationException())
+            override suspend fun deleteInstalledModel(modelId: String) = Unit
+            override suspend fun setRuntimeBackend(backend: LocalRuntimeBackend) = Unit
+            override suspend fun clearAll() = Unit
+        }
+        val vault = AndroidKeystoreCredentialVault(InMemKeyProvider(), InMemoryEncryptedCredentialStore())
+        val registry = Phase2ProviderGatewayRegistry(credentialVault = vault, localModelRepository = dynamicRepo)
+        val connRepo = FoundationConnectionRepository(
+            store = InMemoryConnectionProfileStore(),
+            gatewayRegistry = registry,
+            credentialVault = vault,
+        )
+        val vm = ConnectionsViewModel(
+            connectionRepository = connRepo,
+            gatewayRegistry = registry,
+            credentialVault = vault,
+            preferencesRepository = InMemPrefsRepo(),
+            localModelRepository = dynamicRepo,
+        )
+
+        val collectJob = launch(start = CoroutineStart.UNDISPATCHED) { vm.uiState.collect {} }
+        try {
+            val initial = withTimeout(5_000) {
+                vm.uiState.first { it.localModels.isAvailable }
+            }
+            assertTrue(initial.localModels.hardwareProfile.isLowMemory)
+            assertEquals(700L, initial.localModels.hardwareProfile.availableRamMb)
+
+            dynamicHw.value = dynamicHw.value.copy(availableRamMb = 2600L, isLowMemory = false)
+            dynamicRepo.refreshHardwareStatus()
+
+            val updated = withTimeout(5_000) {
+                vm.uiState.first {
+                    !it.localModels.hardwareProfile.isLowMemory &&
+                        it.localModels.hardwareProfile.availableRamMb == 2600L
+                }
+            }
+            assertEquals(2600L, updated.localModels.hardwareProfile.availableRamMb)
+        } finally {
+            collectJob.cancel()
+        }
     }
 }

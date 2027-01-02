@@ -591,4 +591,42 @@ class LocalModelDownloaderAndStoreTest {
         assertTrue(dest3.readBytes().contentEquals(ByteArray(256) { 0x01 }))
         assertTrue(bak3.readBytes().contentEquals(ByteArray(256) { 0x02 }))
     }
+
+    @Test
+    fun `notifyDiskStateChanged re-validates files on foreground return without losing persisted records`() = runTest {
+        val dsScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val ds: DataStore<Preferences> = PreferenceDataStoreFactory.create(
+                scope = dsScope,
+                produceFile = { tempFolder.newFile("refresh_hw.preferences_pb") },
+            )
+            val store = DataStoreLocalModelStore(ds, verifyFilesExistOnDisk = true)
+            val payload = createLiteRtLmPayload(2048)
+            val file = File(tempFolder.root, "resume_check.litertlm").apply { writeBytes(payload) }
+            val model = LocalInstalledModel(
+                id = "custom-resume",
+                displayName = "Resume Model",
+                filename = "resume_check.litertlm",
+                filePath = file.absolutePath,
+                sizeBytes = payload.size.toLong(),
+                sha256 = sha256(payload),
+                contextLengthTokens = 4096,
+                estimatedRamMb = 2123,
+                supportsGpu = false,
+                promptFormat = LocalPromptFormat.CHAT_ML,
+                sourceType = LocalModelSourceType.CUSTOM_IMPORT,
+                installedAtEpochMs = 1L,
+            )
+            store.upsertInstalledModel(model)
+            assertEquals(1, store.installedModels.first().size)
+
+            // Simulate user deleting file in external file manager while backgrounded, then returning to foreground
+            assertTrue(file.delete())
+            store.notifyDiskStateChanged()
+            assertTrue(store.installedModels.first().isEmpty())
+            assertEquals(1, store.corruptedModels.first().size)
+        } finally {
+            dsScope.cancel()
+        }
+    }
 }

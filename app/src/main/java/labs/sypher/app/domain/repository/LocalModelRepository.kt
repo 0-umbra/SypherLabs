@@ -29,6 +29,8 @@ interface LocalModelRepository {
 
     fun hardwareProfile(): DeviceHardwareProfile
 
+    fun refreshHardwareStatus() = Unit
+
     fun startDownload(spec: CuratedLocalModelSpec)
 
     fun cancelDownload(modelId: String, discardPartial: Boolean = false)

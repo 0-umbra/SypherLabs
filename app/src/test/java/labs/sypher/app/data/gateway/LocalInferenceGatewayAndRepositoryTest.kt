@@ -8,6 +8,7 @@ import androidx.datastore.preferences.core.Preferences
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
@@ -16,7 +17,9 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import labs.sypher.app.data.local.DataStoreLocalModelStore
 import labs.sypher.app.data.local.DefaultLocalModelRepository
 import labs.sypher.app.data.local.InMemoryLocalModelStore
@@ -1403,6 +1406,54 @@ class LocalInferenceGatewayAndRepositoryTest {
             } finally {
                 dsScope.cancel()
             }
+        }
+    }
+
+    @Test
+    fun `Phase 15 refreshHardwareStatus forces installedModels flow re-emission on foreground return`() = runBlocking {
+        val dir = File(tempFolder.root, "phase15_hw_refresh").apply { mkdirs() }
+        val dsScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val ds: DataStore<Preferences> = PreferenceDataStoreFactory.create(
+                scope = dsScope,
+                produceFile = { tempFolder.newFile("phase15_hw_refresh.preferences_pb") },
+            )
+            val store = DataStoreLocalModelStore(ds, verifyFilesExistOnDisk = true, verifySha256OnLoad = false)
+            val engine = FakeLocalInferenceEngine()
+            val repo = DefaultLocalModelRepository(
+                context = appContext,
+                store = store,
+                downloader = LocalModelDownloader(),
+                inferenceEngine = engine,
+                modelsDir = dir,
+                repositoryScope = repoScope,
+            )
+            repo.awaitStartupRecovery()
+
+            val emissions = mutableListOf<List<LocalInstalledModel>>()
+            val job = launch(start = CoroutineStart.UNDISPATCHED) {
+                repo.installedModels.collect { emissions.add(it) }
+            }
+            try {
+                withTimeout(5_000) {
+                    while (emissions.isEmpty()) {
+                        delay(20)
+                    }
+                }
+                val baselineCount = emissions.size
+                assertTrue(baselineCount >= 1)
+                repo.refreshHardwareStatus()
+                withTimeout(5_000) {
+                    while (emissions.size <= baselineCount) {
+                        delay(20)
+                    }
+                }
+                assertTrue("Expected refreshHardwareStatus() to trigger flow re-emission", emissions.size > baselineCount)
+            } finally {
+                job.cancel()
+            }
+        } finally {
+            dsScope.cancel()
         }
     }
 }

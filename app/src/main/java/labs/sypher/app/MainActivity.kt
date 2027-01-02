@@ -53,4 +53,11 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
+
+    override fun onResume() {
+        super.onResume()
+        (application as? SypherApplication)?.let { app ->
+            app.container.localModelRepository.refreshHardwareStatus()
+        }
+    }
 }
