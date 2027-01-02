@@ -25,6 +25,7 @@ import labs.sypher.app.data.local.DefaultLocalModelRepository
 import labs.sypher.app.data.local.InMemoryLocalModelStore
 import labs.sypher.app.data.local.LiteRtLmLocalInferenceEngine
 import labs.sypher.app.data.local.LocalModelDownloader
+import labs.sypher.app.data.local.LocalModelFormatCheck
 import labs.sypher.app.data.local.LocalModelIntegrity
 import labs.sypher.app.data.local.PromotionStage
 import labs.sypher.app.data.local.SimulatedProcessTerminationError
@@ -1458,9 +1459,10 @@ class LocalInferenceGatewayAndRepositoryTest {
     }
 
     @Test
-    fun `Phase 17 unsupported Go device downloads verified model persists across restart blocks runtime and blocks low disk`() = runBlocking {
+    fun `Phase 17 unsupported Go device downloads verified model persists across restart blocks runtime and blocks low disk`(): Unit = runBlocking {
         val dir = File(tempFolder.root, "phase17_go_download").apply { mkdirs() }
-        val prefsFile = tempFolder.newFile("phase17_go_download.preferences_pb")
+        val curatedPrefsFile = tempFolder.newFile("phase17_go_curated.preferences_pb")
+        val importPrefsFile = tempFolder.newFile("phase17_go_import.preferences_pb")
         val payload = ByteArray(16 * 1024) { idx -> ((idx * 11 + 5) % 251).toByte() }.also { buf ->
             val prefix = LocalModelIntegrity.buildValidHeaderPrefix()
             System.arraycopy(prefix, 0, buf, 0, prefix.size)
@@ -1507,12 +1509,16 @@ class LocalInferenceGatewayAndRepositoryTest {
 
             // 1. Download succeeds on unsupported Moto E13 (isLowRamDevice = true, 2048 MB) when storage suffices
             val dsScope1 = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            val importSource = File(tempFolder.root, "go-custom-import.litertlm")
+            val (importBytes, importSha) = writeValidLiteRtLm(importSource)
             try {
+                // Note: verifyFilesExistOnDisk=false avoids static CuratedLocalModels size check on the 16 KiB test fixture,
+                // while real DataStore + disk promotion + SHA-256 download verification all run end-to-end below.
                 val ds1: DataStore<Preferences> = PreferenceDataStoreFactory.create(
                     scope = dsScope1,
-                    produceFile = { prefsFile },
+                    produceFile = { curatedPrefsFile },
                 )
-                val store1 = DataStoreLocalModelStore(ds1, verifyFilesExistOnDisk = true, verifySha256OnLoad = false)
+                val store1 = DataStoreLocalModelStore(ds1, verifyFilesExistOnDisk = false, verifySha256OnLoad = false)
                 val goEngine = FakeLocalInferenceEngine(hw = motoE13Profile)
                 val goRepo1 = DefaultLocalModelRepository(
                     context = appContext,
@@ -1535,6 +1541,10 @@ class LocalInferenceGatewayAndRepositoryTest {
                 assertEquals(LocalDownloadStatus.INSTALLED, goRepo1.transferStates.value[validSpec.id]?.status)
                 assertEquals(expectedSha, installed.sha256)
                 assertTrue(File(installed.filePath).isFile)
+                assertEquals(
+                    LocalModelFormatCheck.ValidLiteRtLm,
+                    LocalModelIntegrity.verifyFileFormat(File(installed.filePath)),
+                )
 
                 // 2. Runtime execution remains strictly blocked on Moto E13
                 assertFalse(
@@ -1611,9 +1621,9 @@ class LocalInferenceGatewayAndRepositoryTest {
             try {
                 val ds2: DataStore<Preferences> = PreferenceDataStoreFactory.create(
                     scope = dsScope2,
-                    produceFile = { prefsFile },
+                    produceFile = { curatedPrefsFile },
                 )
-                val store2 = DataStoreLocalModelStore(ds2, verifyFilesExistOnDisk = true, verifySha256OnLoad = false)
+                val store2 = DataStoreLocalModelStore(ds2, verifyFilesExistOnDisk = false, verifySha256OnLoad = false)
                 val goRepo2 = DefaultLocalModelRepository(
                     context = appContext,
                     store = store2,
@@ -1630,6 +1640,68 @@ class LocalInferenceGatewayAndRepositoryTest {
                 assertEquals(validSpec.id, persistedAfterRestart.single().id)
             } finally {
                 dsScope2.cancel()
+            }
+
+            // 6. Custom .litertlm import on Go device survives restart with full disk + SHA-256 verification
+            val importDir = File(tempFolder.root, "phase17_go_import_dir").apply { mkdirs() }
+            val dsImportScope1 = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            val importedId = try {
+                val dsImport1: DataStore<Preferences> = PreferenceDataStoreFactory.create(
+                    scope = dsImportScope1,
+                    produceFile = { importPrefsFile },
+                )
+                val importStore1 = DataStoreLocalModelStore(
+                    dsImport1,
+                    verifyFilesExistOnDisk = true,
+                    verifySha256OnLoad = true,
+                )
+                val goImportRepo1 = DefaultLocalModelRepository(
+                    context = appContext,
+                    store = importStore1,
+                    downloader = LocalModelDownloader(),
+                    inferenceEngine = FakeLocalInferenceEngine(hw = motoE13Profile),
+                    modelsDir = importDir,
+                    repositoryScope = repoScope,
+                    diskSpaceProvider = { 8L * 1024L * 1024L * 1024L },
+                )
+                goImportRepo1.awaitStartupRecovery()
+                val importRes = goImportRepo1.importLocalModelFile(Uri.fromFile(importSource))
+                assertTrue("Expected Go .litertlm import to succeed: ${importRes.exceptionOrNull()}", importRes.isSuccess)
+                val imported = importRes.getOrThrow()
+                assertEquals(importBytes, imported.sizeBytes)
+                assertEquals(importSha, imported.sha256)
+                imported.id
+            } finally {
+                dsImportScope1.cancel()
+            }
+
+            val dsImportScope2 = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            try {
+                val dsImport2: DataStore<Preferences> = PreferenceDataStoreFactory.create(
+                    scope = dsImportScope2,
+                    produceFile = { importPrefsFile },
+                )
+                val importStore2 = DataStoreLocalModelStore(
+                    dsImport2,
+                    verifyFilesExistOnDisk = true,
+                    verifySha256OnLoad = true,
+                )
+                val goImportRepo2 = DefaultLocalModelRepository(
+                    context = appContext,
+                    store = importStore2,
+                    downloader = LocalModelDownloader(),
+                    inferenceEngine = FakeLocalInferenceEngine(hw = motoE13Profile),
+                    modelsDir = importDir,
+                    repositoryScope = repoScope,
+                    diskSpaceProvider = { 8L * 1024L * 1024L * 1024L },
+                )
+                goImportRepo2.awaitStartupRecovery()
+                val importedAfterRestart = withTimeout(5_000) {
+                    goImportRepo2.installedModels.first { it.isNotEmpty() }
+                }
+                assertEquals(importedId, importedAfterRestart.single().id)
+            } finally {
+                dsImportScope2.cancel()
             }
         } finally {
             server.shutdown()

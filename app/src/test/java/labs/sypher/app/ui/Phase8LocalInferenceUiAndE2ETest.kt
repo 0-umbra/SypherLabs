@@ -920,7 +920,7 @@ class Phase8LocalInferenceUiAndE2ETest {
     }
 
     @Test
-    fun phase17_agentsScreenSeparatesBlueprintDraftingFromExecutionAndDashboardStaysHonest() = runBlocking {
+    fun phase17_agentsScreenSeparatesBlueprintDraftingFromExecutionAndDashboardStaysHonest(): Unit = runBlocking {
         // 1. Agents drafting/duplicating works independently of local device capability while execution stays blocked
         val agentRepo = FoundationAgentRepository(InMemoryAgentBlueprintStore())
         val agentsVm = AgentsViewModel(agentRepo)
@@ -1053,7 +1053,7 @@ class Phase8LocalInferenceUiAndE2ETest {
     }
 
     @Test
-    fun phase17_dashboardScreenSeparatesDownloadedFromRunnableModels() = runBlocking {
+    fun phase17_dashboardScreenSeparatesDownloadedFromRunnableModels(): Unit = runBlocking {
         val goInstalled = LocalInstalledModel(
             id = CuratedLocalModels.QWEN3_0_6B_INT4.id,
             displayName = CuratedLocalModels.QWEN3_0_6B_INT4.displayName,
