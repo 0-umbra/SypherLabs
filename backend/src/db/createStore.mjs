@@ -7,6 +7,7 @@ export function createStore(config) {
       sslMode: config.pgSslMode,
       statementTimeoutMs: config.databaseStatementTimeoutMs,
       nodeEnv: config.nodeEnv,
+      trustedInternalHosts: config.pgTrustedInternalHosts,
     });
   }
   return new SqliteStore(config.sqlitePath);

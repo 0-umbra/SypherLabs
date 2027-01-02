@@ -52,6 +52,8 @@ function collectDatabaseUrlSecrets(databaseUrl) {
   return [...new Set(secrets)].filter((item) => typeof item === 'string' && item.length >= 6);
 }
 
+const VALID_DNS_LABEL_REGEX = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+
 function normalizeHost(rawHost) {
   return String(rawHost ?? '')
     .trim()
@@ -60,64 +62,267 @@ function normalizeHost(rawHost) {
     .replace(/\.$/, '');
 }
 
-function isLoopbackIp(ip) {
-  if (!ip) return false;
-  if (ip === '::1') return true;
-  if (ip.startsWith('::ffff:')) {
-    return isLoopbackIp(ip.slice('::ffff:'.length));
-  }
-  if (net.isIPv4(ip)) {
-    const [a] = ip.split('.').map((part) => Number.parseInt(part, 10));
-    return a === 127;
-  }
-  return false;
+function isValidDnsHostname(host) {
+  if (!host || host.length > 253) return false;
+  const labels = host.split('.');
+  return labels.every((label) => VALID_DNS_LABEL_REGEX.test(label));
 }
 
-function isPrivateIp(ip) {
-  if (!ip) return false;
-  if (isLoopbackIp(ip)) return true;
-  if (ip.startsWith('::ffff:')) {
-    return isPrivateIp(ip.slice('::ffff:'.length));
+function parseIpv6Groups(rawIp) {
+  const ip = String(rawIp ?? '').trim().toLowerCase();
+  if (!ip || ip.includes('%') || !net.isIPv6(ip)) {
+    return null;
   }
+  const doubleColonCount = ip.split('::').length - 1;
+  if (doubleColonCount > 1) return null;
+
+  const parseSegmentList = (seg) => {
+    if (!seg) return [];
+    const parts = seg.split(':');
+    const out = [];
+    for (let i = 0; i < parts.length; i += 1) {
+      const part = parts[i];
+      if (part.includes('.')) {
+        if (i !== parts.length - 1 || !net.isIPv4(part)) return null;
+        const octets = part.split('.').map((n) => Number.parseInt(n, 10));
+        out.push((octets[0] << 8) | octets[1], (octets[2] << 8) | octets[3]);
+      } else {
+        if (!/^[0-9a-f]{1,4}$/.test(part)) return null;
+        out.push(Number.parseInt(part, 16));
+      }
+    }
+    return out;
+  };
+
+  if (doubleColonCount === 1) {
+    const [headRaw, tailRaw] = ip.split('::');
+    if (headRaw.includes('.') && tailRaw) return null;
+    const head = parseSegmentList(headRaw);
+    const tail = parseSegmentList(tailRaw);
+    if (!head || !tail) return null;
+    const missing = 8 - (head.length + tail.length);
+    if (missing < 1) return null;
+    return [...head, ...new Array(missing).fill(0), ...tail];
+  }
+
+  const groups = parseSegmentList(ip);
+  if (!groups || groups.length !== 8) return null;
+  return groups;
+}
+
+function classifyIpv4Octets(a, b) {
+  if (a === 127) return 'loopback'; // 127.0.0.0/8
+  if (
+    a === 10 || // RFC 1918 10.0.0.0/8
+    (a === 172 && b >= 16 && b <= 31) || // RFC 1918 172.16.0.0/12
+    (a === 192 && b === 168) // RFC 1918 192.168.0.0/16
+  ) {
+    return 'private-ip';
+  }
+  // 0.0.0.0/8 (unspecified), 169.254.0.0/16 (link-local/metadata), 100.64.0.0/10 (CGNAT), and public IPs fail closed.
+  return 'external';
+}
+
+function classifyIpAddress(rawIp) {
+  const ip = normalizeHost(rawIp);
+  if (!ip) return 'external';
   if (net.isIPv4(ip)) {
     const [a, b] = ip.split('.').map((part) => Number.parseInt(part, 10));
-    return (
-      a === 0 ||
-      a === 10 ||
-      a === 127 ||
-      (a === 169 && b === 254) ||
-      (a === 192 && b === 168) ||
-      (a === 172 && b >= 16 && b <= 31)
+    return classifyIpv4Octets(a, b);
+  }
+  const groups = parseIpv6Groups(ip);
+  if (!groups) return 'external';
+
+  // ::1 (IPv6 loopback)
+  if (
+    groups[0] === 0 &&
+    groups[1] === 0 &&
+    groups[2] === 0 &&
+    groups[3] === 0 &&
+    groups[4] === 0 &&
+    groups[5] === 0 &&
+    groups[6] === 0 &&
+    groups[7] === 1
+  ) {
+    return 'loopback';
+  }
+
+  // ::ffff:0:0/96 (IPv4-mapped IPv6, including Node URL canonicalized hex form ::ffff:7f00:1)
+  if (
+    groups[0] === 0 &&
+    groups[1] === 0 &&
+    groups[2] === 0 &&
+    groups[3] === 0 &&
+    groups[4] === 0 &&
+    groups[5] === 0xffff
+  ) {
+    const a = (groups[6] >> 8) & 0xff;
+    const b = groups[6] & 0xff;
+    return classifyIpv4Octets(a, b);
+  }
+
+  // fc00::/7 (RFC 4193 IPv6 Unique Local Addresses)
+  if ((groups[0] & 0xfe00) === 0xfc00) {
+    return 'private-ip';
+  }
+
+  // :: (unspecified), fe80::/10 (link-local), and global unicast/multicast fail closed.
+  return 'external';
+}
+
+function isLocalhostDnsName(host) {
+  if (!host) return false;
+  if (host === 'localhost') return true;
+  if (!host.endsWith('.localhost')) return false;
+  return isValidDnsHostname(host);
+}
+
+export function normalizeTrustedPgInternalHosts(value) {
+  if (value === undefined || value === null || value === '') {
+    return new Set();
+  }
+  let rawItems;
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed) return new Set();
+    rawItems = trimmed.split(',');
+  } else if (value instanceof Set || Array.isArray(value)) {
+    rawItems = [...value];
+  } else {
+    throw new Error(
+      'SYPHER_PG_TRUSTED_INTERNAL_HOSTS must be a comma-separated string, array, or Set.',
     );
   }
-  if (net.isIPv6(ip)) {
-    const first = Number.parseInt(ip.split(':')[0] || '0', 16);
-    return (first & 0xfe00) === 0xfc00 || (first & 0xffc0) === 0xfe80;
+
+  const out = new Set();
+  for (const rawItem of rawItems) {
+    const item = String(rawItem ?? '').trim().toLowerCase();
+    if (!item) {
+      throw new Error('SYPHER_PG_TRUSTED_INTERNAL_HOSTS must not contain empty host entries.');
+    }
+    if (item.includes('*')) {
+      throw new Error(
+        'Wildcards are not permitted in SYPHER_PG_TRUSTED_INTERNAL_HOSTS; specify exact hostnames only.',
+      );
+    }
+    if (item.startsWith('.')) {
+      throw new Error(
+        'Suffix patterns are not permitted in SYPHER_PG_TRUSTED_INTERNAL_HOSTS; specify exact hostnames only.',
+      );
+    }
+    if (/[\s/:?#[\]@%\\]/.test(item) || /[\x00-\x1f\x7f]/.test(item)) {
+      throw new Error(
+        `Invalid hostname entry '${item}' in SYPHER_PG_TRUSTED_INTERNAL_HOSTS.`,
+      );
+    }
+    const host = item.endsWith('.') ? item.slice(0, -1) : item;
+    if (
+      net.isIP(host) ||
+      /^\d+$/.test(host) ||
+      /^0x[0-9a-f]+$/i.test(host) ||
+      /^[0-9.]+$/.test(host)
+    ) {
+      throw new Error(
+        `IP literals and numeric aliases are not permitted in SYPHER_PG_TRUSTED_INTERNAL_HOSTS ('${host}').`,
+      );
+    }
+    if (!isValidDnsHostname(host)) {
+      throw new Error(
+        `Invalid hostname '${host}' in SYPHER_PG_TRUSTED_INTERNAL_HOSTS.`,
+      );
+    }
+    const labels = host.split('.');
+    const isSingleLabel = labels.length === 1;
+    const isExactInternalFqdn = labels.length >= 2 && labels[labels.length - 1] === 'internal';
+    if (!isSingleLabel && !isExactInternalFqdn) {
+      throw new Error(
+        `SYPHER_PG_TRUSTED_INTERNAL_HOSTS only permits exact single-label hostnames or exact '.internal' hostnames (rejected '${host}').`,
+      );
+    }
+    out.add(host);
   }
-  return false;
+  return out;
 }
 
-function isLoopbackHostOrSocket(effectiveHost, isUnixSocket, hostaddr = '') {
-  if (hostaddr && !isLoopbackIp(normalizeHost(hostaddr))) {
-    return false;
+function classifySinglePgTarget({ effectiveHost, isUnixSocket, trustedSet }) {
+  if (isUnixSocket) {
+    return { classification: 'unix-socket', isLoopback: true, isPrivateOrInternal: true };
   }
-  if (isUnixSocket) return true;
   const host = normalizeHost(effectiveHost);
-  if (!host) return true; // pg defaults empty host (e.g. postgresql:///db) to localhost
-  if (host === 'localhost' || host.endsWith('.localhost')) return true;
-  return isLoopbackIp(host);
+  if (!host) {
+    // Empty host in postgresql:///db resolves to local Unix socket / localhost in pg.
+    return { classification: 'loopback', isLoopback: true, isPrivateOrInternal: true };
+  }
+  if (isLocalhostDnsName(host)) {
+    return { classification: 'loopback', isLoopback: true, isPrivateOrInternal: true };
+  }
+  if (net.isIP(host)) {
+    const ipClass = classifyIpAddress(host);
+    if (ipClass === 'loopback') {
+      return { classification: 'loopback', isLoopback: true, isPrivateOrInternal: true };
+    }
+    if (ipClass === 'private-ip') {
+      return { classification: 'private-ip', isLoopback: false, isPrivateOrInternal: true };
+    }
+    return { classification: 'external', isLoopback: false, isPrivateOrInternal: false };
+  }
+  if (trustedSet.has(host)) {
+    return {
+      classification: 'trusted-internal-allowlist',
+      isLoopback: false,
+      isPrivateOrInternal: true,
+    };
+  }
+  // Unallowlisted single-label hostnames, .internal/.local suffixes, non-canonical numeric aliases,
+  // and public DNS names all fail closed as external.
+  return { classification: 'external', isLoopback: false, isPrivateOrInternal: false };
 }
 
-function isPrivateOrInternalPostgresHost(effectiveHost, isUnixSocket = false, hostaddr = '') {
-  if (hostaddr && !isPrivateIp(normalizeHost(hostaddr))) {
-    return false;
+export function classifyPgHost(
+  effectiveHost,
+  { isUnixSocket = false, hostaddr = '', trustedInternalHosts = '' } = {},
+) {
+  const trustedSet =
+    trustedInternalHosts instanceof Set
+      ? trustedInternalHosts
+      : normalizeTrustedPgInternalHosts(trustedInternalHosts);
+
+  const hostResult = classifySinglePgTarget({ effectiveHost, isUnixSocket, trustedSet });
+
+  if (!hostaddr) {
+    return hostResult;
   }
-  if (isLoopbackHostOrSocket(effectiveHost, isUnixSocket, hostaddr)) return true;
-  const host = normalizeHost(effectiveHost);
-  if (!host.includes('.') && !net.isIP(host)) return true; // single-label internal Docker/Render hostnames (e.g. dpg-xxxx-a, postgres)
-  if (host.endsWith('.internal') || host.endsWith('.local')) return true;
-  if (net.isIP(host)) return isPrivateIp(host);
-  return false;
+
+  const addrClass = classifyIpAddress(hostaddr);
+  if (addrClass === 'external') {
+    return { classification: 'external', isLoopback: false, isPrivateOrInternal: false };
+  }
+
+  if (!hostResult.isPrivateOrInternal) {
+    // Never let a loopback/private hostaddr disguise an external or unallowlisted effectiveHost.
+    return { classification: 'external', isLoopback: false, isPrivateOrInternal: false };
+  }
+
+  if (addrClass === 'loopback' && hostResult.isLoopback) {
+    return { classification: hostResult.classification, isLoopback: true, isPrivateOrInternal: true };
+  }
+
+  return {
+    classification:
+      addrClass === 'private-ip' ? 'private-ip' : hostResult.classification,
+    isLoopback: false,
+    isPrivateOrInternal: true,
+  };
+}
+
+function isPrivateOrInternalPostgresHost(
+  effectiveHost,
+  isUnixSocket = false,
+  hostaddr = '',
+  trustedInternalHosts = '',
+) {
+  return classifyPgHost(effectiveHost, { isUnixSocket, hostaddr, trustedInternalHosts })
+    .isPrivateOrInternal;
 }
 
 export function normalizePgSslMode(sslMode = 'auto') {
@@ -133,7 +338,15 @@ export function normalizePgSslMode(sslMode = 'auto') {
   return mode;
 }
 
-function inspectPgConnectionString(databaseUrl) {
+function inspectPgConnectionString(
+  databaseUrl,
+  { trustedInternalHosts = process.env.SYPHER_PG_TRUSTED_INTERNAL_HOSTS ?? '' } = {},
+) {
+  const trustedSet =
+    trustedInternalHosts instanceof Set
+      ? trustedInternalHosts
+      : normalizeTrustedPgInternalHosts(trustedInternalHosts);
+
   if (typeof databaseUrl !== 'string' || !databaseUrl.trim()) {
     throw new Error('PostgreSQL DATABASE_URL must be a non-empty string.');
   }
@@ -144,6 +357,7 @@ function inspectPgConnectionString(databaseUrl) {
       isUnixSocket: true,
       isLoopback: true,
       isPrivateOrInternal: true,
+      hostClassification: 'unix-socket',
       effectiveHost: socketPath,
       hostaddr: '',
       sslParams: {},
@@ -202,8 +416,14 @@ function inspectPgConnectionString(databaseUrl) {
       }
       sslParams[keyLower] = valLower;
     } else if (keyLower === 'host') {
+      if (!valTrimmed) {
+        throw new Error("Invalid empty 'host' query parameter in PostgreSQL DATABASE_URL.");
+      }
       seenHosts.push(valTrimmed);
     } else if (keyLower === 'hostaddr') {
+      if (!valTrimmed) {
+        throw new Error("Invalid empty 'hostaddr' query parameter in PostgreSQL DATABASE_URL.");
+      }
       seenHostAddrs.push(valTrimmed);
     }
   }
@@ -217,7 +437,10 @@ function inspectPgConnectionString(databaseUrl) {
 
   const queryHost = seenHosts[seenHosts.length - 1] ?? '';
   const hostaddr = seenHostAddrs[seenHostAddrs.length - 1] ?? '';
-  if (hostaddr && !net.isIP(normalizeHost(hostaddr))) {
+  if (
+    hostaddr &&
+    (hostaddr.includes('%') || !net.isIP(normalizeHost(hostaddr)) || /[\x00-\x20\x7f]/.test(hostaddr))
+  ) {
     throw new Error("Invalid PostgreSQL URL parameter 'hostaddr'.");
   }
 
@@ -227,6 +450,10 @@ function inspectPgConnectionString(databaseUrl) {
     decodedAuthorityHost = decodeURIComponent(authorityHost);
   } catch {
     throw new Error('Invalid PostgreSQL DATABASE_URL hostname encoding.');
+  }
+
+  if (parsed.protocol === 'socket:' && (queryHost || hostaddr)) {
+    throw new Error("Conflicting 'socket:' URL protocol and 'host'/'hostaddr' query parameters.");
   }
 
   if (
@@ -240,13 +467,24 @@ function inspectPgConnectionString(databaseUrl) {
   const effectiveHost =
     parsed.protocol === 'socket:' ? decodeURI(parsed.pathname) : queryHost || decodedAuthorityHost;
 
+  if (/[\x00-\x1f\x7f]/.test(effectiveHost)) {
+    throw new Error('Invalid control characters in PostgreSQL DATABASE_URL host.');
+  }
+
   if (parsed.protocol !== 'socket:' && !effectiveHost && !parsed.pathname.slice(1)) {
     throw new Error('Invalid PostgreSQL DATABASE_URL: missing host or database target.');
   }
 
   const isUnixSocket = parsed.protocol === 'socket:' || effectiveHost.startsWith('/');
-  const isLoopback = isLoopbackHostOrSocket(effectiveHost, isUnixSocket, hostaddr);
-  const isPrivateOrInternal = isPrivateOrInternalPostgresHost(effectiveHost, isUnixSocket, hostaddr);
+  if (isUnixSocket && hostaddr) {
+    throw new Error("Conflicting Unix socket target and 'hostaddr' parameter in PostgreSQL DATABASE_URL.");
+  }
+
+  const hostClass = classifyPgHost(effectiveHost, {
+    isUnixSocket,
+    hostaddr,
+    trustedInternalHosts: trustedSet,
+  });
 
   const sanitized = new URL(parsed.toString());
   for (const key of [...sanitized.searchParams.keys()]) {
@@ -257,8 +495,9 @@ function inspectPgConnectionString(databaseUrl) {
 
   return {
     isUnixSocket,
-    isLoopback,
-    isPrivateOrInternal,
+    isLoopback: hostClass.isLoopback,
+    isPrivateOrInternal: hostClass.isPrivateOrInternal,
+    hostClassification: hostClass.classification,
     effectiveHost,
     hostaddr,
     sslParams,
@@ -353,7 +592,7 @@ function resolvePgSslOptionFromInfo(
     return false;
   }
 
-  // Private / internal non-loopback host (e.g., dpg-internal, postgres.internal, RFC1918)
+  // Private IP literal (RFC 1918 / RFC 4193 IPv6 ULA) or explicitly allowlisted exact internal host
   if (hasStrictTlsParam) return { rejectUnauthorized: true };
   if (urlSslMode === 'disable' || urlSsl === '0' || urlSsl === 'false') {
     if (sslParams.sslnegotiation === 'direct') {
@@ -380,9 +619,12 @@ function resolvePgSslOptionFromInfo(
 export function resolvePgSslOption(
   databaseUrl,
   sslMode = 'auto',
-  { nodeEnv = process.env.NODE_ENV ?? 'development' } = {},
+  {
+    nodeEnv = process.env.NODE_ENV ?? 'development',
+    trustedInternalHosts = process.env.SYPHER_PG_TRUSTED_INTERNAL_HOSTS ?? '',
+  } = {},
 ) {
-  const info = inspectPgConnectionString(databaseUrl);
+  const info = inspectPgConnectionString(databaseUrl, { trustedInternalHosts });
   return resolvePgSslOptionFromInfo(info, sslMode, nodeEnv);
 }
 
@@ -392,9 +634,10 @@ export function buildPgPoolConfig(
     sslMode = 'auto',
     statementTimeoutMs = 30_000,
     nodeEnv = process.env.NODE_ENV ?? 'development',
+    trustedInternalHosts = process.env.SYPHER_PG_TRUSTED_INTERNAL_HOSTS ?? '',
   } = {},
 ) {
-  const info = inspectPgConnectionString(databaseUrl);
+  const info = inspectPgConnectionString(databaseUrl, { trustedInternalHosts });
   const ssl = resolvePgSslOptionFromInfo(info, sslMode, nodeEnv);
   let connectionString = info.sanitizedUrl;
 
@@ -463,6 +706,7 @@ export class PostgresStore {
       sslMode = 'auto',
       statementTimeoutMs = 30_000,
       nodeEnv = process.env.NODE_ENV ?? 'development',
+      trustedInternalHosts = process.env.SYPHER_PG_TRUSTED_INTERNAL_HOSTS ?? '',
       createPool = null,
     } = {},
   ) {
@@ -470,12 +714,14 @@ export class PostgresStore {
     this.sslMode = sslMode;
     this.statementTimeoutMs = statementTimeoutMs;
     this.nodeEnv = nodeEnv;
+    this.trustedInternalHosts = [...normalizeTrustedPgInternalHosts(trustedInternalHosts)];
     this.createPool = createPool;
     this.pool = null;
     buildPgPoolConfig(this.databaseUrl, {
       sslMode: this.sslMode,
       statementTimeoutMs: this.statementTimeoutMs,
       nodeEnv: this.nodeEnv,
+      trustedInternalHosts: this.trustedInternalHosts,
     });
   }
 
@@ -485,6 +731,7 @@ export class PostgresStore {
       sslMode: this.sslMode,
       statementTimeoutMs: this.statementTimeoutMs,
       nodeEnv: this.nodeEnv,
+      trustedInternalHosts: this.trustedInternalHosts,
     });
     const expectedSsl = Object.hasOwn(poolConfig, 'ssl') ? poolConfig.ssl : undefined;
 

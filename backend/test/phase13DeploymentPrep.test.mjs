@@ -13,6 +13,8 @@ import {
   PostgresStore,
   assertEffectiveClientSsl,
   buildPgPoolConfig,
+  classifyPgHost,
+  normalizeTrustedPgInternalHosts,
   resolvePgSslOption,
 } from '../src/db/postgresStore.mjs';
 
@@ -634,6 +636,278 @@ test('Phase 13B.1: production external PostgreSQL rejects disable/no-verify at c
   );
 });
 
+test('Phase 13B.2: ambiguous single-label hosts, suffixes, IPv4/IPv6 edge cases, and hostaddr overrides fail closed unless explicitly allowlisted', async () => {
+  const secretPw = 'Phase13B2_SecretDbPw!99';
+  const prodBaseEnv = {
+    NODE_ENV: 'production',
+    SYPHER_ACCESS_TOKEN_SECRET: 'test-only-phase13b2-secret-at-least-32-chars',
+    SYPHER_ABUSE_HMAC_SECRET: 'test-only-phase13b2-hmac-at-least-32-characters',
+    SYPHER_BILLING_MODE: 'FREE_ONLY',
+  };
+
+  // 1. Ambiguous single-label hosts, suffix hosts (.internal/.local), and untrusted special IPs MUST fail closed by default
+  const ambiguousOrUntrustedHosts = [
+    `postgresql://u:${secretPw}@postgres:5432/sypher`,
+    `postgresql://u:${secretPw}@db:5432/sypher`,
+    `postgresql://u:${secretPw}@dpg-internal:5432/sypher`,
+    `postgresql://u:${secretPw}@pg-prod:5432/sypher`,
+    `postgresql://u:${secretPw}@2130706433:5432/sypher`,
+    `postgresql://u:${secretPw}@0x7f000001:5432/sypher`,
+    'postgresql:///sypher?host=postgres',
+    `postgresql://u:${secretPw}@postgres.internal:5432/sypher`,
+    `postgresql://u:${secretPw}@db.railway.internal:5432/sypher`,
+    `postgresql://u:${secretPw}@db.local:5432/sypher`,
+    `postgresql://u:${secretPw}@evil.local:5432/sypher`,
+    `postgresql://u:${secretPw}@.localhost:5432/sypher`,
+    `postgresql://u:${secretPw}@localhost..:5432/sypher`,
+    `postgresql://u:${secretPw}@0.0.0.0:5432/sypher`,
+    `postgresql://u:${secretPw}@[::]:5432/sypher`,
+    `postgresql://u:${secretPw}@[::ffff:0.0.0.0]:5432/sypher`,
+    `postgresql://u:${secretPw}@169.254.169.254:5432/sypher`,
+    `postgresql://u:${secretPw}@[::ffff:169.254.169.254]:5432/sypher`,
+    `postgresql://u:${secretPw}@100.64.0.1:5432/sypher`,
+    `postgresql://u:${secretPw}@[fe80::1]:5432/sypher`,
+    `postgresql://u:${secretPw}@[2001:db8::1]:5432/sypher`,
+    `postgresql://u:${secretPw}@[::ffff:198.51.100.10]:5432/sypher`,
+    `postgresql://u:${secretPw}@[::ffff:c633:640a]:5432/sypher`,
+    `postgresql://u:${secretPw}@198.51.100.10:5432/sypher`,
+    `postgresql://u:${secretPw}@ep-cool-forest-123456.us-east-2.aws.neon.tech/neondb?hostaddr=127.0.0.1`,
+    `postgresql://u:${secretPw}@postgres:5432/sypher?hostaddr=127.0.0.1`,
+    `postgresql://u:${secretPw}@127.0.0.1:5432/sypher?hostaddr=198.51.100.10`,
+    `postgresql://u:${secretPw}@localhost:5432/sypher?hostaddr=169.254.169.254`,
+    `postgresql://u:${secretPw}@localhost:5432/sypher?hostaddr=fe80::1`,
+    'postgresql:///sypher?hostaddr=198.51.100.10',
+  ];
+
+  for (const url of ambiguousOrUntrustedHosts) {
+    for (const forbidden of ['disable', 'no-verify']) {
+      assert.throws(
+        () =>
+          loadConfig({
+            ...prodBaseEnv,
+            DATABASE_URL: url,
+            SYPHER_PG_SSL_MODE: forbidden,
+          }),
+        (err) =>
+          err instanceof Error &&
+          err.message.includes(forbidden) &&
+          !err.message.includes(secretPw),
+        `Expected ${forbidden} rejection in production for ${url}`,
+      );
+      assert.throws(
+        () =>
+          new PostgresStore(url, {
+            sslMode: forbidden,
+            nodeEnv: 'production',
+            createPool: async () => ({ end: async () => {} }),
+          }),
+        (err) => err instanceof Error && !err.message.includes(secretPw),
+      );
+    }
+
+    assert.deepEqual(
+      resolvePgSslOption(url, 'auto', { nodeEnv: 'production' }),
+      { rejectUnauthorized: true },
+      `auto must require verified TLS for ${url}`,
+    );
+    const cfg = loadConfig({
+      ...prodBaseEnv,
+      DATABASE_URL: url,
+      SYPHER_PG_SSL_MODE: 'auto',
+    });
+    assert.equal(cfg.pgSslMode, 'auto');
+    const poolCfg = buildPgPoolConfig(cfg.databaseUrl, {
+      sslMode: cfg.pgSslMode,
+      nodeEnv: cfg.nodeEnv,
+      trustedInternalHosts: cfg.pgTrustedInternalHosts,
+    });
+    assert.deepEqual(poolCfg.ssl, { rejectUnauthorized: true });
+  }
+
+  // Startup entrypoints (src/index.mjs & src/migrate.mjs) fail before opening a socket on single-label production host with disable/no-verify
+  const backendDir = path.resolve(__dirname, '..');
+  for (const entrypoint of ['src/index.mjs', 'src/migrate.mjs']) {
+    for (const forbidden of ['disable', 'no-verify']) {
+      const res = spawnSync(process.execPath, [entrypoint], {
+        cwd: backendDir,
+        env: {
+          ...process.env,
+          ...prodBaseEnv,
+          PORT: '0',
+          DATABASE_URL: `postgresql://u:${secretPw}@postgres:5432/sypher`,
+          SYPHER_PG_SSL_MODE: forbidden,
+        },
+        encoding: 'utf8',
+        timeout: 15_000,
+      });
+      assert.notEqual(res.status, 0);
+      assert.match(res.stderr, new RegExp(forbidden));
+      assert.equal(res.stderr.includes(secretPw), false);
+      assert.doesNotMatch(res.stdout, /Listening on http:/i);
+    }
+  }
+
+  // 2. Narrow exact-host allowlist (SYPHER_PG_TRUSTED_INTERNAL_HOSTS)
+  const trustedCfg = loadConfig({
+    ...prodBaseEnv,
+    DATABASE_URL: `postgresql://u:${secretPw}@dpg-abc123-a:5432/sypher`,
+    SYPHER_PG_SSL_MODE: 'disable',
+    SYPHER_PG_TRUSTED_INTERNAL_HOSTS: 'dpg-abc123-a, postgres.internal',
+  });
+  assert.deepEqual(trustedCfg.pgTrustedInternalHosts, ['dpg-abc123-a', 'postgres.internal']);
+  assert.equal(
+    resolvePgSslOption(trustedCfg.databaseUrl, 'disable', {
+      nodeEnv: 'production',
+      trustedInternalHosts: trustedCfg.pgTrustedInternalHosts,
+    }),
+    false,
+  );
+  assert.equal(
+    resolvePgSslOption(`postgresql://u:${secretPw}@POSTGRES.INTERNAL.:5432/sypher`, 'auto', {
+      nodeEnv: 'production',
+      trustedInternalHosts: trustedCfg.pgTrustedInternalHosts,
+    }),
+    undefined,
+  );
+  // Exact-match only: siblings, suffixes, and subdomains remain external
+  for (const nonExact of [
+    `postgresql://u:${secretPw}@dpg-abc123-b:5432/sypher`,
+    `postgresql://u:${secretPw}@dpg-abc123-a.oregon-postgres.render.com:5432/sypher`,
+    `postgresql://u:${secretPw}@other.internal:5432/sypher`,
+    `postgresql://u:${secretPw}@sub.postgres.internal:5432/sypher`,
+    `postgresql://u:${secretPw}@dpg-abc123-a:5432/sypher?hostaddr=198.51.100.10`,
+  ]) {
+    assert.throws(
+      () =>
+        loadConfig({
+          ...prodBaseEnv,
+          DATABASE_URL: nonExact,
+          SYPHER_PG_SSL_MODE: 'disable',
+          SYPHER_PG_TRUSTED_INTERNAL_HOSTS: 'dpg-abc123-a, postgres.internal',
+        }),
+      (err) => err instanceof Error && !err.message.includes(secretPw),
+      `Allowlist must NOT match ${nonExact}`,
+    );
+  }
+
+  // Wildcards, suffixes, IPs, numeric aliases, and public domains are rejected from the allowlist
+  for (const badAllowlist of [
+    '*',
+    '*.internal',
+    '.internal',
+    'dpg-*',
+    'postgres,,db',
+    ',postgres',
+    '198.51.100.10',
+    '127.0.0.1',
+    '::1',
+    '2130706433',
+    '0x7f000001',
+    'ep-cool.aws.neon.tech',
+    'db.example.com',
+    'db.local',
+    'postgres:5432',
+    'https://postgres',
+    'postgres/db',
+    'postgres..',
+  ]) {
+    assert.throws(
+      () => normalizeTrustedPgInternalHosts(badAllowlist),
+      Error,
+      `Expected allowlist rejection for ${badAllowlist}`,
+    );
+    assert.throws(
+      () =>
+        loadConfig({
+          ...prodBaseEnv,
+          SYPHER_PG_TRUSTED_INTERNAL_HOSTS: badAllowlist,
+        }),
+      Error,
+    );
+  }
+
+  // 3. Loopback, Unix sockets, private IPv4/IPv6, and IPv4-mapped IPv6 classifications
+  for (const loopbackUrl of [
+    'postgresql://u:p@localhost:5432/sypher',
+    'postgresql://u:p@localhost.:5432/sypher',
+    'postgresql://u:p@db.localhost:5432/sypher',
+    'postgresql://u:p@127.0.0.1:5432/sypher',
+    'postgresql://u:p@127.2.3.4:5432/sypher',
+    'postgresql://u:p@[::1]:5432/sypher',
+    'postgresql://u:p@[0:0:0:0:0:0:0:1]:5432/sypher',
+    'postgresql://u:p@[::ffff:127.0.0.1]:5432/sypher',
+    'postgresql://u:p@[::ffff:7f00:1]:5432/sypher',
+    'postgresql://u:p@[0:0:0:0:0:ffff:127.0.0.1]:5432/sypher',
+    'postgresql:///sypher',
+    'postgresql:///sypher?host=/var/run/postgresql',
+    'postgresql:///sypher?hostaddr=127.0.0.1',
+    'postgresql:///sypher?hostaddr=::ffff:127.0.0.1',
+    'socket:/var/run/postgresql/?db=sypher',
+    '/var/run/postgresql sypher',
+  ]) {
+    assert.equal(
+      resolvePgSslOption(loopbackUrl, 'auto', { nodeEnv: 'production' }),
+      false,
+      `Loopback/socket auto mode failed for ${loopbackUrl}`,
+    );
+    assert.equal(
+      resolvePgSslOption(loopbackUrl, 'auto', { nodeEnv: 'development' }),
+      false,
+    );
+  }
+
+  for (const [host, expectedClass, opts] of [
+    ['10.0.0.5', 'private-ip', undefined],
+    ['172.16.0.5', 'private-ip', undefined],
+    ['172.31.255.254', 'private-ip', undefined],
+    ['172.15.0.1', 'external', undefined],
+    ['172.32.0.1', 'external', undefined],
+    ['192.168.1.50', 'private-ip', undefined],
+    ['fc00::1', 'private-ip', undefined],
+    ['fd12:3456:789a::1', 'private-ip', undefined],
+    ['::ffff:10.0.0.5', 'private-ip', undefined],
+    ['::ffff:a00:5', 'private-ip', undefined],
+    ['::ffff:172.16.5.4', 'private-ip', undefined],
+    ['::ffff:192.168.1.50', 'private-ip', undefined],
+    ['::ffff:127.0.0.1', 'loopback', undefined],
+    ['::ffff:7f00:1', 'loopback', undefined],
+    ['fe80::1', 'external', undefined],
+    ['fe80::1%eth0', 'external', undefined],
+    ['169.254.169.254', 'external', undefined],
+    ['100.64.0.1', 'external', undefined],
+    ['0.0.0.0', 'external', undefined],
+    ['::', 'external', undefined],
+    ['postgres', 'external', undefined],
+    ['postgres', 'trusted-internal-allowlist', { trustedInternalHosts: ['postgres'] }],
+  ]) {
+    assert.equal(
+      classifyPgHost(host, opts).classification,
+      expectedClass,
+      `classifyPgHost('${host}') mismatch`,
+    );
+  }
+
+  // 4. Malformed / conflicting host & hostaddr tricks fail safely without password leakage
+  for (const badHostUrl of [
+    `postgresql://u:${secretPw}@localhost:5432/db?host=`,
+    `postgresql://u:${secretPw}@localhost:5432/db?hostaddr=`,
+    `postgresql://u:${secretPw}@localhost:5432/db?host=ep-evil.neon.tech`,
+    `postgresql://u:${secretPw}@localhost:5432/db?host=localhost&host=ep-evil.neon.tech`,
+    `postgresql://u:${secretPw}@localhost:5432/db?hostaddr=127.0.0.1&hostaddr=198.51.100.10`,
+    `postgresql://u:${secretPw}@localhost:5432/db?hostaddr=not-an-ip`,
+    `postgresql://u:${secretPw}@localhost:5432/db?hostaddr=fe80::1%25eth0`,
+    `socket:/var/run/postgresql/?db=sypher&host=localhost`,
+    `socket:/var/run/postgresql/?db=sypher&hostaddr=127.0.0.1`,
+    `postgresql:///sypher?host=/var/run/postgresql&hostaddr=127.0.0.1`,
+  ]) {
+    assert.throws(
+      () => buildPgPoolConfig(badHostUrl, { sslMode: 'require', nodeEnv: 'production' }),
+      (err) => err instanceof Error && !err.message.includes(secretPw),
+      `Expected rejection for ${badHostUrl}`,
+    );
+  }
+});
+
 if (realPgModule || REQUIRE_REAL_PG) {
   test('Phase 13B (real pg.Pool + pg.Client): effective Client/Connection SSL preserves rejectUnauthorized:true and rejects PGSSLMODE or connectionString downgrades', async () => {
     const prevPgSslMode = process.env.PGSSLMODE;
@@ -823,6 +1097,67 @@ if (realPgModule || REQUIRE_REAL_PG) {
       } finally {
         await store.close();
       }
+    }
+  });
+
+  test('Phase 13B.2 (real pg.Pool + pg.Client): unallowlisted single-label and .internal hosts require verified TLS in production and allowlisted exact host opts in cleanly', async () => {
+    for (const ambiguousUrl of [
+      'postgresql://u:realpg_13b2_pw@postgres:5432/sypher',
+      'postgresql://u:realpg_13b2_pw@dpg-internal:5432/sypher',
+      'postgresql://u:realpg_13b2_pw@postgres.internal:5432/sypher',
+      'postgresql://u:realpg_13b2_pw@[fe80::1]:5432/sypher',
+      'postgresql://u:realpg_13b2_pw@169.254.169.254:5432/sypher',
+    ]) {
+      for (const forbidden of ['disable', 'no-verify']) {
+        assert.throws(
+          () =>
+            loadConfig({
+              NODE_ENV: 'production',
+              SYPHER_ACCESS_TOKEN_SECRET: 'test-only-phase13b2-realpg-secret-32-chars',
+              DATABASE_URL: ambiguousUrl,
+              SYPHER_PG_SSL_MODE: forbidden,
+            }),
+          new RegExp(forbidden),
+        );
+      }
+
+      const cfg = loadConfig({
+        NODE_ENV: 'production',
+        SYPHER_ACCESS_TOKEN_SECRET: 'test-only-phase13b2-realpg-secret-32-chars',
+        DATABASE_URL: ambiguousUrl,
+        SYPHER_PG_SSL_MODE: 'auto',
+      });
+      const store = new PostgresStore(cfg.databaseUrl, {
+        sslMode: cfg.pgSslMode,
+        statementTimeoutMs: cfg.databaseStatementTimeoutMs,
+        nodeEnv: cfg.nodeEnv,
+        trustedInternalHosts: cfg.pgTrustedInternalHosts,
+      });
+      try {
+        const pool = await store.ensurePool();
+        const client = new pool.Client(pool.options);
+        assert.deepEqual(client.connectionParameters.ssl, { rejectUnauthorized: true });
+        assert.deepEqual(client.ssl, { rejectUnauthorized: true });
+        assert.deepEqual(client.connection.ssl, { rejectUnauthorized: true });
+      } finally {
+        await store.close();
+      }
+    }
+
+    // Explicit exact allowlist permits internal non-TLS in auto mode ONLY for exact host
+    const allowCfg = loadConfig({
+      NODE_ENV: 'production',
+      SYPHER_ACCESS_TOKEN_SECRET: 'test-only-phase13b2-realpg-secret-32-chars',
+      DATABASE_URL: 'postgresql://u:realpg_13b2_pw@postgres:5432/sypher',
+      SYPHER_PG_SSL_MODE: 'auto',
+      SYPHER_PG_TRUSTED_INTERNAL_HOSTS: 'postgres',
+    });
+    const allowStore = createStore(allowCfg);
+    try {
+      const pool = await allowStore.ensurePool();
+      assert.equal(Object.hasOwn(pool.options, 'ssl'), false);
+    } finally {
+      await allowStore.close();
     }
   });
 }
