@@ -765,7 +765,7 @@ class Phase8LocalInferenceUiAndE2ETest {
             override suspend fun clearAll() = Unit
         }
         val vault = AndroidKeystoreCredentialVault(InMemKeyProvider(), InMemoryEncryptedCredentialStore())
-        val registry = Phase2ProviderGatewayRegistry(vault = vault, localModelRepository = dynamicRepo)
+        val registry = Phase2ProviderGatewayRegistry(credentialVault = vault, localModelRepository = dynamicRepo)
         val connRepo = FoundationConnectionRepository(
             store = InMemoryConnectionProfileStore(),
             gatewayRegistry = registry,

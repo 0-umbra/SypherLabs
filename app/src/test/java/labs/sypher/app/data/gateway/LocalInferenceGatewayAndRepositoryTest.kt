@@ -8,6 +8,7 @@ import androidx.datastore.preferences.core.Preferences
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
@@ -16,6 +17,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import labs.sypher.app.data.local.DataStoreLocalModelStore
 import labs.sypher.app.data.local.DefaultLocalModelRepository
@@ -1428,7 +1430,7 @@ class LocalInferenceGatewayAndRepositoryTest {
             repo.awaitStartupRecovery()
 
             val emissions = mutableListOf<List<LocalInstalledModel>>()
-            val job = kotlinx.coroutines.launch(kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+            val job = launch(start = CoroutineStart.UNDISPATCHED) {
                 repo.installedModels.collect { emissions.add(it) }
             }
             try {
