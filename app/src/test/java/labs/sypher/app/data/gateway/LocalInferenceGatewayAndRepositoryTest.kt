@@ -1077,7 +1077,10 @@ class LocalInferenceGatewayAndRepositoryTest {
 
             val dsScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
             try {
-                val ds = PreferenceDataStoreFactory.create(dsScope) { tempFolder.newFile("stage1.preferences_pb") }
+                val ds: DataStore<Preferences> = PreferenceDataStoreFactory.create(
+                    scope = dsScope,
+                    produceFile = { tempFolder.newFile("stage1.preferences_pb") },
+                )
                 val store = DataStoreLocalModelStore(ds, verifyFilesExistOnDisk = true, verifySha256OnLoad = false)
                 store.upsertInstalledModel(v1Model)
 
@@ -1133,7 +1136,10 @@ class LocalInferenceGatewayAndRepositoryTest {
 
             val dsScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
             try {
-                val ds = PreferenceDataStoreFactory.create(dsScope) { tempFolder.newFile("stage2.preferences_pb") }
+                val ds: DataStore<Preferences> = PreferenceDataStoreFactory.create(
+                    scope = dsScope,
+                    produceFile = { tempFolder.newFile("stage2.preferences_pb") },
+                )
                 val store = DataStoreLocalModelStore(ds, verifyFilesExistOnDisk = true, verifySha256OnLoad = false)
                 store.upsertInstalledModel(v1Model)
 
@@ -1192,7 +1198,10 @@ class LocalInferenceGatewayAndRepositoryTest {
 
             val dsScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
             try {
-                val ds = PreferenceDataStoreFactory.create(dsScope) { tempFolder.newFile("stage3.preferences_pb") }
+                val ds: DataStore<Preferences> = PreferenceDataStoreFactory.create(
+                    scope = dsScope,
+                    produceFile = { tempFolder.newFile("stage3.preferences_pb") },
+                )
                 val store = DataStoreLocalModelStore(ds, verifyFilesExistOnDisk = true, verifySha256OnLoad = false)
                 store.upsertInstalledModel(v2Model)
 
@@ -1249,7 +1258,10 @@ class LocalInferenceGatewayAndRepositoryTest {
 
             val dsScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
             try {
-                val ds = PreferenceDataStoreFactory.create(dsScope) { tempFolder.newFile("stage4.preferences_pb") }
+                val ds: DataStore<Preferences> = PreferenceDataStoreFactory.create(
+                    scope = dsScope,
+                    produceFile = { tempFolder.newFile("stage4.preferences_pb") },
+                )
                 val store = DataStoreLocalModelStore(ds, verifyFilesExistOnDisk = true, verifySha256OnLoad = false)
                 store.upsertInstalledModel(v1Model)
 
@@ -1310,7 +1322,10 @@ class LocalInferenceGatewayAndRepositoryTest {
 
             val dsScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
             try {
-                val ds = PreferenceDataStoreFactory.create(dsScope) { tempFolder.newFile("stage5.preferences_pb") }
+                val ds: DataStore<Preferences> = PreferenceDataStoreFactory.create(
+                    scope = dsScope,
+                    produceFile = { tempFolder.newFile("stage5.preferences_pb") },
+                )
                 // Production setting: verifySha256OnLoad = false; recovery MUST still run SHA-256 when .bak exists
                 val store = DataStoreLocalModelStore(ds, verifyFilesExistOnDisk = true, verifySha256OnLoad = false)
                 store.upsertInstalledModel(v1Model)
@@ -1348,7 +1363,10 @@ class LocalInferenceGatewayAndRepositoryTest {
 
             val dsScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
             try {
-                val ds = PreferenceDataStoreFactory.create(dsScope) { tempFolder.newFile("stage6.preferences_pb") }
+                val ds: DataStore<Preferences> = PreferenceDataStoreFactory.create(
+                    scope = dsScope,
+                    produceFile = { tempFolder.newFile("stage6.preferences_pb") },
+                )
                 val store = DataStoreLocalModelStore(ds, verifyFilesExistOnDisk = true, verifySha256OnLoad = false)
                 store.upsertInstalledModel(model)
 
