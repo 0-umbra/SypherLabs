@@ -1,106 +1,181 @@
-# Phase 15 — Moto E13 Acceptance Checklist & Product Readiness (`v0.5.0`)
+# Phase 16 — Moto E13 Physical-Device Acceptance Support & Guide (`v0.5.0`)
 
-> **Scope Boundary:** This document strictly separates **CI/Unit/Robolectric/x86_64 Emulator** verification from **Physical Moto E13 Device Acceptance**. Physical Moto E13 acceptance remains **`BLOCKED (Physical Device Required)`** until executed on real Moto E13 hardware.
-
----
-
-## 1. Post-Merge Baseline & APK Artifact Verification
-
-All baseline checks ran on `develop` merge commit `e2aa62951429c46a0733018db937c1c09928ee4a` (PR #15 merged `2027-01-02T10:17:06Z`):
-
-- **Post-Merge Backend CI (`53283515567`):** `success`
-  - `Sypher Cloud Gateway Tests & Security Checks` (`165011442974`): `success`
-  - `Sypher Cloud PostgreSQL Integration Tests` (`165011442669`): `success`
-- **Post-Merge Android CI (`53283515548`):** `success`
-  - `Build & Verify Debug APK` (`165011442991`): `success` (`suites=22 tests=205 failures=0 errors=0 skipped=0 lint_errors=0 lint_warnings=4`)
-  - `Android Emulator Instrumentation (litertlm-android x86_64)` (`165011442799`): `success` (`files=1 tests=3 failures=0 errors=0 skipped=0`)
-- **Debug APK Artifact (`sypher-labs-v0.5.0-debug-apk`):**
-  - GitHub Artifact ID: `18459982917` (zip digest `sha256:8e8901d128f560664b32cffd480830583814a8f8f73474bfd42a1c178df063d0`)
-  - APK File: `app-debug.apk` (`85,355,296` bytes)
-  - APK SHA-256: `74b11b87adfb9ab781a7c9270b2940100a0657f122b917de3a9aeb021f198b14`
-  - Verified Package Metadata (`aapt2` / `apksigner` in CI):
-    - Package ID: `labs.sypher.app`
-    - `versionName`: `0.5.0`
-    - `versionCode`: `5`
-    - `minSdk`: `26`, `targetSdk`: `35`
-    - `SYPHER_CLOUD_BASE_URL`: unset at build time (`""`; runtime override & BYOK supported)
-
-> **Note on Phase 15 PR Commit:** The minimal readiness fixes added on `arena/d85f4fef-sypherlabs` will produce an updated debug APK artifact on the PR's Android CI run; verify its matching `apk_sha256` from that CI run before sideloading if testing the Phase 15 PR build directly.
-
-### In-Place Update Compatibility (`adb install -r`) — DO NOT ASSUME COMPATIBILITY
-- **Signing Identity Facts:** CI debug builds are signed with the **ephemeral GitHub Actions runner debug keystore** (`~/.android/debug.keystore`) and do **not** synthesize or embed a release keystore. Additionally, certificate X.509 details could not be extracted locally because artifact blob redirects are outside the sandbox network allowlist.
-- **In-Place Update Rule:** Android permits `adb install -r` **only** when the target APK's signing certificate matches the existing installation's signing certificate AND `versionCode` is `>=` the installed build (`versionCode = 5`). Because ephemeral CI debug runners do not guarantee the same `~/.android/debug.keystore` across local laptops or separate CI runs, **in-place update without uninstalling is NOT guaranteed**.
-- **Pre-Install Verification Command (Operator Workstation):**
-  ```bash
-  # 1. Verify APK integrity and print its signer SHA-256 certificate
-  sha256sum app-debug.apk
-  apksigner verify --print-certs app-debug.apk
-
-  # 2. Check existing installation on Moto E13 (if installed) BEFORE touching data
-  adb shell dumpsys package labs.sypher.app | grep -E "versionCode|versionName|signatures|SigningDetails"
-  ```
-  - **Only** run `adb install -r app-debug.apk` if the signer certificate matches **and** installed `versionCode <= 5`.
-  - If certificates differ, Android will reject with `INSTALL_FAILED_UPDATE_INCOMPATIBLE` without touching existing data; **do not uninstall** if you need to preserve existing local models/Keystore data on that device (back up non-Keystore artifacts or test on a separate/clean profile instead).
+> **Acceptance Status:** **`BLOCKED (Physical Moto E13 Results Required)`** — CI, JVM, Robolectric, and x86_64 emulator checks pass on `develop @ f0754604acb1a3b95276a5895fd64994e69f7509`, but physical Moto E13 testing has **not** yet been completed on real hardware. Never lower hardware gates (`3584 MB` RAM minimum / Android Go `isLowRamDevice` block), delete user data/models/credentials, or treat emulator passes as physical-device sign-off.
 
 ---
 
-## 2. Moto E13 Physical-Device Acceptance Checklist
+## 1. Verified Baseline (`develop` & Post-Merge CI)
 
-**Target Device Profile:** Motorola Moto E13 (`Android 13 Go edition`, `arm64-v8a`, Mali GPU / Unisoc T606, 2 GB or 4 GB RAM variant).  
-**Non-Negotiable Safety Rules:**
-- **Never** delete existing user models or app data during acceptance testing.
-- **Never** lower hardware requirements (`MIN_LOCAL_DEVICE_RAM_MB = 3584L` or `ActivityManager.isLowRamDevice` block) to force an unsupported device to pass local inference.
-- **Never** silently replace or corrupt valid models, expose credentials/private user data in `adb logcat`, or require a release signing-key replacement.
+- **`develop` HEAD:** `f0754604acb1a3b95276a5895fd64994e69f7509` (Merge PR #16, `2027-01-02T10:54:42Z`)
+- **`main` HEAD:** `9ebd35f3e77b9a24a253dccfc4334fdd83dd84c9` (completely untouched)
+- **Post-Merge Backend CI (`53287419098`):** `success`
+  - `Sypher Cloud Gateway Tests & Security Checks` (`165023933483`): `success`
+  - `Sypher Cloud PostgreSQL Integration Tests` (`165023933884`): `success`
+- **Post-Merge Android CI (`53287419146`):** `success`
+  - `Build & Verify Debug APK` (`165023933792`, `5m44s`): `success` (`suites=22 tests=208 failures=0 errors=0 skipped=0 lint_errors=0 lint_warnings=4`)
+  - `Android Emulator Instrumentation (litertlm-android x86_64)` (`165023934059`, `7m23s`): `success` (`files=1 tests=3 failures=0 errors=0 skipped=0`)
 
-### Checklist
-
-1. **Install / Update & Data Preservation**
-   - [ ] Verify APK SHA-256 and signer fingerprint (`apksigner verify --print-certs`).
-   - [ ] **Fresh install** (`adb install app-debug.apk` on clean state) launches cleanly without crash.
-   - [ ] **In-place update** (only if existing install shares identical signing cert, `adb install -r`): verify existing preferences, BYOK profiles, Keystore credentials, agent blueprints, and valid `.litertlm` records remain intact (`WorkspaceDataMigrator` `v1..v6 -> v7`).
-2. **Startup, Navigation, Guest/Account Separation & Chat UI**
-   - [ ] Cold launch completes smoothly with zero ANR or crash (`logcat` clean of uncaught exceptions, secrets, API keys, or JWTs).
-   - [ ] Monochrome Light/Dark theme, bottom navigation (`Dashboard`, `Discover`, `Chat`, `Agents`, `Connections`), and `Settings` back navigation render without clipping or inaccessible controls.
-   - [ ] Guest Mode vs Signed-In account isolation: Guest chats display temporary-session notice; switching/signing out clears account caches cleanly; no Guest data persists into account history without explicit approval.
-3. **Hardware Compatibility & RAM/Storage Gating (Critical on Moto E13)**
-   - [ ] Open **Connections -> LiteRT-LM Runtime**: confirm genuine hardware telemetry (`ABI: arm64-v8a`, RAM total/free MB, free disk MB, OpenCL GPU status).
-   - [ ] On Android 13 Go (`isLowRamDevice == true`) or `< 3584 MB` RAM variant: confirm pill displays **`Unsupported Device`**, exact hardware blocker explanation appears alongside **`Sypher Cloud and BYOK connections remain available below`**, and **`Download`**, **`Import .litertlm`**, and **`AUTO`/`CPU`/`GPU`** accelerator chips are **disabled** (fail-closed, not lowered).
-   - [ ] Confirm **Chat** shows **`Local AI Unavailable on This Device`** with clear explanation and functional **`Open Connections`** / **`Sypher Cloud Setup`** actions.
-   - [ ] Confirm **BYOK** (e.g., OpenRouter Free / Gemini Free / Claude / Self-Hosted) and **Sypher Cloud** (when configured) remain selectable and operational on the same device.
-4. **Model Catalog, Download, Import, Integrity Verification & Recovery**
-   - [ ] *(On eligible `>= 4 GB` non-Go profile if applicable; otherwise verify blocked state on Moto E13 Go)*: catalog displays curated `Apache-2.0` bundles with sizes, context length, peak RAM, and license/source attribution.
-   - [ ] Corrupted/missing bundle test (never corrupting a valid user bundle; test with an isolated non-user fixture or pre-flight check): confirm `Corrupted / Missing` card in **Connections** with **`Remove Damaged Bundle`** and confirm **Chat** shows **`Open Connections`** (never a broken `"Retry Local Engine"` action).
-5. **CPU/GPU Fallback & Graceful Runtime Failure**
-   - [ ] *(If testing on an eligible `>= 4 GB` non-Go ARM64 device)*: verify `AUTO` falls back cleanly from OpenCL GPU to CPU without crashing if OpenCL fails, and runtime init failure surfaces **`Init Failed`** + functional **`Retry Local Engine`**.
-6. **Backgrounding, Foreground Return & Memory-Pressure Lifecycle**
-   - [ ] Background app (`Home`), switch to other apps, then return (`ON_RESUME`): verify **Connections** hardware RAM/disk telemetry updates (`refreshHardwareStatus()`).
-   - [ ] Dispatch memory trim (`adb shell am send-trim-memory labs.sypher.app RUNNING_CRITICAL` or OS memory pressure / `onLowMemory()`): verify app survives cleanly without crash and unloads any loaded local `Engine`.
-7. **Clear Explanations & Honest Free-AI Claims**
-   - [ ] Verify unconfigured Sypher Cloud (`SYPHER_CLOUD_BASE_URL` empty) honestly states no cloud URL is configured rather than faking AI responses.
-   - [ ] Verify `Free-Only Billing Guard` blocks Pollinations OAuth BYOP upfront when `FREE_ONLY` is active, and `Discover` accurately distinguishes `Free · $0.00`, `Free · Asserted`, `Pollen BYOP`, `Verified Catalog`, and `Unverified Custom Import`.
+### Verified Debug APK Artifact (`develop @ f0754604`)
+| Property | Verified Value |
+| --- | --- |
+| **Workflow Run** | `53287419146` (`Android CI` -> `Build & Verify Debug APK`) |
+| **Artifact Name / ID** | `sypher-labs-v0.5.0-debug-apk` (`18461202631`) |
+| **Artifact Zip Digest** | `sha256:9cc24714085bbfdbe67c925e8b4556e75da3d00d4fa34554ec56e03ea380787b` (`51,874,621` bytes) |
+| **Extracted APK File** | `app-debug.apk` (`85,355,296` bytes / ~`81.40 MiB`) |
+| **APK SHA-256** | `108f4b755ca2b0df400c7da7640f236c2a43677354c209cf211249ae3c43e887` |
+| **Package ID & Version** | `labs.sypher.app` · `versionName = "0.5.0"` · `versionCode = 5` (`minSdk = 26`, `targetSdk = 35`) |
+| **Build Defaults & Signing** | `SYPHER_CLOUD_BASE_URL` unset (`""`); signed with ephemeral GitHub Actions debug keystore (no release keystore synthesized) |
 
 ---
 
-## 3. Product Readiness Audit — Defects Found & Minimal Fixes (`Phase 15`)
+## 2. Safe APK Integrity & Signing Guidance
 
-| # | Defect & Evidence | Impact | Minimal Fix Applied |
-| --- | --- | --- | --- |
-| **1** | **Broken CTA on corrupted local bundles (`ChatModels.kt`, `SypherWorkspaceCoordinator.kt:329/506`, `ChatScreen.kt:558`)**: `corruptedModels` emitted `ChatUnavailableReason.LOCAL_INIT_FAILED`, causing `ChatScreen` to render `"Retry Local Engine"`, which called `warmupLocalModel()` -> always failed because `corruptedModels` are excluded from `installedModels`. | Users with a damaged/missing `.litertlm` file hit a dead-end `"Retry Local Engine"` button instead of being directed to remove/re-download in Connections. | Added `ChatUnavailableReason.LOCAL_CORRUPTED`, mapped `corruptedModels` to `LOCAL_CORRUPTED`, and rendered primary `"Open Connections"` action in `ChatScreen` (keeping `"Retry Local Engine"` strictly for runtime `LOCAL_INIT_FAILED`). |
-| **2** | **Missing `onLowMemory()` forwarding & stale foreground RAM/disk telemetry (`SypherApplication.kt`, `MainActivity.kt`, `LocalModelRepository.kt`, `DefaultLocalModelRepository.kt`)**: `SypherApplication` only overrode `onTrimMemory`, not `onLowMemory()`, and returning to foreground (`ON_RESUME`) did not re-sample `hardwareProfile()` or disk presence if no download mutated state. | On Android Go / low-RAM devices, `onLowMemory()` would skip native engine unloading, and freeing RAM/storage externally left stale telemetry until another emission occurred. | Forwarded `SypherApplication.onLowMemory()` to `TRIM_MEMORY_COMPLETE`; added `refreshHardwareStatus()` on `LocalModelRepository` -> `store.notifyDiskStateChanged()` invoked from `MainActivity.onResume()`. |
-| **3** | **Interactive local controls & raw technical label on unsupported devices (`ConnectionsScreen.kt:755, 825, 860`)**: `Import .litertlm` button and `AUTO`/`CPU`/`GPU` `FilterChip`s remained enabled on unsupported 2 GB / Android Go devices, `lowMemory` notice contained backticks (`` `lowMemory` ``), and blocker text didn't explicitly note Cloud/BYOK remained available right below. | Users on Moto E13 could open SAF file picker or toggle accelerator chips for a disabled runtime, or wonder if the entire app was unusable. | Disabled `Import .litertlm` and runtime backend `FilterChip`s when `!hw.isHardwareCapable`, clarified Cloud/BYOK remains available below the blocker, and replaced `` `lowMemory` `` with plain English. |
+### 2.1 On-Device Safety Rules (No PC or ADB)
+1. **Verify the exact APK checksum locally on the phone (recommended):**
+   - After unzipping `sypher-labs-v0.5.0-debug-apk.zip`, confirm `app-debug.apk` is **exactly `85,355,296` bytes** and its SHA-256 matches **`108f4b755ca2b0df400c7da7640f236c2a43677354c209cf211249ae3c43e887`** using an offline Android hash/file utility (never upload the APK to third-party websites).
+   - Note: Without a PC (`apksigner`) or an offline APK inspector app, Android does not display the raw X.509 signing certificate SHA-256 before installation — **Android's built-in Package Installer performs that cryptographic check automatically when you tap Install**.
+2. **Understand how Android Package Installer protects your existing data:**
+   - **No previous install:** Prompt reads *"Do you want to install this app?"* -> Safe **fresh install**.
+   - **Previous install with MATCHING signing certificate (`versionCode <= 5`):** Prompt reads *"Do you want to update this app?"* -> Safe **in-place update** preserving preferences, BYOK profiles, Keystore credentials, agent blueprints, and downloaded models (`WorkspaceDataMigrator` `v1..v6 -> v7`).
+   - **Previous install with DIFFERENT signing certificate:** CI debug APKs are signed by each GitHub Actions runner's ephemeral `~/.android/debug.keystore`, so they usually **do not** share a signer with a locally built APK or a different CI run's APK. Android refuses the update with *"App not installed as package conflicts with an existing package."*
+   - **Critical rule on conflict:** **Do NOT tap Uninstall** if you have saved BYOK connections, credentials, chat history, or `.litertlm` bundles on the device — uninstalling wipes app-private data and Android Keystore keys. Stop and keep the existing install intact, or test on a separate device/user profile.
+
+### 2.2 Optional Pre-Install Verification With PC + ADB (When Available)
+Run these **only** if a workstation with `adb`, `apksigner`, and `aapt2` is connected:
+```bash
+# 1. Verify ZIP/APK SHA-256 and signing certificate fingerprint locally
+sha256sum app-debug.apk
+apksigner verify --verbose --print-certs app-debug.apk
+aapt2 dump badging app-debug.apk | head -n 3
+
+# 2. If labs.sypher.app is already installed, inspect installed version and signer BEFORE installing
+adb shell dumpsys package labs.sypher.app | grep -E "versionCode|versionName|signatures|SigningDetails"
+
+# 3. In-place update ONLY if signer certificates match and installed versionCode <= 5:
+adb install -r app-debug.apk
+# Never run `adb uninstall` during acceptance testing if existing user data exists.
+```
 
 ---
 
-## 4. Phase 15 Acceptance Matrix (`PASS` / `FAIL` / `BLOCKED`)
+## 3. Phone-Only Checks vs. ADB-Required Checks
+
+| Verification Item | Phone-Only (No PC / No ADB) | Requires PC + ADB |
+| --- | --- | --- |
+| Exact APK SHA-256 check before install | Yes (via offline on-device hash app / Termux `sha256sum`) | Yes (`sha256sum app-debug.apk`) |
+| X.509 signing certificate SHA-256 inspection before install | Partial — Package Installer enforces match silently (refuses on mismatch) | Yes (`apksigner verify --print-certs` vs `dumpsys package`) |
+| Fresh install / conflict-safe refusal / in-place update prompt | Yes (Android Package Installer UI) | Yes (`adb install -r`) |
+| App package ID & version (`labs.sypher.app`, `0.5.0 (build 5)`) | Yes (**Settings -> Application**) | Yes (`aapt2` / `dumpsys package`) |
+| Startup, 5-tab navigation, Settings back button, Light/Dark theme | Yes (directly in Sypher Labs UI) | Optional (automated/recording) |
+| Moto E13 hardware gating (`Unsupported Device`, disabled `Import .litertlm` / `Download` / `AUTO`/`CPU`/`GPU` chips) | Yes (**Connections -> LiteRT-LM Runtime** + **Chat**) | Optional (`getprop ro.config.low_ram` for exact Go flag check) |
+| Guest/Cloud unconfigured honesty, `Free-Only Billing Guard`, BYOK separation | Yes (**Account** chip, **Connections**, **Settings**, **Chat**) | — |
+| Foreground return RAM/storage telemetry refresh | Yes (switch to Chrome/Settings, return to Sypher Labs -> **Connections**) | — |
+| Memory pressure handling | Partial — real multi-app switching survival on phone | Yes for deterministic `adb shell am send-trim-memory labs.sypher.app RUNNING_CRITICAL` / `COMPLETE` |
+| System `logcat` audit (zero crashes, zero leaked keys/tokens/chats) | **No** (not directly observable without ADB/root) | **Yes** (`adb logcat -d`) |
+| Post-update / post-restart data preservation | Yes (**Settings -> Application -> Saved Workspace Items**, theme, drafts, blueprints) | Yes (disk file verification under app sandbox via `run-as` debuggable check) |
+
+---
+
+## 4. Simple Android-Only Manual Test Procedure (Moto E13, No PC / No ADB)
+
+> **Target Device:** Motorola Moto E13 (Android 13 Go edition, `arm64-v8a`, 2 GB or 4 GB RAM).
+>
+> **Ground Rules:** Do **not** create external accounts, enter API keys or credentials, configure billing, send external AI requests, uninstall existing data on a package conflict, or change Android developer memory overrides.
+
+### Step 1: Download & Unzip on Phone
+1. Open Chrome (or your phone browser) and sign in to GitHub to access `0-umbra/SypherLabs` -> **Actions** -> workflow run **`53287419146`** (`develop` at `f0754604`).
+2. Tap artifact **`sypher-labs-v0.5.0-debug-apk`** to download `sypher-labs-v0.5.0-debug-apk.zip`.
+3. Open **Files by Google** -> **Downloads** -> tap `sypher-labs-v0.5.0-debug-apk.zip` -> **Extract**.
+4. Confirm extracted `app-debug.apk` is **`~85.36 MB` / `~81.40 MiB` (`85,355,296` bytes)**.
+5. *(Recommended if you have an offline checksum app)* Compute SHA-256 of `app-debug.apk` and confirm it equals `108f4b755ca2b0df400c7da7640f236c2a43677354c209cf211249ae3c43e887`.
+
+### Step 2: Safe Install or In-Place Update
+1. Tap `app-debug.apk` in **Files by Google** (grant *Install unknown apps* for Files if prompted).
+2. Observe Android's installer prompt:
+   - If it says **"Install"** (fresh install) or **"Update"** (matching signer): tap **Install / Update** and wait for completion.
+   - If it says **"App not installed as package conflicts with an existing package"**: **STOP — do NOT tap Uninstall** if you have saved models, keys, or chats you want to keep. Record **"BLOCKED / Signer Conflict"** in the Results Template.
+3. Tap **Open** once installation succeeds.
+
+### Step 3: Verify Startup, Identity & Navigation
+1. Confirm the app opens directly to **Dashboard** (`Sypher Labs`) without freezing or crashing.
+2. Tap the **gear icon** (top-right) to open **Settings**, scroll to **Application**, and verify:
+   - **Application:** `Sypher Labs`
+   - **Package ID:** `labs.sypher.app`
+   - **Version:** `0.5.0 (build 5)`
+   - Record **Saved Workspace Items** if testing an in-place update.
+3. Under **Settings -> Appearance**, toggle **Light** and **Dark** themes and verify all text stays legible in strict monochrome.
+4. Tap the top-left **back arrow** to leave Settings, then tap every bottom tab: **Dashboard**, **Discover**, **Chat**, **Agents**, **Connections**. Verify no clipped text or unreachable buttons.
+
+### Step 4: Verify Moto E13 Hardware Gating (Must Remain Fail-Closed)
+1. Open **Connections** and scroll to **On-Device Models (.litertlm)** -> **LiteRT-LM Runtime**.
+2. Record the monospace hardware readout (`ABI`, `RAM` total/free, `free` disk, CPU/OpenCL line).
+3. Verify **all** of the following on Moto E13 (Android 13 Go or `< 3584 MB` RAM):
+   - Status pill reads **`Unsupported Device`**.
+   - Blocker message clearly states why on-device inference is disabled **and** states: *"Sypher Cloud and BYOK connections remain available below."*
+   - **`Import .litertlm`** button (header right) is **greyed out / non-clickable**.
+   - **`AUTO`**, **`CPU`**, and **`GPU`** chips inside **LiteRT-LM Runtime** are **disabled**.
+   - **`Download`** buttons on `Qwen3 0.6B (INT4)`, `Qwen3 0.6B (INT8)`, and `Qwen 2.5 1.5B Instruct` are **disabled**.
+4. Tap the **Chat** tab and verify the empty state displays **`Local AI Unavailable on This Device`** with working **`Open Connections`** and **`Sypher Cloud Setup`** buttons. Confirm tapping **`Open Connections`** jumps cleanly to **Connections**.
+
+### Step 5: Verify Guest / Cloud / Free-Only Guard Honesty
+1. Tap the top-right **`Guest`** chip (or **Sypher Cloud Setup** on Chat).
+2. Confirm the dialog shows **Guest** and **`Gateway Not Configured`** (since `SYPHER_CLOUD_BASE_URL` is unset in CI builds) rather than pretending an AI cloud backend is connected. Tap **Close**.
+3. Open **Settings -> Workspace** and confirm **`Free-Only Billing Guard`** is **ON** by default.
+4. Go back to **Connections**, scroll to **Free & OAuth Presets**, and tap **`Pollinations OAuth`**:
+   - Confirm it opens the connection dialog with an inline error notice (`"Free-Only Billing Guard is active. Pollinations BYOP can spend paid Pollen and is excluded from FREE_ONLY mode."`) and does **not** launch a browser OAuth flow while Free-Only Guard is active. Tap **Cancel**.
+5. Still on **Connections** (while local inference remains disabled above), verify **Cloud & BYOK connection UI availability without entering credentials or sending requests**:
+   - Confirm **`Add Endpoint`** (and **`Add Connection`** + **`Quick-Start Templates`**: `Anthropic Claude`, `Google Gemini`, `OpenAI-Compatible`, `Self-Hosted Loopback`, `Custom Base URL` when no saved endpoints exist, or **`Add`** when saved endpoints exist) and **`Free & OAuth Presets`** (`OpenRouter Free`, `Groq Free`, `Gemini Free`) remain enabled and accessible.
+   - Tap **`OpenRouter Free`** (or **`Add Endpoint`**) to verify the **`New Provider Connection`** form opens cleanly with `Billing Policy` defaulting to **`Free Only`**, then tap **`Cancel`** without creating an account, entering any key/credential, configuring billing, or sending any test/chat request.
+
+### Step 6: Verify Backgrounding, Real Memory Pressure & Data Preservation
+1. Note the `MB free` RAM value in **Connections -> LiteRT-LM Runtime**.
+2. Press the Android **Home** button, open two or three normal apps (e.g., Chrome, Settings, YouTube), then return to **Sypher Labs** via Recents.
+3. Verify **Sypher Labs** resumes cleanly without crashing and refreshes the **Connections -> LiteRT-LM Runtime** RAM/storage readout.
+4. Force-close Sypher Labs from Recents (swipe away — do **not** clear app storage), reopen it, and confirm your **Theme**, **Settings toggles**, **Free-Only Billing Guard**, and any **saved BYOK connection drafts or Agent blueprints** are still intact.
+
+---
+
+## 5. Phase 16 Readiness & Acceptance Matrix
 
 | Check Area | Verification Layer | Status | Notes |
 | --- | --- | --- | --- |
-| Backend unit, security, PostgreSQL (`001`–`004`), `FREE_ONLY` guard | Backend CI (`53283515567`) | **PASS** | Ran on `e2aa62951429c46a0733018db937c1c09928ee4a`; mocked upstream providers + Postgres 16 container. |
-| Android unit, Robolectric UI, native JVM `LiteRT-LM` smoke, Lint, Debug APK build (`v0.5.0` / `5`) | Android CI (`53283515548`, `165011442991`) | **PASS** | `suites=22 tests=205 failures=0 lint_errors=0`; APK SHA-256 `74b11b87adfb9ab781a7c9270b2940100a0657f122b917de3a9aeb021f198b14`. |
-| Native `LiteRT-LM` Android instrumentation (`Engine` + streaming + mid-stream cancel) | Android Emulator (`x86_64` API 35, `165011442799`) | **PASS** | 3 instrumentation tests passed on x86_64 emulator; **not** a substitute for ARM64 physical hardware. |
-| Phase 15 minimal fixes (`LOCAL_CORRUPTED` recovery, unsupported Go/2 GB UI gating, foreground hardware refresh) | Android CI (`arena/d85f4fef-sypherlabs` PR) | **Pending PR CI** | Unit & Robolectric tests added; await PR CI verification on latest commit. |
-| Moto E13 physical-device install / in-place update (`labs.sypher.app`) | Physical Moto E13 (`arm64-v8a`, Android 13 Go) | **BLOCKED** | Requires physical Moto E13 hardware + ADB signer cert check before `adb install -r`. |
-| Moto E13 startup, navigation, guest/account separation, memory trim / `onLowMemory` lifecycle | Physical Moto E13 | **BLOCKED** | Physical device not attached in cloud CI sandbox. |
-| Moto E13 RAM/Android Go hardware gating + BYOK/Cloud fallback UX | Physical Moto E13 | **BLOCKED** | Logic verified in Robolectric (`isLowRamDevice = true`, `2048 MB`); real device OS flags require Moto E13 test. |
-| Physical-device `.litertlm` download, SAF import, OpenCL GPU->CPU fallback | Physical `arm64-v8a` device (`>= 4 GB` non-Go) | **BLOCKED** | Blocked on Moto E13 Go by design (`< 3584 MB` / `isLowRamDevice`); OpenCL fallback requires real Mali/Adreno ARM64 device. |
-| Live Sypher Cloud E2E (`OPENROUTER_API_KEY`, Render/Neon) & release keystore signing | External infra / keys | **BLOCKED** | Out of scope for Phase 15 debug readiness; no paid accounts or release keystore in repo. |
+| Backend unit, security, Postgres `001`–`004`, `FREE_ONLY` guard | Backend CI (`53287419098`) | **PASS** | Ran on `f0754604acb1a3b95276a5895fd64994e69f7509`; mocked upstream providers & Postgres 16 container. |
+| Android unit, Robolectric UI, native JVM `LiteRT-LM` smoke, Lint, Debug APK (`v0.5.0` / `5`) | Android CI (`53287419146`, `165023933792`) | **PASS** | `suites=22 tests=208 failures=0 lint_errors=0`; APK SHA-256 `108f4b755ca2b0df400c7da7640f236c2a43677354c209cf211249ae3c43e887`. |
+| Native `LiteRT-LM` Android instrumentation (`Engine`, streaming, mid-stream cancel) | Android Emulator (`x86_64` API 35, `165023934059`) | **PASS** | `files=1 tests=3 failures=0` on x86_64 emulator; **not** a substitute for ARM64 physical hardware. |
+| Moto E13 fresh install / in-place update data preservation | Physical Moto E13 (`arm64-v8a`, Android 13 Go) | **BLOCKED** | Awaiting real-device execution (Phone-Only Steps 1–2 or ADB pre-check). |
+| Moto E13 startup, navigation, Light/Dark theme, `0.5.0 (build 5)` identity | Physical Moto E13 | **BLOCKED** | Awaiting real-device results (Phone-Only Step 3). |
+| Moto E13 hardware gating (`Unsupported Device`, `< 3584 MB` / Go block) | Physical Moto E13 | **BLOCKED** | Logic verified in Robolectric (`isLowRamDevice = true`, `2048 MB`); real-device Go telemetry awaiting Moto E13 results (Phone-Only Step 4). |
+| Moto E13 Guest/Cloud honesty, `Free-Only Billing Guard`, Chat fallback actions | Physical Moto E13 | **BLOCKED** | Awaiting real-device results (Phone-Only Step 5). |
+| Moto E13 background/foreground RAM refresh & app-switching memory survival | Physical Moto E13 | **BLOCKED** | Awaiting real-device results (Phone-Only Step 6). |
+| Synthetic `send-trim-memory` injection & `adb logcat` secret/crash audit | PC + ADB connected to Moto E13 | **BLOCKED** | Requires PC + ADB; cannot be completed on phone alone. |
+| On-device `.litertlm` download, SAF import & OpenCL GPU->CPU fallback | Physical `arm64-v8a` device (`>= 4 GB` non-Go) | **BLOCKED** | Blocked on Moto E13 Go by design (`isLowRamDevice` / `< 3584 MB`); requires eligible non-Go ARM64 device. |
+| Live Sypher Cloud E2E (`OPENROUTER_API_KEY`, Render/Neon) & release keystore signing | External infra / keys | **BLOCKED** | Out of scope; no paid accounts, deployments, or release keystore in repo. |
+
+---
+
+## 6. Moto E13 Acceptance Results Template
+
+Copy and fill out the template below once physical Moto E13 testing is performed:
+
+```markdown
+### Moto E13 Physical-Device Test Results
+- **Tester / Date (UTC):**
+- **Device Model / Android Version / RAM Variant:** Motorola Moto E13 / Android 13 (Go edition) / [2 GB | 4 GB]
+- **Artifact / Commit Tested:** `sypher-labs-v0.5.0-debug-apk` (`develop @ f0754604acb1a3b95276a5895fd64994e69f7509`)
+- **Verified APK SHA-256 on Device/Host:** `108f4b755ca2b0df400c7da7640f236c2a43677354c209cf211249ae3c43e887` [Match / Mismatch]
+- **Install Path:** [Fresh Install | In-Place Update | Conflict Refused (Data Kept) | PC+ADB]
+- **Pre-Existing Data Present Before Test?:** [None | Existing BYOK/Blueprints/Models — describe]
+
+| Category | Checks | Result (`PASS` / `FAIL` / `BLOCKED`) | Observed Details / Screenshots / Exact Text |
+| --- | --- | --- | --- |
+| **Startup** | Cold launch without crash/ANR; Settings -> Application shows `labs.sypher.app`, `0.5.0 (build 5)` | | |
+| **Navigation** | All 5 tabs (`Dashboard`, `Discover`, `Chat`, `Agents`, `Connections`), Settings back arrow, Light/Dark theme readability, no clipped buttons | | |
+| **Hardware Gating** | Connections -> `LiteRT-LM Runtime` readout (`ABI`, RAM total/free, disk); `Unsupported Device` pill; `Import .litertlm`, `Download`, `AUTO`/`CPU`/`GPU` chips disabled; Cloud/BYOK notice visible | | |
+| **Chat** | Chat shows honest unavailable panel (`Local AI Unavailable on This Device` / `Open Connections` / `Sypher Cloud Setup`); Guest chip shows `Gateway Not Configured`; `Free-Only Billing Guard` blocks Pollinations OAuth; **Connections** still exposes Cloud/BYOK options (`Add Endpoint` / `Quick-Start Templates` / `Free & OAuth Presets`, opening and cancelling `OpenRouter Free` with `Free Only` default without entering credentials or sending requests) | | |
+| **Memory Handling** | Home -> open heavy apps -> return to Sypher Labs updates RAM/storage readout; multi-app switching survives without crash; *(if ADB used)* `send-trim-memory` + `logcat` clean | | |
+| **Data Preservation** | Swipe-close & reopen (or in-place update) preserves theme, settings toggles, agent blueprints, BYOK drafts, and any existing files/models | | |
+
+- **ADB Used?:** [No (Phone-Only) | Yes — attach `ro.config.low_ram` and `logcat` summary with secrets redacted]
+- **Defects / Follow-Ups Found:**
+- **Overall Physical Moto E13 Verdict:** `BLOCKED` / `PASS` / `FAIL`
+```
