@@ -12,82 +12,481 @@ const MIGRATION_002_PATH = path.resolve(__dirname, '../../migrations/002_guest_a
 const MIGRATION_003_PATH = path.resolve(__dirname, '../../migrations/003_token_reservations_postgres.sql');
 const MIGRATION_004_PATH = path.resolve(__dirname, '../../migrations/004_free_routing_and_cooldowns_postgres.sql');
 
-function isPrivateOrInternalPostgresHost(hostname) {
-  const host = hostname.toLowerCase();
-  if (host === '127.0.0.1' || host === 'localhost' || host === '::1') return true;
-  if (!host.includes('.')) return true; // single-label internal Docker/Render hostnames (e.g. dpg-xxxx-a, postgres)
-  if (host.endsWith('.internal') || host.endsWith('.local')) return true;
-  if (net.isIPv4(host)) {
-    const [a, b] = host.split('.').map((part) => Number.parseInt(part, 10));
-    if (a === 10 || a === 127 || (a === 192 && b === 168) || (a === 172 && b >= 16 && b <= 31)) {
-      return true;
+const VALID_PG_SSL_MODES = new Set(['auto', 'disable', 'require', 'verify-full', 'no-verify']);
+const VALID_URL_SSL_MODES = new Set([
+  'disable',
+  'allow',
+  'prefer',
+  'require',
+  'verify-ca',
+  'verify-full',
+  'no-verify',
+]);
+const VALID_URL_SSL_VALUES = new Set(['true', '1', 'false', '0', 'no-verify']);
+const VALID_USE_LIBPQ_COMPAT_VALUES = new Set(['true', 'false']);
+const VALID_SSL_NEGOTIATION_VALUES = new Set(['postgres', 'direct']);
+const STRIPPED_SSL_QUERY_KEYS = new Set([
+  'ssl',
+  'sslmode',
+  'sslcert',
+  'sslkey',
+  'sslrootcert',
+  'uselibpqcompat',
+]);
+const WEAKENING_URL_SSL_MODES = new Set(['disable', 'allow', 'prefer', 'no-verify']);
+const WEAKENING_URL_SSL_VALUES = new Set(['0', 'false', 'no-verify']);
+const STRICT_URL_SSL_MODES = new Set(['require', 'verify-full', 'verify-ca']);
+const STRICT_URL_SSL_VALUES = new Set(['true', '1']);
+
+function collectDatabaseUrlSecrets(databaseUrl) {
+  if (typeof databaseUrl !== 'string' || !databaseUrl.trim()) return [];
+  const secrets = [databaseUrl.trim()];
+  try {
+    const parsed = new URL(databaseUrl.trim());
+    if (parsed.password) {
+      secrets.push(parsed.password, decodeURIComponent(parsed.password));
     }
+  } catch {
+    // Ignore malformed URL during secret collection
+  }
+  return [...new Set(secrets)].filter((item) => typeof item === 'string' && item.length >= 6);
+}
+
+function normalizeHost(rawHost) {
+  return String(rawHost ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, '')
+    .replace(/\.$/, '');
+}
+
+function isLoopbackIp(ip) {
+  if (!ip) return false;
+  if (ip === '::1') return true;
+  if (ip.startsWith('::ffff:')) {
+    return isLoopbackIp(ip.slice('::ffff:'.length));
+  }
+  if (net.isIPv4(ip)) {
+    const [a] = ip.split('.').map((part) => Number.parseInt(part, 10));
+    return a === 127;
   }
   return false;
 }
 
-export function resolvePgSslOption(databaseUrl, sslMode = 'auto') {
-  const mode = (sslMode || 'auto').trim().toLowerCase();
-  if (mode === 'disable') return false;
-  if (mode === 'no-verify') return { rejectUnauthorized: false };
-  if (mode === 'require' || mode === 'verify-full') return { rejectUnauthorized: true };
+function isPrivateIp(ip) {
+  if (!ip) return false;
+  if (isLoopbackIp(ip)) return true;
+  if (ip.startsWith('::ffff:')) {
+    return isPrivateIp(ip.slice('::ffff:'.length));
+  }
+  if (net.isIPv4(ip)) {
+    const [a, b] = ip.split('.').map((part) => Number.parseInt(part, 10));
+    return (
+      a === 0 ||
+      a === 10 ||
+      a === 127 ||
+      (a === 169 && b === 254) ||
+      (a === 192 && b === 168) ||
+      (a === 172 && b >= 16 && b <= 31)
+    );
+  }
+  if (net.isIPv6(ip)) {
+    const first = Number.parseInt(ip.split(':')[0] || '0', 16);
+    return (first & 0xfe00) === 0xfc00 || (first & 0xffc0) === 0xfe80;
+  }
+  return false;
+}
 
-  let parsed = null;
-  try {
-    parsed = new URL(databaseUrl);
-  } catch {
-    return undefined;
-  }
-  const urlSslMode = parsed.searchParams.get('sslmode')?.toLowerCase() ?? '';
-  if (urlSslMode === 'disable') return false;
-  if (urlSslMode === 'no-verify' || urlSslMode === 'allow') return { rejectUnauthorized: false };
-  if (urlSslMode === 'require' || urlSslMode === 'verify-full' || urlSslMode === 'verify-ca') {
-    return { rejectUnauthorized: true };
-  }
-  const host = parsed.hostname.toLowerCase();
-  if (host === '127.0.0.1' || host === 'localhost' || host === '::1') {
+function isLoopbackHostOrSocket(effectiveHost, isUnixSocket, hostaddr = '') {
+  if (hostaddr && !isLoopbackIp(normalizeHost(hostaddr))) {
     return false;
   }
-  if (!isPrivateOrInternalPostgresHost(host)) {
+  if (isUnixSocket) return true;
+  const host = normalizeHost(effectiveHost);
+  if (!host) return true; // pg defaults empty host (e.g. postgresql:///db) to localhost
+  if (host === 'localhost' || host.endsWith('.localhost')) return true;
+  return isLoopbackIp(host);
+}
+
+function isPrivateOrInternalPostgresHost(effectiveHost, isUnixSocket = false, hostaddr = '') {
+  if (hostaddr && !isPrivateIp(normalizeHost(hostaddr))) {
+    return false;
+  }
+  if (isLoopbackHostOrSocket(effectiveHost, isUnixSocket, hostaddr)) return true;
+  const host = normalizeHost(effectiveHost);
+  if (!host.includes('.') && !net.isIP(host)) return true; // single-label internal Docker/Render hostnames (e.g. dpg-xxxx-a, postgres)
+  if (host.endsWith('.internal') || host.endsWith('.local')) return true;
+  if (net.isIP(host)) return isPrivateIp(host);
+  return false;
+}
+
+export function normalizePgSslMode(sslMode = 'auto') {
+  if (sslMode === undefined || sslMode === null || String(sslMode).trim() === '') {
+    return 'auto';
+  }
+  const mode = String(sslMode).trim().toLowerCase();
+  if (!VALID_PG_SSL_MODES.has(mode)) {
+    throw new Error(
+      `Invalid SYPHER_PG_SSL_MODE '${mode}'. Expected one of: auto, disable, require, verify-full, no-verify.`,
+    );
+  }
+  return mode;
+}
+
+function inspectPgConnectionString(databaseUrl) {
+  if (typeof databaseUrl !== 'string' || !databaseUrl.trim()) {
+    throw new Error('PostgreSQL DATABASE_URL must be a non-empty string.');
+  }
+  const trimmed = databaseUrl.trim();
+  if (trimmed.startsWith('/')) {
+    const [socketPath] = trimmed.split(' ');
+    return {
+      isUnixSocket: true,
+      isLoopback: true,
+      isPrivateOrInternal: true,
+      effectiveHost: socketPath,
+      hostaddr: '',
+      sslParams: {},
+      parsed: null,
+      sanitizedUrl: trimmed,
+    };
+  }
+
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error('Invalid PostgreSQL DATABASE_URL.');
+  }
+
+  if (
+    parsed.protocol !== 'postgres:' &&
+    parsed.protocol !== 'postgresql:' &&
+    parsed.protocol !== 'socket:'
+  ) {
+    throw new Error(`Unsupported PostgreSQL connection protocol '${parsed.protocol}'.`);
+  }
+
+  const sslParams = {};
+  const seenHosts = [];
+  const seenHostAddrs = [];
+
+  for (const [rawKey, rawVal] of parsed.searchParams.entries()) {
+    const keyLower = rawKey.toLowerCase();
+    const valTrimmed = rawVal.trim();
+    const valLower = valTrimmed.toLowerCase();
+
+    if (keyLower === 'sslcert' || keyLower === 'sslkey' || keyLower === 'sslrootcert') {
+      throw new Error(
+        `Unsupported PostgreSQL URL parameter '${keyLower}'; filesystem certificate paths in DATABASE_URL are not permitted.`,
+      );
+    }
+
+    if (STRIPPED_SSL_QUERY_KEYS.has(keyLower) || keyLower === 'sslnegotiation') {
+      if (Object.hasOwn(sslParams, keyLower) && sslParams[keyLower] !== valLower) {
+        throw new Error(
+          `Conflicting duplicate '${keyLower}' parameters in PostgreSQL DATABASE_URL.`,
+        );
+      }
+      if (keyLower === 'ssl' && !VALID_URL_SSL_VALUES.has(valLower)) {
+        throw new Error(`Unsupported PostgreSQL URL parameter ssl='${valLower}'.`);
+      }
+      if (keyLower === 'sslmode' && !VALID_URL_SSL_MODES.has(valLower)) {
+        throw new Error(`Unsupported PostgreSQL URL parameter sslmode='${valLower}'.`);
+      }
+      if (keyLower === 'uselibpqcompat' && !VALID_USE_LIBPQ_COMPAT_VALUES.has(valLower)) {
+        throw new Error(`Unsupported PostgreSQL URL parameter uselibpqcompat='${valLower}'.`);
+      }
+      if (keyLower === 'sslnegotiation' && !VALID_SSL_NEGOTIATION_VALUES.has(valLower)) {
+        throw new Error(`Unsupported PostgreSQL URL parameter sslnegotiation='${valLower}'.`);
+      }
+      sslParams[keyLower] = valLower;
+    } else if (keyLower === 'host') {
+      seenHosts.push(valTrimmed);
+    } else if (keyLower === 'hostaddr') {
+      seenHostAddrs.push(valTrimmed);
+    }
+  }
+
+  if (new Set(seenHosts).size > 1) {
+    throw new Error("Conflicting duplicate 'host' parameters in PostgreSQL DATABASE_URL.");
+  }
+  if (new Set(seenHostAddrs).size > 1) {
+    throw new Error("Conflicting duplicate 'hostaddr' parameters in PostgreSQL DATABASE_URL.");
+  }
+
+  const queryHost = seenHosts[seenHosts.length - 1] ?? '';
+  const hostaddr = seenHostAddrs[seenHostAddrs.length - 1] ?? '';
+  if (hostaddr && !net.isIP(normalizeHost(hostaddr))) {
+    throw new Error("Invalid PostgreSQL URL parameter 'hostaddr'.");
+  }
+
+  const authorityHost = parsed.hostname.replace(/^\[|\]$/g, '');
+  let decodedAuthorityHost = authorityHost;
+  try {
+    decodedAuthorityHost = decodeURIComponent(authorityHost);
+  } catch {
+    throw new Error('Invalid PostgreSQL DATABASE_URL hostname encoding.');
+  }
+
+  if (
+    decodedAuthorityHost &&
+    queryHost &&
+    normalizeHost(decodedAuthorityHost) !== normalizeHost(queryHost)
+  ) {
+    throw new Error("Conflicting authority host and 'host' query parameter in PostgreSQL DATABASE_URL.");
+  }
+
+  const effectiveHost =
+    parsed.protocol === 'socket:' ? decodeURI(parsed.pathname) : queryHost || decodedAuthorityHost;
+
+  if (parsed.protocol !== 'socket:' && !effectiveHost && !parsed.pathname.slice(1)) {
+    throw new Error('Invalid PostgreSQL DATABASE_URL: missing host or database target.');
+  }
+
+  const isUnixSocket = parsed.protocol === 'socket:' || effectiveHost.startsWith('/');
+  const isLoopback = isLoopbackHostOrSocket(effectiveHost, isUnixSocket, hostaddr);
+  const isPrivateOrInternal = isPrivateOrInternalPostgresHost(effectiveHost, isUnixSocket, hostaddr);
+
+  const sanitized = new URL(parsed.toString());
+  for (const key of [...sanitized.searchParams.keys()]) {
+    if (STRIPPED_SSL_QUERY_KEYS.has(key.toLowerCase())) {
+      sanitized.searchParams.delete(key);
+    }
+  }
+
+  return {
+    isUnixSocket,
+    isLoopback,
+    isPrivateOrInternal,
+    effectiveHost,
+    hostaddr,
+    sslParams,
+    parsed,
+    sanitizedUrl: sanitized.toString(),
+  };
+}
+
+function resolvePgSslOptionFromInfo(info, sslMode = 'auto') {
+  const mode = normalizePgSslMode(sslMode);
+  const { sslParams, isLoopback, isPrivateOrInternal } = info;
+
+  if (mode === 'disable') {
+    if (sslParams.sslnegotiation === 'direct') {
+      throw new Error(
+        "PostgreSQL URL parameter 'sslnegotiation=direct' conflicts with SYPHER_PG_SSL_MODE=disable.",
+      );
+    }
+    return false;
+  }
+  if (mode === 'no-verify') {
+    return { rejectUnauthorized: false };
+  }
+  if (mode === 'require' || mode === 'verify-full') {
+    return { rejectUnauthorized: true };
+  }
+
+  // mode === 'auto'
+  const urlSslMode = sslParams.sslmode ?? '';
+  const urlSsl = sslParams.ssl ?? '';
+  const useLibpqCompat = sslParams.uselibpqcompat === 'true';
+
+  const hasWeakeningParam =
+    WEAKENING_URL_SSL_MODES.has(urlSslMode) ||
+    WEAKENING_URL_SSL_VALUES.has(urlSsl) ||
+    useLibpqCompat;
+
+  const hasStrictTlsParam =
+    !useLibpqCompat &&
+    (STRICT_URL_SSL_MODES.has(urlSslMode) || STRICT_URL_SSL_VALUES.has(urlSsl));
+
+  if (!isPrivateOrInternal) {
+    if (hasWeakeningParam) {
+      throw new Error(
+        "External PostgreSQL connection string cannot disable or weaken TLS verification in 'auto' mode.",
+      );
+    }
+    return { rejectUnauthorized: true };
+  }
+
+  if (isLoopback) {
+    if (hasStrictTlsParam) return { rejectUnauthorized: true };
+    if (
+      urlSslMode === 'no-verify' ||
+      urlSsl === 'no-verify' ||
+      (useLibpqCompat && (urlSslMode === 'require' || urlSslMode === 'prefer'))
+    ) {
+      return { rejectUnauthorized: false };
+    }
+    if (
+      urlSslMode === 'disable' ||
+      urlSslMode === 'allow' ||
+      urlSslMode === 'prefer' ||
+      urlSsl === '0' ||
+      urlSsl === 'false'
+    ) {
+      if (sslParams.sslnegotiation === 'direct') {
+        throw new Error(
+          "PostgreSQL URL parameter 'sslnegotiation=direct' conflicts with disabled TLS.",
+        );
+      }
+      return false;
+    }
+    if (sslParams.sslnegotiation === 'direct') {
+      return { rejectUnauthorized: true };
+    }
+    return false;
+  }
+
+  // Private / internal non-loopback host (e.g., dpg-internal, postgres.internal, RFC1918)
+  if (hasStrictTlsParam) return { rejectUnauthorized: true };
+  if (urlSslMode === 'disable' || urlSsl === '0' || urlSsl === 'false') {
+    if (sslParams.sslnegotiation === 'direct') {
+      throw new Error(
+        "PostgreSQL URL parameter 'sslnegotiation=direct' conflicts with disabled TLS.",
+      );
+    }
+    return false;
+  }
+  if (
+    urlSslMode === 'no-verify' ||
+    urlSslMode === 'allow' ||
+    urlSsl === 'no-verify' ||
+    (useLibpqCompat && (urlSslMode === 'require' || urlSslMode === 'prefer'))
+  ) {
+    return { rejectUnauthorized: false };
+  }
+  if (sslParams.sslnegotiation === 'direct') {
     return { rejectUnauthorized: true };
   }
   return undefined;
 }
 
+export function resolvePgSslOption(databaseUrl, sslMode = 'auto') {
+  const info = inspectPgConnectionString(databaseUrl);
+  return resolvePgSslOptionFromInfo(info, sslMode);
+}
+
+export function buildPgPoolConfig(
+  databaseUrl,
+  { sslMode = 'auto', statementTimeoutMs = 30_000 } = {},
+) {
+  const info = inspectPgConnectionString(databaseUrl);
+  const ssl = resolvePgSslOptionFromInfo(info, sslMode);
+  let connectionString = info.sanitizedUrl;
+
+  if (ssl === false && info.parsed && info.sslParams.sslnegotiation) {
+    const cleaned = new URL(connectionString);
+    for (const key of [...cleaned.searchParams.keys()]) {
+      if (key.toLowerCase() === 'sslnegotiation') {
+        cleaned.searchParams.delete(key);
+      }
+    }
+    connectionString = cleaned.toString();
+  }
+
+  return {
+    connectionString,
+    max: 10,
+    idleTimeoutMillis: 30_000,
+    connectionTimeoutMillis: 10_000,
+    statement_timeout: statementTimeoutMs,
+    ...(ssl !== undefined ? { ssl } : {}),
+  };
+}
+
+export function assertEffectiveClientSsl(client, expectedSsl) {
+  const paramSsl = client?.connectionParameters?.ssl;
+  const clientSsl = client?.ssl;
+  const connSsl = client?.connection?.ssl;
+
+  if (expectedSsl === undefined) return;
+
+  if (expectedSsl === false) {
+    if (paramSsl !== false || clientSsl !== false || connSsl !== false) {
+      throw new Error('PostgreSQL client effective SSL configuration unexpectedly enabled TLS.');
+    }
+    return;
+  }
+
+  if (expectedSsl && typeof expectedSsl === 'object' && expectedSsl.rejectUnauthorized === true) {
+    const isVerifiedSslObj = (val) =>
+      Boolean(
+        val &&
+          typeof val === 'object' &&
+          val.rejectUnauthorized === true &&
+          val.checkServerIdentity === undefined,
+      );
+
+    if (!isVerifiedSslObj(paramSsl) || !isVerifiedSslObj(clientSsl) || !isVerifiedSslObj(connSsl)) {
+      throw new Error(
+        'PostgreSQL client effective SSL configuration lost certificate verification.',
+      );
+    }
+    return;
+  }
+
+  if (expectedSsl && typeof expectedSsl === 'object' && expectedSsl.rejectUnauthorized === false) {
+    if (!paramSsl || typeof paramSsl !== 'object' || paramSsl.rejectUnauthorized !== false) {
+      throw new Error('PostgreSQL client effective SSL configuration mismatch.');
+    }
+  }
+}
+
 export class PostgresStore {
-  constructor(databaseUrl, { sslMode = 'auto', statementTimeoutMs = 30_000 } = {}) {
+  constructor(
+    databaseUrl,
+    { sslMode = 'auto', statementTimeoutMs = 30_000, createPool = null } = {},
+  ) {
     this.databaseUrl = databaseUrl;
     this.sslMode = sslMode;
     this.statementTimeoutMs = statementTimeoutMs;
+    this.createPool = createPool;
     this.pool = null;
   }
 
   async ensurePool() {
     if (this.pool) return this.pool;
-    let pg;
-    try {
-      pg = await import('pg');
-    } catch {
-      throw new Error(
-        'PostgreSQL DATABASE_URL is configured, but the "pg" package is not installed. Run "npm install" inside backend/.',
-      );
+    const poolConfig = buildPgPoolConfig(this.databaseUrl, {
+      sslMode: this.sslMode,
+      statementTimeoutMs: this.statementTimeoutMs,
+    });
+    const expectedSsl = Object.hasOwn(poolConfig, 'ssl') ? poolConfig.ssl : undefined;
+
+    if (typeof this.createPool === 'function') {
+      this.pool = await this.createPool(poolConfig, { assertEffectiveClientSsl });
+    } else {
+      let pg;
+      try {
+        pg = await import('pg');
+      } catch {
+        throw new Error(
+          'PostgreSQL DATABASE_URL is configured, but the "pg" package is not installed. Run "npm install" inside backend/.',
+        );
+      }
+      const pgModule = pg.default ?? pg;
+      const { Pool, Client: BaseClient } = pgModule;
+      class VerifiedSslClient extends BaseClient {
+        constructor(clientConfig) {
+          super(clientConfig);
+          assertEffectiveClientSsl(this, expectedSsl);
+        }
+      }
+      this.pool = new Pool({
+        ...poolConfig,
+        Client: VerifiedSslClient,
+      });
     }
-    const { Pool } = pg.default ?? pg;
-    const ssl = resolvePgSslOption(this.databaseUrl, this.sslMode);
-    this.pool = new Pool({
-      connectionString: this.databaseUrl,
-      max: 10,
-      idleTimeoutMillis: 30_000,
-      connectionTimeoutMillis: 10_000,
-      statement_timeout: this.statementTimeoutMs,
-      ...(ssl !== undefined ? { ssl } : {}),
-    });
-    this.pool.on('error', (err) => {
-      console.error(
-        '[sypher-cloud] PostgreSQL pool idle client error:',
-        err?.code || sanitizeMessage(err?.message ?? 'unknown', []),
-      );
-    });
+
+    const dbSecrets = collectDatabaseUrlSecrets(this.databaseUrl);
+    if (typeof this.pool?.on === 'function') {
+      this.pool.on('error', (err) => {
+        console.error(
+          '[sypher-cloud] PostgreSQL pool idle client error:',
+          err?.code || sanitizeMessage(err?.message ?? 'unknown', dbSecrets),
+        );
+      });
+    }
     return this.pool;
   }
 

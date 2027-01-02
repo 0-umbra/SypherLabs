@@ -1,14 +1,36 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import net from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
+import tls from 'node:tls';
 import { fileURLToPath } from 'node:url';
 import { loadConfig } from '../src/config.mjs';
-import { resolvePgSslOption } from '../src/db/postgresStore.mjs';
+import {
+  PostgresStore,
+  assertEffectiveClientSsl,
+  buildPgPoolConfig,
+  resolvePgSslOption,
+} from '../src/db/postgresStore.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const RENDER_YAML_PATH = path.resolve(__dirname, '../render.yaml');
 const ENV_EXAMPLE_PATH = path.resolve(__dirname, '../.env.example');
+
+let realPgModule = null;
+try {
+  const imported = await import('pg');
+  realPgModule = imported.default ?? imported;
+} catch {
+  realPgModule = null;
+}
+
+const REQUIRE_REAL_PG = process.env.SYPHER_REQUIRE_REAL_PG === '1';
+if (REQUIRE_REAL_PG && !realPgModule) {
+  throw new Error('SYPHER_REQUIRE_REAL_PG=1 is set, but the "pg" package could not be imported.');
+}
 
 function parseRenderEnvEntries(yamlText) {
   const entries = new Map();
@@ -35,16 +57,93 @@ function parseRenderEnvEntries(yamlText) {
   return entries;
 }
 
+function generateSelfSignedCertPair() {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sypher-pg-tls-'));
+  const keyPath = path.join(tmpDir, 'server.key');
+  const certPath = path.join(tmpDir, 'server.crt');
+  try {
+    execFileSync(
+      'openssl',
+      [
+        'req',
+        '-x509',
+        '-newkey',
+        'rsa:2048',
+        '-nodes',
+        '-keyout',
+        keyPath,
+        '-out',
+        certPath,
+        '-days',
+        '1',
+        '-subj',
+        '/CN=127.0.0.1',
+        '-addext',
+        'subjectAltName=IP:127.0.0.1,DNS:localhost',
+      ],
+      { stdio: 'ignore' },
+    );
+    return {
+      key: fs.readFileSync(keyPath),
+      cert: fs.readFileSync(certPath),
+    };
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+async function startFakePgTlsServer({ key, cert }) {
+  const observed = {
+    sslRequestCount: 0,
+    cleartextStartupCount: 0,
+    tlsErrorCodes: [],
+  };
+  const server = net.createServer((socket) => {
+    socket.once('data', (chunk) => {
+      // PostgreSQL SSLRequest packet: Int32(8), Int32(80877103) = 0x04d2162f
+      const isSslRequest =
+        chunk.length === 8 && chunk.readInt32BE(0) === 8 && chunk.readInt32BE(4) === 80877103;
+      if (!isSslRequest) {
+        observed.cleartextStartupCount += 1;
+        socket.end();
+        return;
+      }
+      observed.sslRequestCount += 1;
+      socket.write('S', () => {
+        const tlsSocket = new tls.TLSSocket(socket, {
+          isServer: true,
+          key,
+          cert,
+        });
+        tlsSocket.on('error', (err) => {
+          observed.tlsErrorCodes.push(err?.code || err?.message || 'tls_error');
+        });
+        tlsSocket.on('data', () => {
+          tlsSocket.end();
+        });
+      });
+    });
+    socket.on('error', () => {});
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address();
+  return {
+    port: addr.port,
+    observed,
+    async close() {
+      await new Promise((resolve) => server.close(resolve));
+    },
+  };
+}
+
 test('Phase 13A: backend/render.yaml is Neon-compatible, avoids expiring Render Postgres, and enforces FREE_ONLY defaults', () => {
   const yaml = fs.readFileSync(RENDER_YAML_PATH, 'utf8');
   const envEntries = parseRenderEnvEntries(yaml);
 
-  // Must NOT provision Render Free 30-day Postgres
   assert.equal(/^\s*databases:\s*$/m.test(yaml), false, 'render.yaml must not provision Render databases');
   assert.equal(yaml.includes('sypher-cloud-db'), false, 'render.yaml must not bind sypher-cloud-db');
   assert.equal(yaml.includes('fromDatabase:'), false, 'render.yaml must not use fromDatabase');
 
-  // Neon external DATABASE_URL + strict TLS + proxy + secrets
   assert.deepEqual(envEntries.get('DATABASE_URL'), { sync: 'false' });
   assert.deepEqual(envEntries.get('SYPHER_PG_SSL_MODE'), { value: 'require' });
   assert.deepEqual(envEntries.get('SYPHER_DATABASE_STATEMENT_TIMEOUT_MS'), { value: '30000' });
@@ -55,7 +154,6 @@ test('Phase 13A: backend/render.yaml is Neon-compatible, avoids expiring Render 
   assert.deepEqual(envEntries.get('SYPHER_ABUSE_HMAC_SECRET'), { generateValue: 'true' });
   assert.deepEqual(envEntries.get('SYPHER_BILLING_MODE'), { value: 'FREE_ONLY' });
 
-  // Unverified providers remain disabled by default and paid providers are omitted
   assert.deepEqual(envEntries.get('SYPHER_GROQ_FREE_PLAN_CONFIRMED'), { value: 'false' });
   assert.deepEqual(envEntries.get('SYPHER_GEMINI_BILLING_DISABLED_CONFIRMED'), { value: 'false' });
   assert.deepEqual(envEntries.get('SYPHER_CLOUDFLARE_FREE_PLAN_CONFIRMED'), { value: 'false' });
@@ -63,7 +161,6 @@ test('Phase 13A: backend/render.yaml is Neon-compatible, avoids expiring Render 
   assert.equal(envEntries.has('OPENAI_API_KEY'), false);
   assert.equal(envEntries.has('ANTHROPIC_API_KEY'), false);
 
-  // Build & runtime lifecycle commands
   assert.match(yaml, /buildCommand:\s*npm install --omit=dev --ignore-scripts && node -e "import\('pg'\)/);
   assert.match(yaml, /preDeployCommand:\s*node src\/migrate\.mjs/);
   assert.match(yaml, /startCommand:\s*node src\/index\.mjs/);
@@ -94,14 +191,11 @@ test('Phase 13A: Render + Neon production config cannot silently enable paid or 
   assert.deepEqual(resolvePgSslOption(neonDirectUrl, 'auto'), { rejectUnauthorized: true });
   assert.deepEqual(resolvePgSslOption(neonDirectNoQuery, 'auto'), { rejectUnauthorized: true });
 
-  // Production fails closed without >=32 char secret
   assert.throws(
     () => loadConfig({ NODE_ENV: 'production', DATABASE_URL: neonDirectUrl }),
     /SYPHER_ACCESS_TOKEN_SECRET is required in production/,
   );
 
-  // Even if paid keys and unconfirmed free keys exist alongside Render Blueprint defaults,
-  // FREE_ONLY disables all of them cleanly.
   const cfg = loadConfig({
     NODE_ENV: 'production',
     DATABASE_URL: neonDirectUrl,
@@ -138,3 +232,324 @@ test('Phase 13A: Render + Neon production config cannot silently enable paid or 
     ['anthropic', 'cloudflare', 'gemini', 'groq', 'openai'],
   );
 });
+
+test('Phase 13B: PostgresStore controlled Pool seam preserves credentials/params, strips SSL overrides, enforces require/verify-full, preserves local dev, and fails safely on invalid/weak external SSL', async () => {
+  const capturePoolConfig = async (databaseUrl, sslMode) => {
+    let captured = null;
+    const store = new PostgresStore(databaseUrl, {
+      sslMode,
+      statementTimeoutMs: 25_000,
+      createPool: async (poolConfig) => {
+        captured = poolConfig;
+        return { end: async () => {} };
+      },
+    });
+    await store.ensurePool();
+    await store.close();
+    return captured;
+  };
+
+  // 1. Neon URL with ?sslmode=require + special encoded password + legitimate Neon/PG params
+  const neonRich =
+    'postgresql://neondb_owner:p%40ss%2Bw%2Fw%3Ad%231@ep-cool-forest-123456.us-east-2.aws.neon.tech:5432/neondb?sslmode=require&options=endpoint%3Dep-cool-forest-123456&channel_binding=require&application_name=Sypher%20Cloud';
+  for (const mode of ['auto', 'require', 'verify-full']) {
+    const cfg = await capturePoolConfig(neonRich, mode);
+    assert.deepEqual(cfg.ssl, { rejectUnauthorized: true });
+    assert.equal(cfg.statement_timeout, 25_000);
+    const parsedOut = new URL(cfg.connectionString);
+    assert.equal(parsedOut.searchParams.has('sslmode'), false);
+    assert.equal(parsedOut.username, 'neondb_owner');
+    assert.equal(parsedOut.password, 'p@ss+w/w:d#1'.replace(/@/g, '%40').replace(/\+/g, '%2B').replace(/\//g, '%2F').replace(/:/g, '%3A').replace(/#/g, '%23'));
+    assert.equal(parsedOut.hostname, 'ep-cool-forest-123456.us-east-2.aws.neon.tech');
+    assert.equal(parsedOut.pathname, '/neondb');
+    assert.equal(parsedOut.searchParams.get('options'), 'endpoint=ep-cool-forest-123456');
+    assert.equal(parsedOut.searchParams.get('channel_binding'), 'require');
+    assert.equal(parsedOut.searchParams.get('application_name'), 'Sypher Cloud');
+  }
+
+  // 2. Neon URL without sslmode
+  const neonBare =
+    'postgresql://neondb_owner:secret_pw@ep-cool-forest-123456.us-east-2.aws.neon.tech/neondb';
+  for (const mode of ['auto', 'require', 'verify-full']) {
+    const cfg = await capturePoolConfig(neonBare, mode);
+    assert.deepEqual(cfg.ssl, { rejectUnauthorized: true });
+  }
+
+  // 3. Conflicting SSL URL parameters cannot override explicit require or verify-full
+  const conflictingSuffixes = [
+    '?sslmode=disable',
+    '?sslmode=no-verify',
+    '?sslmode=allow',
+    '?sslmode=prefer',
+    '?ssl=0',
+    '?ssl=false',
+    '?ssl=no-verify',
+    '?sslmode=require&uselibpqcompat=true',
+    '?SSLMODE=DISABLE&USELIBPQCOMPAT=true',
+  ];
+  for (const suffix of conflictingSuffixes) {
+    for (const mode of ['require', 'verify-full']) {
+      const cfg = await capturePoolConfig(`${neonBare}${suffix}`, mode);
+      assert.deepEqual(cfg.ssl, { rejectUnauthorized: true }, `${mode} + ${suffix}`);
+      const parsedOut = new URL(cfg.connectionString);
+      for (const k of parsedOut.searchParams.keys()) {
+        assert.equal(
+          ['ssl', 'sslmode', 'uselibpqcompat'].includes(k.toLowerCase()),
+          false,
+          `Expected stripped SSL query param ${k}`,
+        );
+      }
+    }
+  }
+
+  // 4. Local development configuration remains intentional
+  for (const localUrl of [
+    'postgresql://user:pass@localhost:5432/sypher_cloud',
+    'postgresql://user:pass@127.0.0.1:5432/sypher_cloud',
+    'postgresql://user:pass@[::1]:5432/sypher_cloud',
+    'postgresql:///sypher_cloud?host=/var/run/postgresql',
+    'socket:/var/run/postgresql/?db=sypher_cloud',
+    '/var/run/postgresql sypher_cloud',
+  ]) {
+    const autoCfg = await capturePoolConfig(localUrl, 'auto');
+    assert.equal(autoCfg.ssl, false, `local auto should disable TLS: ${localUrl}`);
+    const reqCfg = await capturePoolConfig(localUrl, 'require');
+    assert.deepEqual(reqCfg.ssl, { rejectUnauthorized: true }, `local require should enforce TLS: ${localUrl}`);
+  }
+
+  // 5. Invalid or unsupported SSL configs fail safely without leaking passwords
+  const sensitivePw = 'SuperSecretPgPassword987!';
+  const badCases = [
+    [`postgresql://u:${sensitivePw}@ep-cool.aws.neon.tech/neondb`, 'invalid-mode'],
+    [`postgresql://u:${sensitivePw}@ep-cool.aws.neon.tech/neondb`, 'prefer'],
+    [`postgresql://u:${sensitivePw}@ep-cool.aws.neon.tech/neondb?sslmode=bogus`, 'require'],
+    [`postgresql://u:${sensitivePw}@ep-cool.aws.neon.tech/neondb?ssl=maybe`, 'require'],
+    [`postgresql://u:${sensitivePw}@ep-cool.aws.neon.tech/neondb?uselibpqcompat=maybe`, 'require'],
+    [`postgresql://u:${sensitivePw}@ep-cool.aws.neon.tech/neondb?sslnegotiation=fast`, 'require'],
+    [`postgresql://u:${sensitivePw}@ep-cool.aws.neon.tech/neondb?sslrootcert=/etc/passwd`, 'require'],
+    [`postgresql://u:${sensitivePw}@ep-cool.aws.neon.tech/neondb?sslmode=require&sslmode=disable`, 'require'],
+    [`postgresql://u:${sensitivePw}@ep-cool.aws.neon.tech/neondb?sslnegotiation=direct`, 'disable'],
+    // External host in auto mode cannot disable or weaken TLS verification
+    [`postgresql://u:${sensitivePw}@ep-cool.aws.neon.tech/neondb?sslmode=disable`, 'auto'],
+    [`postgresql://u:${sensitivePw}@ep-cool.aws.neon.tech/neondb?sslmode=no-verify`, 'auto'],
+    [`postgresql://u:${sensitivePw}@ep-cool.aws.neon.tech/neondb?sslmode=allow`, 'auto'],
+    [`postgresql://u:${sensitivePw}@ep-cool.aws.neon.tech/neondb?sslmode=prefer`, 'auto'],
+    [`postgresql://u:${sensitivePw}@ep-cool.aws.neon.tech/neondb?ssl=0`, 'auto'],
+    [`postgresql://u:${sensitivePw}@ep-cool.aws.neon.tech/neondb?ssl=no-verify`, 'auto'],
+    [`postgresql://u:${sensitivePw}@ep-cool.aws.neon.tech/neondb?sslmode=require&uselibpqcompat=true`, 'auto'],
+    // Host-confusion tricks rejected
+    [`postgresql://u:${sensitivePw}@127.0.0.1:5432/db?host=ep-evil.neon.tech&sslmode=no-verify`, 'auto'],
+    [`postgresql://u:${sensitivePw}@127.0.0.1:5432/db?hostaddr=198.51.100.10&sslmode=no-verify`, 'auto'],
+    ['http://ep-cool.aws.neon.tech/neondb', 'require'],
+    ['not-a-valid-postgres-url', 'require'],
+    ['', 'require'],
+  ];
+
+  for (const [badUrl, badMode] of badCases) {
+    let caught = null;
+    try {
+      await capturePoolConfig(badUrl, badMode);
+    } catch (err) {
+      caught = err;
+    }
+    assert.ok(caught instanceof Error, `Expected failure for (${badUrl}, ${badMode})`);
+    assert.equal(caught.message.includes(sensitivePw), false, 'Error leaked database password');
+  }
+
+  // 6. Client effective SSL verification guard catches any future pg weakening
+  assert.throws(
+    () =>
+      assertEffectiveClientSsl(
+        {
+          connectionParameters: { ssl: {} },
+          ssl: {},
+          connection: { ssl: {} },
+        },
+        { rejectUnauthorized: true },
+      ),
+    /lost certificate verification/,
+  );
+  assert.throws(
+    () =>
+      assertEffectiveClientSsl(
+        {
+          connectionParameters: { ssl: { rejectUnauthorized: false } },
+          ssl: { rejectUnauthorized: false },
+          connection: { ssl: { rejectUnauthorized: false } },
+        },
+        { rejectUnauthorized: true },
+      ),
+    /lost certificate verification/,
+  );
+  assert.throws(
+    () =>
+      assertEffectiveClientSsl(
+        {
+          connectionParameters: { ssl: { rejectUnauthorized: true, checkServerIdentity: () => {} } },
+          ssl: { rejectUnauthorized: true, checkServerIdentity: () => {} },
+          connection: { ssl: { rejectUnauthorized: true, checkServerIdentity: () => {} } },
+        },
+        { rejectUnauthorized: true },
+      ),
+    /lost certificate verification/,
+  );
+});
+
+if (realPgModule || REQUIRE_REAL_PG) {
+  test('Phase 13B (real pg.Pool + pg.Client): effective Client/Connection SSL preserves rejectUnauthorized:true and rejects PGSSLMODE or connectionString downgrades', async () => {
+    const prevPgSslMode = process.env.PGSSLMODE;
+    process.env.PGSSLMODE = 'no-verify';
+
+    const warnings = [];
+    const onWarning = (w) => warnings.push(String(w?.message ?? w));
+    process.on('warning', onWarning);
+
+    try {
+      const testUrls = [
+        {
+          label: 'Neon with ?sslmode=require + ?options + ?channel_binding',
+          url: 'postgresql://neondb_owner:p%40ss%2Bw%2Fw%3Ad%231@ep-cool-forest-123456.us-east-2.aws.neon.tech:5432/neondb?sslmode=require&options=endpoint%3Dep-cool&channel_binding=require&application_name=Sypher%20Cloud',
+          modes: ['auto', 'require', 'verify-full'],
+        },
+        {
+          label: 'Neon without sslmode',
+          url: 'postgresql://neondb_owner:p%40ss%2Bw%2Fw%3Ad%231@ep-cool-forest-123456.us-east-2.aws.neon.tech/neondb',
+          modes: ['auto', 'require', 'verify-full'],
+        },
+        {
+          label: 'Neon with conflicting ?sslmode=require&uselibpqcompat=true',
+          url: 'postgresql://neondb_owner:p%40ss%2Bw%2Fw%3Ad%231@ep-cool-forest-123456.us-east-2.aws.neon.tech/neondb?sslmode=require&uselibpqcompat=true',
+          modes: ['require', 'verify-full'],
+        },
+        {
+          label: 'Neon with conflicting ?sslmode=no-verify',
+          url: 'postgresql://neondb_owner:p%40ss%2Bw%2Fw%3Ad%231@ep-cool-forest-123456.us-east-2.aws.neon.tech/neondb?sslmode=no-verify',
+          modes: ['require', 'verify-full'],
+        },
+        {
+          label: 'Neon with conflicting ?sslmode=disable&ssl=0',
+          url: 'postgresql://neondb_owner:p%40ss%2Bw%2Fw%3Ad%231@ep-cool-forest-123456.us-east-2.aws.neon.tech/neondb?sslmode=disable&ssl=0',
+          modes: ['require', 'verify-full'],
+        },
+      ];
+
+      for (const tc of testUrls) {
+        for (const mode of tc.modes) {
+          const store = new PostgresStore(tc.url, { sslMode: mode });
+          const pool = await store.ensurePool();
+          try {
+            const client = new pool.Client(pool.options);
+            assert.deepEqual(
+              client.connectionParameters.ssl,
+              { rejectUnauthorized: true },
+              `${tc.label} (${mode}) connectionParameters.ssl`,
+            );
+            assert.deepEqual(
+              client.ssl,
+              { rejectUnauthorized: true },
+              `${tc.label} (${mode}) client.ssl`,
+            );
+            assert.deepEqual(
+              client.connection.ssl,
+              { rejectUnauthorized: true },
+              `${tc.label} (${mode}) client.connection.ssl`,
+            );
+            assert.equal(client.password, 'p@ss+w/w:d#1');
+            assert.equal(client.user, 'neondb_owner');
+            assert.equal(client.host, 'ep-cool-forest-123456.us-east-2.aws.neon.tech');
+            assert.equal(client.database, 'neondb');
+            assert.equal(client.connectionParameters.statement_timeout, 30_000);
+          } finally {
+            await store.close();
+          }
+        }
+      }
+
+      // Local dev IPv4 / IPv6 / Unix socket via real pg.Pool
+      for (const localUrl of [
+        'postgresql://user:pass@127.0.0.1:5432/sypher_cloud',
+        'postgresql://user:pass@[::1]:5432/sypher_cloud',
+        'postgresql:///sypher_cloud?host=/var/run/postgresql',
+      ]) {
+        const localStore = new PostgresStore(localUrl, { sslMode: 'auto' });
+        const pool = await localStore.ensurePool();
+        try {
+          const client = new pool.Client(pool.options);
+          assert.equal(client.connectionParameters.ssl, false);
+          assert.equal(client.ssl, false);
+          assert.equal(client.connection.ssl, false);
+        } finally {
+          await localStore.close();
+        }
+      }
+
+      assert.equal(
+        warnings.some((msg) => msg.includes('SECURITY WARNING: The SSL modes')),
+        false,
+        `Unexpected pg-connection-string deprecation warning: ${warnings.join('; ')}`,
+      );
+    } finally {
+      process.off('warning', onWarning);
+      if (prevPgSslMode === undefined) {
+        delete process.env.PGSSLMODE;
+      } else {
+        process.env.PGSSLMODE = prevPgSslMode;
+      }
+    }
+  });
+
+  test('Phase 13B (wire-level TLS verification): real pg.Pool rejects untrusted certificates even with conflicting SSL URL parameters', async () => {
+    const certPair = generateSelfSignedCertPair();
+    const fakePg = await startFakePgTlsServer(certPair);
+
+    try {
+      // Even with ?sslmode=disable, ?sslmode=no-verify, or ?sslmode=require&uselibpqcompat=true,
+      // explicit require / verify-full connects over TLS and rejects the untrusted self-signed cert.
+      for (const [mode, suffix] of [
+        ['require', '?sslmode=disable'],
+        ['require', '?sslmode=no-verify'],
+        ['require', '?sslmode=require&uselibpqcompat=true'],
+        ['verify-full', '?sslmode=require&uselibpqcompat=true'],
+        ['verify-full', '?ssl=0'],
+        ['require', ''],
+      ]) {
+        const store = new PostgresStore(
+          `postgresql://sypher:testpw@127.0.0.1:${fakePg.port}/sypher_test${suffix}`,
+          { sslMode: mode },
+        );
+        try {
+          const pool = await store.ensurePool();
+          await assert.rejects(
+            () => pool.query('SELECT 1'),
+            (err) =>
+              err instanceof Error &&
+              /self[- ]signed certificate|DEPTH_ZERO_SELF_SIGNED_CERT|SELF_SIGNED_CERT_IN_CHAIN/i.test(
+                `${err.code ?? ''} ${err.message}`,
+              ),
+            `Expected TLS cert verification rejection for ${mode} ${suffix}`,
+          );
+        } finally {
+          await store.close();
+        }
+      }
+
+      assert.equal(fakePg.observed.sslRequestCount, 6);
+      assert.equal(fakePg.observed.cleartextStartupCount, 0);
+
+      // Local dev auto mode without sslmode intentionally connects without TLS
+      const localAutoStore = new PostgresStore(
+        `postgresql://sypher:testpw@127.0.0.1:${fakePg.port}/sypher_test`,
+        { sslMode: 'auto' },
+      );
+      try {
+        const pool = await localAutoStore.ensurePool();
+        await assert.rejects(() => pool.query('SELECT 1'), /Connection terminated/);
+      } finally {
+        await localAutoStore.close();
+      }
+      assert.equal(fakePg.observed.cleartextStartupCount, 1);
+    } finally {
+      await fakePg.close();
+    }
+  });
+}

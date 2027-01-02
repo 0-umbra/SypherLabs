@@ -88,9 +88,10 @@ Run these checks locally or in CI **before** connecting Render, Neon, or provide
    - Never expose the Render backend port directly bypassing Render's TLS proxy.
 
 ### 2.3 TLS Requirements
-- **Backend -> Neon TLS**:
-  - `backend/render.yaml` pins `SYPHER_PG_SSL_MODE=require`, which makes `resolvePgSslOption()` return `{ rejectUnauthorized: true }` unconditionally — verifying Neon's TLS certificate against Alpine/Node system root CAs (`ISRG Root X1` / Let's Encrypt).
-  - Keep `?sslmode=require` on Neon's `DATABASE_URL` as defense-in-depth. Never set `SYPHER_PG_SSL_MODE=disable` or `no-verify` in production.
+- **Backend -> Neon TLS (`pg.Pool` Effective TLS Enforcement)**:
+  - `backend/render.yaml` pins `SYPHER_PG_SSL_MODE=require`, enforcing verified TLS (`{ rejectUnauthorized: true }`, full CA + hostname verification) unconditionally.
+  - **Connection-string override protection**: `pg` (`pg-connection-string`) merges parsed `connectionString` SSL fields over explicit `Pool` `ssl` options inside `ConnectionParameters`, which can otherwise drop or weaken `rejectUnauthorized` when URL query parameters like `?sslmode=require`, `?uselibpqcompat=true`, `?sslmode=no-verify`, or `?ssl=0` are present. `PostgresStore` strips SSL-overriding URL query parameters inside `buildPgPoolConfig()`, rejects unsupported/conflicting SSL parameters on external hosts in `auto` mode, and verifies every instantiated `pg.Client` (`VerifiedSslClient` -> `assertEffectiveClientSsl`) before connecting.
+  - Keep `?sslmode=require` on Neon's `DATABASE_URL` as defense-in-depth, and keep `SYPHER_PG_SSL_MODE=auto` only for local `localhost`/loopback/Unix-socket PostgreSQL development (never set `disable` or `no-verify` in production).
 - **Client / Android -> Render TLS**:
   - Render terminates public `https://` TLS automatically on `*.onrender.com` (and custom domains).
   - With `NODE_ENV=production`, the gateway emits `Strict-Transport-Security: max-age=31536000; includeSubDomains`, `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'`, `Cross-Origin-Resource-Policy: same-site`, `X-Frame-Options: DENY`, and default-deny CORS (`SYPHER_CORS_ALLOWED_ORIGINS=""`).
