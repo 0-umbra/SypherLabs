@@ -43,6 +43,7 @@ data class DashboardUiData(
     val cloudModelCount: Int = 0,
     val cloudCatalogState: CloudCatalogState = CloudCatalogState.Unconfigured,
     val localModelCount: Int = 0,
+    val runnableLocalModelCount: Int = 0,
     val localAvailability: LocalModelAvailability = LocalModelAvailability.NotInstalled,
     val localEngineStatus: LocalEngineStatus = LocalEngineStatus(),
 )
@@ -161,10 +162,19 @@ class DashboardViewModel(
             engineStatus = local.engineStatus,
             corruptedModels = local.corrupted,
         )
+        val runnableLocalCount = local.installed.count { model ->
+            local.hardware.evaluateRuntimeEligibility(
+                modelDisplayName = model.displayName,
+                estimatedRamMb = model.estimatedRamMb,
+                recommendedMinDeviceRamMb = model.recommendedMinDeviceRamMb,
+                minAvailableRamMb = model.minAvailableRamMb,
+                requestedBackend = local.backend,
+            ).isEligible
+        }
 
         val activeLocalConn = verified.firstOrNull { it.id == prefs.activeConnectionId && it.kind == ProviderKind.LOCAL_INFERENCE }
         val activeModelLabel = when {
-            activeLocalConn != null && local.installed.isNotEmpty() ->
+            activeLocalConn != null && runnableLocalCount > 0 ->
                 (local.installed.firstOrNull { it.id == prefs.activeModelId } ?: local.installed.first()).displayName
             prefs.activeConnectionId == ModelDescriptor.SYPHER_CLOUD_CONNECTION_ID && cloudModels.isNotEmpty() ->
                 (cloudModels.firstOrNull { it.id == prefs.activeModelId } ?: cloudModels.first()).id
@@ -175,7 +185,7 @@ class DashboardViewModel(
                     ?: verified.firstOrNull()
                 (activeConn?.discoveredModels?.firstOrNull { it.id == prefs.activeModelId }
                     ?: activeConn?.discoveredModels?.firstOrNull())?.id
-                    ?: local.installed.firstOrNull()?.displayName
+                    ?: if (runnableLocalCount > 0) local.installed.firstOrNull()?.displayName else null
             }
         }
 
@@ -187,7 +197,7 @@ class DashboardViewModel(
                 verified.isNotEmpty() || endpoint.isConfigured -> "0"
                 else -> "Pending"
             },
-            gatewayStatusLabel = if (cloudModels.isNotEmpty() || verified.isNotEmpty() || local.installed.isNotEmpty()) "Active" else "Idle",
+            gatewayStatusLabel = if (cloudModels.isNotEmpty() || verified.isNotEmpty() || runnableLocalCount > 0) "Active" else "Idle",
             savedAgentBlueprints = blueprints.size,
         )
         AsyncState.Ready(
@@ -202,6 +212,7 @@ class DashboardViewModel(
                 cloudModelCount = cloudModels.size,
                 cloudCatalogState = cloudCatalog,
                 localModelCount = local.installed.size,
+                runnableLocalModelCount = runnableLocalCount,
                 localAvailability = localAvailability,
                 localEngineStatus = local.engineStatus,
             ),

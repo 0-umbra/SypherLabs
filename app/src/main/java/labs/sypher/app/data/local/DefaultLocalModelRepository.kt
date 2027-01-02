@@ -308,12 +308,21 @@ class DefaultLocalModelRepository(
 
     override fun startDownload(spec: CuratedLocalModelSpec) {
         val hardware = hardwareProfile()
-        val requiredStorageBytes = spec.sizeBytes + LocalModelDownloader.DISK_SAFETY_MARGIN_BYTES
+        val partFile = File(modelsDir, "${spec.filename}.part")
+        val existingValidPartBytes = if (partFile.isFile &&
+            partFile.length() in LocalModelIntegrity.LITERTLM_HEADER_PREAMBLE_BYTES.toLong()..spec.sizeBytes &&
+            LocalModelIntegrity.hasValidLiteRtLmHeader(partFile)
+        ) {
+            partFile.length()
+        } else {
+            0L
+        }
+        val requiredStorageBytes = (spec.sizeBytes - existingValidPartBytes).coerceAtLeast(0L) +
+            LocalModelDownloader.DISK_SAFETY_MARGIN_BYTES
         val eligibility = hardware.evaluateDownloadEligibility(
-            modelDisplayName = spec.displayName,
-            estimatedRamMb = spec.estimatedRamMb,
-            recommendedMinDeviceRamMb = spec.recommendedMinDeviceRamMb,
+            spec = spec,
             requiredStorageBytes = requiredStorageBytes,
+            allowLoopbackHttpForTesting = downloader.allowsLoopbackHttp,
         )
         if (!eligibility.isEligible) {
             transfersFlow.update { current ->
@@ -322,11 +331,11 @@ class DefaultLocalModelRepository(
                         modelId = spec.id,
                         displayName = spec.displayName,
                         status = LocalDownloadStatus.FAILED,
-                        bytesDownloaded = 0L,
+                        bytesDownloaded = existingValidPartBytes,
                         totalBytes = spec.sizeBytes,
                         errorMessage = eligibility.primaryReason
-                            ?: "Device hardware does not meet requirements for ${spec.displayName}.",
-                        canResume = false,
+                            ?: "Download requirements are not met for ${spec.displayName}.",
+                        canResume = existingValidPartBytes > 0L,
                     )
                     )
             }
@@ -639,12 +648,12 @@ class DefaultLocalModelRepository(
         val eligibility = hardware.evaluateImportEligibility(
             modelDisplayName = resolvedNameCandidate,
             reportedSizeBytes = reportedSize,
-            recommendedMinDeviceRamMb = LocalInstalledModel.DEFAULT_MIN_DEVICE_RAM_MB,
+            filename = sanitizedBase,
         )
         if (!eligibility.isEligible) {
             return@withContext Result.failure(
                 IllegalStateException(
-                    eligibility.primaryReason ?: "Device hardware does not support importing local LiteRT-LM models.",
+                    eligibility.primaryReason ?: "Storage or format requirements are not met for importing local LiteRT-LM models.",
                 ),
             )
         }
@@ -892,6 +901,21 @@ class DefaultLocalModelRepository(
             IllegalStateException("No verified local .litertlm model is available to initialize."),
         )
         val backend = store.runtimeBackend.first()
+        val runtimeEligibility = hardwareProfile().evaluateRuntimeEligibility(
+            modelDisplayName = target.displayName,
+            estimatedRamMb = target.estimatedRamMb,
+            recommendedMinDeviceRamMb = target.recommendedMinDeviceRamMb,
+            minAvailableRamMb = target.minAvailableRamMb,
+            requestedBackend = backend,
+        )
+        if (!runtimeEligibility.isEligible) {
+            return@withContext Result.failure(
+                UnsupportedLocalRuntimeException(
+                    runtimeEligibility.primaryReason
+                        ?: "${target.displayName} cannot run on this device's hardware.",
+                ),
+            )
+        }
         inferenceEngine.preloadModel(target, backend)
     }
 

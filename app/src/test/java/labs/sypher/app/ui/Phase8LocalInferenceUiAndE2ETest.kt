@@ -27,7 +27,9 @@ import labs.sypher.app.data.gateway.InMemoryEncryptedCredentialStore
 import labs.sypher.app.data.gateway.KeyMaterialProvider
 import labs.sypher.app.data.gateway.Phase2ProviderGatewayRegistry
 import labs.sypher.app.data.local.LocalModelIntegrity
+import labs.sypher.app.data.repository.FoundationAgentRepository
 import labs.sypher.app.data.repository.FoundationConnectionRepository
+import labs.sypher.app.data.repository.InMemoryAgentBlueprintStore
 import labs.sypher.app.data.repository.InMemoryChatHistoryStore
 import labs.sypher.app.data.repository.InMemoryConnectionProfileStore
 import labs.sypher.app.data.repository.LiveModelCatalogRepository
@@ -37,6 +39,7 @@ import labs.sypher.app.domain.local.LocalInferenceEngine
 import labs.sypher.app.domain.local.LocalInferenceEngineEvent
 import labs.sypher.app.domain.local.LocalInferenceRunRequest
 import labs.sypher.app.domain.model.ActiveChatSelection
+import labs.sypher.app.domain.model.AgentExecutionMode
 import labs.sypher.app.domain.model.AuthScheme
 import labs.sypher.app.domain.model.AvailabilityState
 import labs.sypher.app.domain.model.BillingConfidence
@@ -71,6 +74,8 @@ import labs.sypher.app.domain.model.ThemeMode
 import labs.sypher.app.domain.model.UserPreferences
 import labs.sypher.app.domain.repository.InMemoryLocalModelRepository
 import labs.sypher.app.domain.repository.PreferencesRepository
+import labs.sypher.app.ui.screens.agents.AgentsScreen
+import labs.sypher.app.ui.screens.agents.AgentsViewModel
 import labs.sypher.app.ui.screens.chat.ChatScreen
 import labs.sypher.app.ui.screens.chat.ChatUiState
 import labs.sypher.app.ui.screens.chat.ChatViewModel
@@ -78,13 +83,19 @@ import labs.sypher.app.ui.screens.connections.ConnectionsScreen
 import labs.sypher.app.ui.screens.connections.ConnectionsUiState
 import labs.sypher.app.ui.screens.connections.ConnectionsViewModel
 import labs.sypher.app.ui.screens.connections.LocalModelsUiState
+import labs.sypher.app.ui.screens.dashboard.DashboardScreen
+import labs.sypher.app.ui.screens.dashboard.DashboardViewModel
 import labs.sypher.app.ui.screens.discover.DiscoverScreen
 import labs.sypher.app.ui.screens.discover.DiscoverUiState
 import labs.sypher.app.ui.screens.discover.DiscoverViewModel
 import labs.sypher.app.ui.screens.settings.SettingsScreen
 import labs.sypher.app.ui.screens.settings.SettingsUiState
+import labs.sypher.app.ui.state.AsyncState
 import labs.sypher.app.ui.theme.SypherTheme
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -254,7 +265,8 @@ class Phase8LocalInferenceUiAndE2ETest {
     }
 
     @Test
-    fun connectionsScreen_disablesDownloadsAndLocalControlsOnUnsupportedGoAnd2GbDevices() {
+    fun connectionsScreen_allowsDownloadsWithWarningWhileKeepingRuntimeControlsDisabledOnGoDevices() {
+        var clickedDownload: CuratedLocalModelSpec? = null
         val localState = LocalModelsUiState(
             isAvailable = true,
             curatedCatalog = listOf(CuratedLocalModels.QWEN3_0_6B_INT4),
@@ -292,17 +304,26 @@ class Phase8LocalInferenceUiAndE2ETest {
                     onDismissDelete = {},
                     onConfirmDelete = {},
                     onDismissNotice = {},
+                    onDownloadLocalModel = { clickedDownload = it },
                 )
             }
         }
 
         composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("LiteRT-LM Runtime"))
         composeRule.onNodeWithText("Unsupported Device").assertIsDisplayed()
-        composeRule.onNodeWithText("Import .litertlm").assertIsNotEnabled()
+        composeRule.onNodeWithText("Import .litertlm").assertIsEnabled()
+        composeRule.onNode(hasText("AUTO") and hasClickAction()).assertIsNotEnabled()
         composeRule.onNode(hasText("CPU") and hasClickAction()).assertIsNotEnabled()
         composeRule.onNode(hasText("GPU") and hasClickAction()).assertIsNotEnabled()
+
+        composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("Requirements:", substring = true))
+        composeRule.onNode(hasText("Requirements:", substring = true)).assertIsDisplayed()
+        composeRule.onNode(hasText("3584 MB RAM", substring = true)).assertIsDisplayed()
+        composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("Warning — Will Not Run on This Device", substring = true))
+        composeRule.onNode(hasText("Warning — Will Not Run on This Device", substring = true)).assertIsDisplayed()
         composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("Download"))
-        composeRule.onNode(hasText("Download")).assertIsNotEnabled()
+        composeRule.onNode(hasText("Download") and hasClickAction()).assertIsEnabled().performClick()
+        assertEquals(CuratedLocalModels.QWEN3_0_6B_INT4.id, clickedDownload?.id)
     }
 
     @Test
@@ -800,5 +821,326 @@ class Phase8LocalInferenceUiAndE2ETest {
         } finally {
             collectJob.cancel()
         }
+    }
+
+    @Test
+    fun phase17_connectionsShowsDownloadedCannotRunBlocksUseInChatAndBlocksInsufficientStorage() {
+        val installed = LocalInstalledModel(
+            id = CuratedLocalModels.QWEN3_0_6B_INT4.id,
+            displayName = CuratedLocalModels.QWEN3_0_6B_INT4.displayName,
+            filename = CuratedLocalModels.QWEN3_0_6B_INT4.filename,
+            filePath = "/tmp/qwen3.litertlm",
+            sizeBytes = CuratedLocalModels.QWEN3_0_6B_INT4.sizeBytes,
+            sha256 = CuratedLocalModels.QWEN3_0_6B_INT4.sha256,
+            contextLengthTokens = 4096,
+            estimatedRamMb = 2123,
+            supportsGpu = true,
+            promptFormat = LocalPromptFormat.CHAT_ML,
+            sourceType = LocalModelSourceType.CURATED_DOWNLOAD,
+            licenseLabel = "Apache-2.0",
+            installedAtEpochMs = 1L,
+        )
+
+        val stateFlow = MutableStateFlow(
+            ConnectionsUiState(
+                connections = emptyList(),
+                descriptors = emptyList(),
+                vaultPosture = testPosture,
+                localModels = LocalModelsUiState(
+                    isAvailable = true,
+                    curatedCatalog = listOf(CuratedLocalModels.QWEN3_0_6B_INT4),
+                    installedModels = listOf(installed),
+                    hardwareProfile = DeviceHardwareProfile(
+                        supportedAbis = listOf("arm64-v8a"),
+                        isAbiSupported = true,
+                        totalRamMb = 2048L,
+                        availableRamMb = 800L,
+                        availableDiskBytes = 4L * 1024L * 1024L * 1024L,
+                        isLowRamDevice = true,
+                    ),
+                ),
+            ),
+        )
+
+        composeRule.setContent {
+            SypherTheme {
+                val state = stateFlow.collectAsState().value
+                ConnectionsScreen(
+                    uiState = state,
+                    onNewConnection = {},
+                    onEditConnection = {},
+                    onDismissEditor = {},
+                    onUpdateEditor = {},
+                    onSelectKind = {},
+                    onFillExampleUrl = {},
+                    onSaveEditor = {},
+                    onProbeConnection = {},
+                    onSetActiveConnection = {},
+                    onClearStoredCredential = {},
+                    onRequestDelete = {},
+                    onDismissDelete = {},
+                    onConfirmDelete = {},
+                    onDismissNotice = {},
+                )
+            }
+        }
+
+        // Post-download on unsupported Go device: marked downloaded/installed, execution disabled
+        composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("Downloaded · Cannot Run"))
+        composeRule.onNodeWithText("Downloaded · Cannot Run").assertIsDisplayed()
+        composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("Use in Chat"))
+        composeRule.onNode(hasText("Downloaded & SHA-256 verified", substring = true)).assertIsDisplayed()
+        composeRule.onNodeWithText("Use in Chat").assertIsNotEnabled()
+        composeRule.onNodeWithText("Preload").assertDoesNotExist()
+        composeRule.onNodeWithText("Remove").assertIsEnabled()
+
+        // Insufficient storage (< sizeBytes + safety margin) blocks Download & Import cleanly
+        stateFlow.value = stateFlow.value.copy(
+            localModels = stateFlow.value.localModels.copy(
+                installedModels = emptyList(),
+                hardwareProfile = DeviceHardwareProfile(
+                    supportedAbis = listOf("arm64-v8a"),
+                    isAbiSupported = true,
+                    totalRamMb = 6144L,
+                    availableRamMb = 3072L,
+                    availableDiskBytes = 50L * 1024L * 1024L,
+                    isLowRamDevice = false,
+                ),
+            ),
+        )
+        composeRule.waitForIdle()
+        composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("Import .litertlm"))
+        composeRule.onNodeWithText("Import .litertlm").assertIsNotEnabled()
+        composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("Storage Blocked"))
+        composeRule.onNodeWithText("Storage Blocked").assertIsDisplayed()
+        composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("Need at least", substring = true))
+        composeRule.onNode(hasText("Need at least", substring = true)).assertIsDisplayed()
+        composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("Download"))
+        composeRule.onNodeWithText("Download").assertIsNotEnabled()
+    }
+
+    @Test
+    fun phase17_agentsScreenSeparatesBlueprintDraftingFromExecutionAndDashboardStaysHonest() = runBlocking {
+        // 1. Agents drafting/duplicating works independently of local device capability while execution stays blocked
+        val agentRepo = FoundationAgentRepository(InMemoryAgentBlueprintStore())
+        val agentsVm = AgentsViewModel(agentRepo)
+        val collectAgent = launch(start = CoroutineStart.UNDISPATCHED) { agentsVm.uiState.collect {} }
+        val savedAgentsUiState = try {
+            agentsVm.openNewBlueprint()
+            agentsVm.updateEditor {
+                it.copy(
+                    name = "Storage Auditor",
+                    roleSummary = "Reviews local bundle metadata.",
+                    systemDirective = "Verify hashes before loading.",
+                    executionMode = AgentExecutionMode.WORKFLOW_PIPELINE,
+                )
+            }
+            agentsVm.saveEditor()
+            val savedState = withTimeout(5_000) {
+                agentsVm.uiState.first { it.editor == null && it.blueprints.size == 1 }
+            }
+            val bp = savedState.blueprints.single()
+            agentsVm.duplicateBlueprint(bp.id)
+            val duplicated = withTimeout(5_000) {
+                agentsVm.uiState.first { it.blueprints.size == 2 }
+            }
+            assertEquals(2, duplicated.blueprints.size)
+
+            agentsVm.requestExecutionInfo(bp)
+            val blocked = withTimeout(5_000) {
+                agentsVm.uiState.first { it.executionBlockedAgent != null }
+            }
+            assertNotNull(blocked.executionBlockedAgent)
+            savedState
+        } finally {
+            collectAgent.cancel()
+        }
+
+        // 2. AgentsScreen UI shows saved blueprint and blocks Run Check cleanly
+        val agentsUiFlow = MutableStateFlow(savedAgentsUiState)
+        composeRule.setContent {
+            SypherTheme {
+                val state = agentsUiFlow.collectAsState().value
+                AgentsScreen(
+                    uiState = state,
+                    onNewBlueprint = {},
+                    onEditBlueprint = {},
+                    onDismissEditor = {},
+                    onUpdateEditor = {},
+                    onSaveEditor = {},
+                    onDuplicateBlueprint = {},
+                    onRequestExecutionInfo = { bp -> agentsUiFlow.value = agentsUiFlow.value.copy(executionBlockedAgent = bp) },
+                    onDismissExecutionInfo = { agentsUiFlow.value = agentsUiFlow.value.copy(executionBlockedAgent = null) },
+                    onRequestDelete = {},
+                    onDismissDelete = {},
+                    onConfirmDelete = {},
+                    onNavigateToConnections = {},
+                )
+            }
+        }
+        composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("Storage Auditor"))
+        composeRule.onNodeWithText("Storage Auditor").assertIsDisplayed()
+        composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("Run Check"))
+        composeRule.onNodeWithText("Run Check").performClick()
+        composeRule.onNodeWithText("Execution Planned for Future Release").assertIsDisplayed()
+        composeRule.onNodeWithText("Close").performClick()
+        composeRule.onNodeWithText("Execution Planned for Future Release").assertDoesNotExist()
+
+        // 3. DashboardViewModel stays honest when a downloaded model cannot run on Go hardware
+        val goInstalled = LocalInstalledModel(
+            id = CuratedLocalModels.QWEN3_0_6B_INT4.id,
+            displayName = CuratedLocalModels.QWEN3_0_6B_INT4.displayName,
+            filename = CuratedLocalModels.QWEN3_0_6B_INT4.filename,
+            filePath = "/tmp/go.litertlm",
+            sizeBytes = CuratedLocalModels.QWEN3_0_6B_INT4.sizeBytes,
+            sha256 = CuratedLocalModels.QWEN3_0_6B_INT4.sha256,
+            contextLengthTokens = 4096,
+            estimatedRamMb = 2123,
+            supportsGpu = true,
+            promptFormat = LocalPromptFormat.CHAT_ML,
+            sourceType = LocalModelSourceType.CURATED_DOWNLOAD,
+            installedAtEpochMs = 1L,
+        )
+        val goLocalRepo = InMemoryLocalModelRepository(
+            initialModels = listOf(goInstalled),
+            initialHardware = DeviceHardwareProfile(
+                supportedAbis = listOf("arm64-v8a"),
+                isAbiSupported = true,
+                totalRamMb = 2048L,
+                availableRamMb = 800L,
+                availableDiskBytes = 8L * 1024L * 1024L * 1024L,
+                isLowRamDevice = true,
+            ),
+        )
+        val vault = AndroidKeystoreCredentialVault(InMemKeyProvider(), InMemoryEncryptedCredentialStore())
+        val registry = Phase2ProviderGatewayRegistry(credentialVault = vault, localModelRepository = goLocalRepo)
+        val connRepo = FoundationConnectionRepository(InMemoryConnectionProfileStore(), registry, vault)
+        val dashVm = DashboardViewModel(
+            preferencesRepository = InMemPrefsRepo(),
+            connectionRepository = connRepo,
+            agentRepository = agentRepo,
+            localModelRepository = goLocalRepo,
+        )
+        val dashState = withTimeout(5_000) {
+            dashVm.uiState.first { it is AsyncState.Ready } as AsyncState.Ready
+        }
+        assertEquals(1, dashState.data.localModelCount)
+        assertEquals(0, dashState.data.runnableLocalModelCount)
+        assertEquals("Idle", dashState.data.readiness.gatewayStatusLabel)
+        assertNull(dashState.data.activeModelLabel)
+        assertTrue(dashState.data.localAvailability is LocalModelAvailability.DeviceUnavailable)
+
+        // 4. ConnectionsViewModel refuses useInstalledLocalModelInChat when hardware is incompatible
+        val connVm = ConnectionsViewModel(
+            connectionRepository = connRepo,
+            gatewayRegistry = registry,
+            credentialVault = vault,
+            preferencesRepository = InMemPrefsRepo(),
+            localModelRepository = goLocalRepo,
+        )
+        val collectConn = launch(start = CoroutineStart.UNDISPATCHED) { connVm.uiState.collect {} }
+        try {
+            var chatOpened = false
+            connVm.useInstalledLocalModelInChat(goInstalled.id) { chatOpened = true }
+            val noticed = withTimeout(5_000) {
+                connVm.uiState.first { !it.statusNotice.isNullOrBlank() }
+            }
+            assertFalse(chatOpened)
+            assertTrue(noticed.statusNotice?.contains("low-memory", ignoreCase = true) == true)
+        } finally {
+            collectConn.cancel()
+        }
+    }
+
+    @Test
+    fun phase17_dashboardScreenSeparatesDownloadedFromRunnableModels() = runBlocking {
+        val goInstalled = LocalInstalledModel(
+            id = CuratedLocalModels.QWEN3_0_6B_INT4.id,
+            displayName = CuratedLocalModels.QWEN3_0_6B_INT4.displayName,
+            filename = CuratedLocalModels.QWEN3_0_6B_INT4.filename,
+            filePath = "/tmp/go.litertlm",
+            sizeBytes = CuratedLocalModels.QWEN3_0_6B_INT4.sizeBytes,
+            sha256 = CuratedLocalModels.QWEN3_0_6B_INT4.sha256,
+            contextLengthTokens = 4096,
+            estimatedRamMb = 2123,
+            supportsGpu = true,
+            promptFormat = LocalPromptFormat.CHAT_ML,
+            sourceType = LocalModelSourceType.CURATED_DOWNLOAD,
+            installedAtEpochMs = 1L,
+        )
+        val goLocalRepo = InMemoryLocalModelRepository(
+            initialModels = listOf(goInstalled),
+            initialHardware = DeviceHardwareProfile(
+                supportedAbis = listOf("arm64-v8a"),
+                isAbiSupported = true,
+                totalRamMb = 2048L,
+                availableRamMb = 800L,
+                availableDiskBytes = 8L * 1024L * 1024L * 1024L,
+                isLowRamDevice = true,
+            ),
+        )
+        val agentRepo = FoundationAgentRepository(InMemoryAgentBlueprintStore())
+        val vault = AndroidKeystoreCredentialVault(InMemKeyProvider(), InMemoryEncryptedCredentialStore())
+        val registry = Phase2ProviderGatewayRegistry(credentialVault = vault, localModelRepository = goLocalRepo)
+        val connRepo = FoundationConnectionRepository(InMemoryConnectionProfileStore(), registry, vault)
+        val dashVm = DashboardViewModel(
+            preferencesRepository = InMemPrefsRepo(),
+            connectionRepository = connRepo,
+            agentRepository = agentRepo,
+            localModelRepository = goLocalRepo,
+        )
+        val readyUiState = withTimeout(5_000) {
+            dashVm.uiState.first { it is AsyncState.Ready }
+        }
+
+        composeRule.setContent {
+            SypherTheme {
+                DashboardScreen(
+                    uiState = readyUiState,
+                    onNavigate = {},
+                    onToggleStep = {},
+                    onMarkStepCompleted = {},
+                    onResetOnboarding = {},
+                )
+            }
+        }
+
+        composeRule.onNode(hasText("on-device .litertlm model", substring = true)).assertIsDisplayed()
+        composeRule.onNode(hasText("execution cannot run on this device", substring = true)).assertIsDisplayed()
+        composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("1 stored · blocked"))
+        composeRule.onNodeWithText("1 stored · blocked").assertIsDisplayed()
+    }
+
+    @Test
+    fun phase17_settingsScreenShowsDownloadedBundlesAndBlockedExecutionOnUnsupportedHardware() {
+        composeRule.setContent {
+            SypherTheme {
+                SettingsScreen(
+                    uiState = SettingsUiState(
+                        vaultPosture = testPosture,
+                        localModelCount = 1,
+                        localModelsDiskBytes = CuratedLocalModels.QWEN3_0_6B_INT4.sizeBytes,
+                        localRuntimeBackend = LocalRuntimeBackend.AUTO,
+                        localHardwareCapable = false,
+                        hasLocalModelRuntime = true,
+                    ),
+                    onSelectTheme = {},
+                    onToggleCompactDensity = {},
+                    onToggleTechnicalDetails = {},
+                    onOpenSecurityDialog = {},
+                    onDismissSecurityDialog = {},
+                    onOpenReleaseScopeDialog = {},
+                    onDismissReleaseScopeDialog = {},
+                    onOpenResetConfirmDialog = {},
+                    onDismissResetConfirmDialog = {},
+                    onConfirmResetWorkspace = {},
+                    onDismissStatusNotice = {},
+                )
+            }
+        }
+
+        composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("Downloaded Bundles"))
+        composeRule.onNodeWithText("Downloaded Bundles").assertIsDisplayed()
+        composeRule.onNode(hasText("Unsupported Device (Blocked)", substring = true)).assertIsDisplayed()
     }
 }

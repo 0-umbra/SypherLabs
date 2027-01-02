@@ -655,6 +655,31 @@ class ConnectionsViewModel(
         onReadyToChat: () -> Unit,
     ) {
         viewModelScope.launch {
+            val repo = localModelRepository
+            if (repo != null) {
+                val installed = repo.installedModels.first().firstOrNull { it.id == modelId }
+                val hw = repo.hardwareProfile()
+                val blocker = hw.hardwareBlockerSummary()
+                if (blocker != null) {
+                    statusNotice.value = blocker
+                    return@launch
+                }
+                if (installed != null) {
+                    val backend = repo.runtimeBackend.first()
+                    val runtimeEligibility = hw.evaluateRuntimeEligibility(
+                        modelDisplayName = installed.displayName,
+                        estimatedRamMb = installed.estimatedRamMb,
+                        recommendedMinDeviceRamMb = installed.recommendedMinDeviceRamMb,
+                        minAvailableRamMb = installed.minAvailableRamMb,
+                        requestedBackend = backend,
+                    )
+                    if (!runtimeEligibility.isEligible) {
+                        statusNotice.value = runtimeEligibility.primaryReason
+                            ?: "This device cannot safely run ${installed.displayName}."
+                        return@launch
+                    }
+                }
+            }
             val existing = connectionRepository.connections.first()
                 .firstOrNull { it.kind == ProviderKind.LOCAL_INFERENCE }
             val targetId = if (existing != null) {

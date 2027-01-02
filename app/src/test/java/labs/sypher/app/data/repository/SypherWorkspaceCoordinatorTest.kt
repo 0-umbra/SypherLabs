@@ -1270,5 +1270,24 @@ class SypherWorkspaceCoordinatorTest {
             } as ActiveChatSelection.Unavailable
         }
         assertEquals(ChatUnavailableReason.LOCAL_DEVICE_UNAVAILABLE, deviceBlockedSel.reason)
+
+        // 5. Phase 17: downloaded local model present on unsupported Go device MUST remain blocked from chat execution
+        hw = DeviceHardwareProfile(
+            supportedAbis = listOf("arm64-v8a"),
+            isAbiSupported = true,
+            totalRamMb = 2048L,
+            availableRamMb = 800L,
+            availableDiskBytes = 8L * 1024L * 1024L * 1024L,
+            isLowRamDevice = true,
+        )
+        installedFlow.value = listOf(installed)
+        val blockedWithModel = withTimeout(5_000) {
+            coord.activeSelection.first {
+                it is ActiveChatSelection.Unavailable &&
+                    it.reason == ChatUnavailableReason.LOCAL_DEVICE_UNAVAILABLE &&
+                    it.explanation.contains("low-memory", ignoreCase = true)
+            } as ActiveChatSelection.Unavailable
+        }
+        assertEquals("Local AI Unavailable on This Device", blockedWithModel.headline)
     }
 }

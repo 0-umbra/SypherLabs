@@ -293,8 +293,10 @@ private fun WorkspaceOverviewCard(
             text = when {
                 hasCloudModels && data.activeModelLabel != null ->
                     "${data.cloudModelCount} Sypher Cloud model${if (data.cloudModelCount == 1) "" else "s"} ready alongside $verifiedConnections verified connection${if (verifiedConnections == 1) "" else "s"}. Active model: ${data.activeModelLabel}."
-                data.localModelCount > 0 && data.activeModelLabel != null ->
-                    "${data.localModelCount} verified on-device .litertlm model${if (data.localModelCount == 1) "" else "s"} ready offline. Active model: ${data.activeModelLabel}."
+                data.runnableLocalModelCount > 0 && data.activeModelLabel != null ->
+                    "${data.runnableLocalModelCount} verified on-device .litertlm model${if (data.runnableLocalModelCount == 1) "" else "s"} ready offline. Active model: ${data.activeModelLabel}."
+                data.localModelCount > 0 && data.localAvailability is LocalModelAvailability.DeviceUnavailable ->
+                    "${data.localModelCount} on-device .litertlm model${if (data.localModelCount == 1) "" else "s"} downloaded on storage, but execution cannot run on this device. Connect Sypher Cloud or BYOK providers in Connections."
                 data.localAvailability is LocalModelAvailability.Downloading ->
                     "Downloading on-device model ${data.localAvailability.transfer.displayName} (${((data.localAvailability.transfer.progressFraction ?: 0f) * 100).toInt()}%)..."
                 verifiedConnections > 0 && data.activeModelLabel != null ->
@@ -318,7 +320,7 @@ private fun WorkspaceOverviewCard(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            val chatFirst = hasCloudModels || verifiedConnections > 0 || data.localModelCount > 0
+            val chatFirst = hasCloudModels || verifiedConnections > 0 || data.runnableLocalModelCount > 0
             PrimaryMonoButton(
                 text = if (!chatFirst) "Connections" else "Open Chat",
                 onClick = if (!chatFirst) onOpenConnections else onOpenChat,
@@ -367,7 +369,8 @@ private fun ReadinessMetricsRow(data: DashboardUiData) {
             label = "MODELS",
             value = readiness.catalogStatusLabel,
             caption = when {
-                data.localModelCount > 0 -> "${readiness.activeVerifiedConnections} active · ${data.localModelCount} local"
+                data.runnableLocalModelCount > 0 -> "${readiness.activeVerifiedConnections} active · ${data.runnableLocalModelCount} local"
+                data.localModelCount > 0 -> "${data.localModelCount} stored · blocked"
                 else -> "${readiness.activeVerifiedConnections} BYOK"
             },
             modifier = Modifier.weight(1f),
@@ -599,7 +602,7 @@ private fun WorkspaceModulesSection(
             subtitle = "On-device offline chat, Guest temporary chat, signed-in saved chats, and BYOK streaming.",
             status = data.activeModelLabel ?: when {
                 data.localAvailability is LocalModelAvailability.Downloading -> "Downloading"
-                data.cloudModelCount > 0 || data.readiness.activeVerifiedConnections > 0 || data.localModelCount > 0 -> "Ready"
+                data.cloudModelCount > 0 || data.readiness.activeVerifiedConnections > 0 || data.runnableLocalModelCount > 0 -> "Ready"
                 else -> "No Provider"
             },
             icon = Icons.Outlined.ChatBubbleOutline,

@@ -68,6 +68,8 @@ class LocalModelDownloader(
     private val allowLoopbackHttpForTesting: Boolean = false,
     private val diskSpaceProvider: (File) -> Long = ::defaultAvailableDiskBytes,
 ) {
+    internal val allowsLoopbackHttp: Boolean
+        get() = allowLoopbackHttpForTesting
 
     suspend fun download(
         url: String,

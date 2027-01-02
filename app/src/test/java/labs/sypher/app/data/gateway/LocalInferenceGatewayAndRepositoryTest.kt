@@ -508,8 +508,8 @@ class LocalInferenceGatewayAndRepositoryTest {
         val store = InMemoryLocalModelStore()
         val modelsDir = File(tempFolder.root, "imported_models").apply { mkdirs() }
 
-        // Low-RAM (2048 MB) repository blocks curated downloads cleanly without network calls
-        val lowRamRepo = DefaultLocalModelRepository(
+        // Insufficient storage blocks curated downloads cleanly without network calls
+        val lowDiskRepo = DefaultLocalModelRepository(
             context = appContext,
             store = store,
             downloader = LocalModelDownloader(),
@@ -517,18 +517,18 @@ class LocalInferenceGatewayAndRepositoryTest {
                 hw = DeviceHardwareProfile(
                     supportedAbis = listOf("arm64-v8a"),
                     isAbiSupported = true,
-                    totalRamMb = 2048L,
-                    availableRamMb = 900L,
-                    availableDiskBytes = 8L * 1024L * 1024L * 1024L,
+                    totalRamMb = 6144L,
+                    availableRamMb = 3072L,
+                    availableDiskBytes = 100L * 1024L * 1024L,
                 ),
             ),
             modelsDir = modelsDir,
             repositoryScope = repoScope,
         )
-        lowRamRepo.startDownload(CuratedLocalModels.QWEN3_0_6B_INT4)
-        val blockedTransfer = lowRamRepo.transferStates.value[CuratedLocalModels.QWEN3_0_6B_INT4.id]
+        lowDiskRepo.startDownload(CuratedLocalModels.QWEN3_0_6B_INT4)
+        val blockedTransfer = lowDiskRepo.transferStates.value[CuratedLocalModels.QWEN3_0_6B_INT4.id]
         assertEquals(LocalDownloadStatus.FAILED, blockedTransfer?.status)
-        assertTrue(blockedTransfer?.errorMessage?.contains("RAM") == true)
+        assertTrue(blockedTransfer?.errorMessage?.contains("storage", ignoreCase = true) == true)
 
         // Eligible 6 GB repository validates custom .litertlm import rigorously
         val repo = DefaultLocalModelRepository(
@@ -1454,6 +1454,185 @@ class LocalInferenceGatewayAndRepositoryTest {
             }
         } finally {
             dsScope.cancel()
+        }
+    }
+
+    @Test
+    fun `Phase 17 unsupported Go device downloads verified model persists across restart blocks runtime and blocks low disk`() = runBlocking {
+        val dir = File(tempFolder.root, "phase17_go_download").apply { mkdirs() }
+        val prefsFile = tempFolder.newFile("phase17_go_download.preferences_pb")
+        val payload = ByteArray(16 * 1024) { idx -> ((idx * 11 + 5) % 251).toByte() }.also { buf ->
+            val prefix = LocalModelIntegrity.buildValidHeaderPrefix()
+            System.arraycopy(prefix, 0, buf, 0, prefix.size)
+        }
+        val expectedSha = MessageDigest.getInstance("SHA-256").digest(payload)
+            .joinToString("") { "%02x".format(Locale.ROOT, it) }
+
+        val motoE13Profile = DeviceHardwareProfile(
+            supportedAbis = listOf("arm64-v8a"),
+            isAbiSupported = true,
+            totalRamMb = 2048L,
+            availableRamMb = 820L,
+            availableDiskBytes = 8L * 1024L * 1024L * 1024L,
+            isLowRamDevice = true,
+        )
+
+        val server = MockWebServer().apply {
+            start()
+            enqueue(
+                MockResponse()
+                    .setResponseCode(200)
+                    .setHeader("Content-Type", "application/octet-stream")
+                    .setBody(Buffer().write(payload)),
+            )
+            // Corrupt SHA-256 payload for second test spec
+            enqueue(
+                MockResponse()
+                    .setResponseCode(200)
+                    .setHeader("Content-Type", "application/octet-stream")
+                    .setBody(Buffer().write(payload.copyOf().apply { this[200] = (this[200].toInt() xor 0x55).toByte() })),
+            )
+        }
+        try {
+            val validSpec = CuratedLocalModels.QWEN3_0_6B_INT4.copy(
+                downloadUrl = server.url("/qwen3_go.litertlm").toString(),
+                sizeBytes = payload.size.toLong(),
+                sha256 = expectedSha,
+            )
+            val corruptSpec = CuratedLocalModels.QWEN3_0_6B_INT8.copy(
+                downloadUrl = server.url("/qwen3_corrupt.litertlm").toString(),
+                sizeBytes = payload.size.toLong(),
+                sha256 = expectedSha,
+            )
+
+            // 1. Download succeeds on unsupported Moto E13 (isLowRamDevice = true, 2048 MB) when storage suffices
+            val dsScope1 = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            try {
+                val ds1: DataStore<Preferences> = PreferenceDataStoreFactory.create(
+                    scope = dsScope1,
+                    produceFile = { prefsFile },
+                )
+                val store1 = DataStoreLocalModelStore(ds1, verifyFilesExistOnDisk = true, verifySha256OnLoad = false)
+                val goEngine = FakeLocalInferenceEngine(hw = motoE13Profile)
+                val goRepo1 = DefaultLocalModelRepository(
+                    context = appContext,
+                    store = store1,
+                    downloader = LocalModelDownloader(
+                        baseClient = OkHttpClient(),
+                        allowLoopbackHttpForTesting = true,
+                        diskSpaceProvider = { 8L * 1024L * 1024L * 1024L },
+                    ),
+                    inferenceEngine = goEngine,
+                    modelsDir = dir,
+                    repositoryScope = repoScope,
+                )
+                goRepo1.awaitStartupRecovery()
+
+                goRepo1.startDownload(validSpec)
+                val installed = withTimeout(10_000) {
+                    goRepo1.installedModels.first { list -> list.any { it.id == validSpec.id } }
+                }.single { it.id == validSpec.id }
+                assertEquals(LocalDownloadStatus.INSTALLED, goRepo1.transferStates.value[validSpec.id]?.status)
+                assertEquals(expectedSha, installed.sha256)
+                assertTrue(File(installed.filePath).isFile)
+
+                // 2. Runtime execution remains strictly blocked on Moto E13
+                assertFalse(
+                    motoE13Profile.evaluateRuntimeEligibility(
+                        modelDisplayName = installed.displayName,
+                        estimatedRamMb = installed.estimatedRamMb,
+                        recommendedMinDeviceRamMb = installed.recommendedMinDeviceRamMb,
+                        minAvailableRamMb = installed.minAvailableRamMb,
+                    ).isEligible,
+                )
+                val probe = LocalInferenceGateway(localDescriptor, goRepo1, goEngine).probeConnection(
+                    ProviderConnectionProfile(
+                        id = "local-go-probe",
+                        displayName = "Local",
+                        kind = ProviderKind.LOCAL_INFERENCE,
+                        baseUrl = "local://on-device",
+                        authScheme = AuthScheme.NONE_LOCAL,
+                        credentialState = labs.sypher.app.domain.model.CredentialStorageState.NOT_REQUIRED,
+                        status = labs.sypher.app.domain.model.ConnectionStatus.DRAFT_UNVERIFIED,
+                        notes = "",
+                        createdAtEpochMs = 1L,
+                        billingMode = BillingMode.FREE_ONLY,
+                    ),
+                )
+                assertTrue(probe is GatewayProbeResult.Failed)
+                assertTrue((probe as GatewayProbeResult.Failed).failure is GatewayFailure.UnsupportedProvider)
+                assertTrue(goRepo1.warmupModel(installed.id).isFailure)
+
+                val realEngine = LiteRtLmLocalInferenceEngine(
+                    modelsDirectory = dir,
+                    hardwareProfileProvider = { motoE13Profile },
+                )
+                val events = realEngine.streamChat(
+                    LocalInferenceRunRequest(installed, listOf(GatewayChatMessage(GatewayMessageRole.USER, "Hi"))),
+                ).toList()
+                assertTrue(events.single() is LocalInferenceEngineEvent.Failed)
+
+                // 3. Corrupt SHA-256 download is rejected cleanly even when storage suffices
+                goRepo1.startDownload(corruptSpec)
+                val corruptTransfer = withTimeout(10_000) {
+                    goRepo1.transferStates.first {
+                        it[corruptSpec.id]?.status == LocalDownloadStatus.FAILED
+                    }[corruptSpec.id]!!
+                }
+                assertTrue(corruptTransfer.errorMessage?.contains("SHA-256") == true)
+                assertFalse(File(dir, corruptSpec.filename).exists())
+                assertFalse(File(dir, "${corruptSpec.filename}.part").exists())
+                assertTrue(goRepo1.installedModels.first().none { it.id == corruptSpec.id })
+
+                // 4. Insufficient storage blocks download without hitting network
+                val requestsBefore = server.requestCount
+                val lowDiskEngine = FakeLocalInferenceEngine(
+                    hw = motoE13Profile.copy(availableDiskBytes = 10L * 1024L * 1024L),
+                )
+                val lowDiskRepo = DefaultLocalModelRepository(
+                    context = appContext,
+                    store = InMemoryLocalModelStore(),
+                    downloader = LocalModelDownloader(allowLoopbackHttpForTesting = true),
+                    inferenceEngine = lowDiskEngine,
+                    modelsDir = dir,
+                    repositoryScope = repoScope,
+                )
+                lowDiskRepo.startDownload(validSpec.copy(id = "low-disk-spec"))
+                val lowDiskState = lowDiskRepo.transferStates.value["low-disk-spec"]
+                assertEquals(LocalDownloadStatus.FAILED, lowDiskState?.status)
+                assertTrue(lowDiskState?.errorMessage?.contains("storage", ignoreCase = true) == true)
+                assertEquals(requestsBefore, server.requestCount)
+            } finally {
+                dsScope1.cancel()
+            }
+
+            // 5. Downloaded model remains visible after app restart (new DataStore + Repository)
+            val dsScope2 = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            try {
+                val ds2: DataStore<Preferences> = PreferenceDataStoreFactory.create(
+                    scope = dsScope2,
+                    produceFile = { prefsFile },
+                )
+                val store2 = DataStoreLocalModelStore(ds2, verifyFilesExistOnDisk = true, verifySha256OnLoad = false)
+                val goRepo2 = DefaultLocalModelRepository(
+                    context = appContext,
+                    store = store2,
+                    downloader = LocalModelDownloader(allowLoopbackHttpForTesting = true),
+                    inferenceEngine = FakeLocalInferenceEngine(hw = motoE13Profile),
+                    modelsDir = dir,
+                    repositoryScope = repoScope,
+                )
+                goRepo2.awaitStartupRecovery()
+                val persistedAfterRestart = withTimeout(5_000) {
+                    goRepo2.installedModels.first { it.isNotEmpty() }
+                }
+                assertEquals(1, persistedAfterRestart.size)
+                assertEquals(validSpec.id, persistedAfterRestart.single().id)
+            } finally {
+                dsScope2.cancel()
+            }
+        } finally {
+            server.shutdown()
         }
     }
 }

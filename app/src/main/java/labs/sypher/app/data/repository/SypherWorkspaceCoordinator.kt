@@ -471,9 +471,16 @@ internal class SypherWorkspaceCoordinator(
             } else {
                 "Downloading"
             }
+            val hwBlocker = local.hardwareProfile.hardwareBlockerSummary()
+            val progressLine = "${CuratedLocalModels.formatByteCount(activeTransfer.bytesDownloaded)} / ${CuratedLocalModels.formatByteCount(activeTransfer.totalBytes)}"
+            val explanation = if (hwBlocker != null) {
+                "$progressLine downloaded. Note: on-device execution stays disabled on this hardware ($hwBlocker)."
+            } else {
+                "$progressLine downloaded for offline inference."
+            }
             return@combine ActiveChatSelection.Unavailable(
                 headline = "$actionLabel ${activeTransfer.displayName}",
-                explanation = "${CuratedLocalModels.formatByteCount(activeTransfer.bytesDownloaded)} / ${CuratedLocalModels.formatByteCount(activeTransfer.totalBytes)} downloaded for offline inference.",
+                explanation = explanation,
                 configuredDraftCount = connections.size,
                 verifiedCount = verifiedByok.size,
                 reason = ChatUnavailableReason.LOCAL_DOWNLOADING,
