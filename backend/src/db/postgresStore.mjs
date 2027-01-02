@@ -267,11 +267,21 @@ function inspectPgConnectionString(databaseUrl) {
   };
 }
 
-function resolvePgSslOptionFromInfo(info, sslMode = 'auto') {
+function resolvePgSslOptionFromInfo(
+  info,
+  sslMode = 'auto',
+  nodeEnv = process.env.NODE_ENV ?? 'development',
+) {
   const mode = normalizePgSslMode(sslMode);
+  const isProduction = String(nodeEnv ?? 'development').trim().toLowerCase() === 'production';
   const { sslParams, isLoopback, isPrivateOrInternal } = info;
 
   if (mode === 'disable') {
+    if (isProduction && !isPrivateOrInternal) {
+      throw new Error(
+        "Refusing insecure SYPHER_PG_SSL_MODE='disable' for external PostgreSQL host in production; verified TLS ('require', 'verify-full', or 'auto') is required.",
+      );
+    }
     if (sslParams.sslnegotiation === 'direct') {
       throw new Error(
         "PostgreSQL URL parameter 'sslnegotiation=direct' conflicts with SYPHER_PG_SSL_MODE=disable.",
@@ -280,6 +290,11 @@ function resolvePgSslOptionFromInfo(info, sslMode = 'auto') {
     return false;
   }
   if (mode === 'no-verify') {
+    if (isProduction && !isPrivateOrInternal) {
+      throw new Error(
+        "Refusing unverified SYPHER_PG_SSL_MODE='no-verify' for external PostgreSQL host in production; verified TLS ('require', 'verify-full', or 'auto') is required.",
+      );
+    }
     return { rejectUnauthorized: false };
   }
   if (mode === 'require' || mode === 'verify-full') {
@@ -362,17 +377,25 @@ function resolvePgSslOptionFromInfo(info, sslMode = 'auto') {
   return undefined;
 }
 
-export function resolvePgSslOption(databaseUrl, sslMode = 'auto') {
+export function resolvePgSslOption(
+  databaseUrl,
+  sslMode = 'auto',
+  { nodeEnv = process.env.NODE_ENV ?? 'development' } = {},
+) {
   const info = inspectPgConnectionString(databaseUrl);
-  return resolvePgSslOptionFromInfo(info, sslMode);
+  return resolvePgSslOptionFromInfo(info, sslMode, nodeEnv);
 }
 
 export function buildPgPoolConfig(
   databaseUrl,
-  { sslMode = 'auto', statementTimeoutMs = 30_000 } = {},
+  {
+    sslMode = 'auto',
+    statementTimeoutMs = 30_000,
+    nodeEnv = process.env.NODE_ENV ?? 'development',
+  } = {},
 ) {
   const info = inspectPgConnectionString(databaseUrl);
-  const ssl = resolvePgSslOptionFromInfo(info, sslMode);
+  const ssl = resolvePgSslOptionFromInfo(info, sslMode, nodeEnv);
   let connectionString = info.sanitizedUrl;
 
   if (ssl === false && info.parsed && info.sslParams.sslnegotiation) {
@@ -436,13 +459,24 @@ export function assertEffectiveClientSsl(client, expectedSsl) {
 export class PostgresStore {
   constructor(
     databaseUrl,
-    { sslMode = 'auto', statementTimeoutMs = 30_000, createPool = null } = {},
+    {
+      sslMode = 'auto',
+      statementTimeoutMs = 30_000,
+      nodeEnv = process.env.NODE_ENV ?? 'development',
+      createPool = null,
+    } = {},
   ) {
     this.databaseUrl = databaseUrl;
     this.sslMode = sslMode;
     this.statementTimeoutMs = statementTimeoutMs;
+    this.nodeEnv = nodeEnv;
     this.createPool = createPool;
     this.pool = null;
+    buildPgPoolConfig(this.databaseUrl, {
+      sslMode: this.sslMode,
+      statementTimeoutMs: this.statementTimeoutMs,
+      nodeEnv: this.nodeEnv,
+    });
   }
 
   async ensurePool() {
@@ -450,6 +484,7 @@ export class PostgresStore {
     const poolConfig = buildPgPoolConfig(this.databaseUrl, {
       sslMode: this.sslMode,
       statementTimeoutMs: this.statementTimeoutMs,
+      nodeEnv: this.nodeEnv,
     });
     const expectedSsl = Object.hasOwn(poolConfig, 'ssl') ? poolConfig.ssl : undefined;
 

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
@@ -8,6 +8,7 @@ import path from 'node:path';
 import tls from 'node:tls';
 import { fileURLToPath } from 'node:url';
 import { loadConfig } from '../src/config.mjs';
+import { createStore } from '../src/db/createStore.mjs';
 import {
   PostgresStore,
   assertEffectiveClientSsl,
@@ -395,6 +396,244 @@ test('Phase 13B: PostgresStore controlled Pool seam preserves credentials/params
   );
 });
 
+test('Phase 13B.1: production external PostgreSQL rejects disable/no-verify at config & startup, requires verified TLS for require/verify-full/auto, and preserves local dev', async () => {
+  const secretPw = 'ProdOnlyDbSecret_987!';
+  const prodBaseEnv = {
+    NODE_ENV: 'production',
+    SYPHER_ACCESS_TOKEN_SECRET: 'test-only-phase13b1-secret-at-least-32-chars',
+    SYPHER_ABUSE_HMAC_SECRET: 'test-only-phase13b1-hmac-at-least-32-characters',
+    SYPHER_BILLING_MODE: 'FREE_ONLY',
+  };
+
+  const externalUrls = [
+    `postgresql://neondb_owner:${secretPw}@ep-cool-forest-123456.us-east-2.aws.neon.tech/neondb?sslmode=require`,
+    `postgresql://neondb_owner:${secretPw}@ep-cool-forest-123456.us-east-2.aws.neon.tech/neondb`,
+    `postgresql://u:${secretPw}@dpg-123.oregon-postgres.render.com:5432/sypher`,
+    `postgresql://u:${secretPw}@db.project.supabase.co:5432/postgres`,
+    `postgresql://u:${secretPw}@db.example.com:5432/sypher`,
+    `postgresql://u:${secretPw}@198.51.100.10:5432/sypher`,
+    'postgresql:///sypher?host=ep-evil.neon.tech',
+    `postgresql://u:${secretPw}@127.0.0.1:5432/sypher?hostaddr=198.51.100.10`,
+  ];
+
+  // Conflicting authority host + ?host= trick is rejected outright by loadConfig
+  assert.throws(
+    () =>
+      loadConfig({
+        ...prodBaseEnv,
+        DATABASE_URL: `postgresql://u:${secretPw}@127.0.0.1:5432/sypher?host=ep-evil.neon.tech`,
+        SYPHER_PG_SSL_MODE: 'require',
+      }),
+    (err) =>
+      err instanceof Error &&
+      /Conflicting authority host/.test(err.message) &&
+      !err.message.includes(secretPw),
+  );
+
+  // 1. In production + external host, disable and no-verify must fail fast across loadConfig, createStore, PostgresStore, buildPgPoolConfig, and resolvePgSslOption
+  for (const url of externalUrls) {
+    for (const forbiddenMode of ['disable', 'no-verify']) {
+      assert.throws(
+        () =>
+          loadConfig({
+            ...prodBaseEnv,
+            DATABASE_URL: url,
+            SYPHER_PG_SSL_MODE: forbiddenMode,
+          }),
+        (err) =>
+          err instanceof Error &&
+          err.message.includes(forbiddenMode) &&
+          /production/i.test(err.message) &&
+          !err.message.includes(secretPw),
+        `loadConfig must reject ${forbiddenMode} in production for ${url}`,
+      );
+
+      assert.throws(
+        () => resolvePgSslOption(url, forbiddenMode, { nodeEnv: 'production' }),
+        (err) =>
+          err instanceof Error &&
+          err.message.includes(forbiddenMode) &&
+          !err.message.includes(secretPw),
+      );
+
+      assert.throws(
+        () => buildPgPoolConfig(url, { sslMode: forbiddenMode, nodeEnv: 'production' }),
+        (err) =>
+          err instanceof Error &&
+          err.message.includes(forbiddenMode) &&
+          !err.message.includes(secretPw),
+      );
+
+      assert.throws(
+        () =>
+          new PostgresStore(url, {
+            sslMode: forbiddenMode,
+            nodeEnv: 'production',
+            createPool: async () => ({ end: async () => {} }),
+          }),
+        (err) =>
+          err instanceof Error &&
+          err.message.includes(forbiddenMode) &&
+          !err.message.includes(secretPw),
+      );
+
+      assert.throws(
+        () =>
+          createStore({
+            nodeEnv: 'production',
+            databaseUrl: url,
+            pgSslMode: forbiddenMode,
+            databaseStatementTimeoutMs: 30_000,
+          }),
+        (err) =>
+          err instanceof Error &&
+          err.message.includes(forbiddenMode) &&
+          !err.message.includes(secretPw),
+      );
+    }
+
+    // auto with weakening URL params in production must fail closed rather than silently rewriting
+    for (const weakSuffix of [
+      'sslmode=disable',
+      'sslmode=no-verify',
+      'sslmode=allow',
+      'sslmode=prefer',
+      'ssl=0',
+      'ssl=no-verify',
+      'sslmode=require&uselibpqcompat=true',
+    ]) {
+      const baseWithoutQuery = url.split('?')[0];
+      const existingQuery =
+        url.includes('?') && !url.includes('sslmode=') ? `${url.split('?')[1]}&` : '';
+      const weakenedUrl = `${baseWithoutQuery}?${existingQuery}${weakSuffix}`;
+      assert.throws(
+        () =>
+          loadConfig({
+            ...prodBaseEnv,
+            DATABASE_URL: weakenedUrl,
+            SYPHER_PG_SSL_MODE: 'auto',
+          }),
+        (err) => err instanceof Error && !err.message.includes(secretPw),
+        `loadConfig must fail closed for auto + ${weakSuffix}`,
+      );
+    }
+
+    // require, verify-full, auto (and unset SYPHER_PG_SSL_MODE -> auto) must succeed with verified TLS
+    for (const mode of ['require', 'verify-full', 'auto', undefined]) {
+      const cfg = loadConfig({
+        ...prodBaseEnv,
+        DATABASE_URL: url,
+        ...(mode ? { SYPHER_PG_SSL_MODE: mode } : {}),
+      });
+      assert.equal(cfg.nodeEnv, 'production');
+      assert.equal(cfg.pgSslMode, mode ?? 'auto');
+      assert.deepEqual(
+        resolvePgSslOption(cfg.databaseUrl, cfg.pgSslMode, { nodeEnv: cfg.nodeEnv }),
+        { rejectUnauthorized: true },
+      );
+
+      let capturedPoolCfg = null;
+      const store = new PostgresStore(cfg.databaseUrl, {
+        sslMode: cfg.pgSslMode,
+        statementTimeoutMs: cfg.databaseStatementTimeoutMs,
+        nodeEnv: cfg.nodeEnv,
+        createPool: async (poolCfg) => {
+          capturedPoolCfg = poolCfg;
+          return { end: async () => {} };
+        },
+      });
+      await store.ensurePool();
+      await store.close();
+      assert.deepEqual(capturedPoolCfg.ssl, { rejectUnauthorized: true });
+    }
+  }
+
+  // 2. Startup entrypoints fail before accepting requests or binding a port
+  const neonUrl = `postgresql://neondb_owner:${secretPw}@ep-cool-forest-123456.us-east-2.aws.neon.tech/neondb?sslmode=require`;
+  const backendDir = path.resolve(__dirname, '..');
+  for (const entrypoint of ['src/index.mjs', 'src/migrate.mjs']) {
+    for (const forbiddenMode of ['disable', 'no-verify']) {
+      const res = spawnSync(process.execPath, [entrypoint], {
+        cwd: backendDir,
+        env: {
+          ...process.env,
+          ...prodBaseEnv,
+          PORT: '0',
+          DATABASE_URL: neonUrl,
+          SYPHER_PG_SSL_MODE: forbiddenMode,
+        },
+        encoding: 'utf8',
+        timeout: 15_000,
+      });
+      assert.notEqual(res.status, 0, `${entrypoint} should exit non-zero for ${forbiddenMode}`);
+      assert.match(res.stderr, new RegExp(forbiddenMode));
+      assert.match(res.stderr, /production/i);
+      assert.equal(res.stderr.includes(secretPw), false, `${entrypoint} leaked password to stderr`);
+      assert.doesNotMatch(res.stdout, /Listening on http:/i);
+    }
+  }
+
+  // 3. Local SQLite and local PostgreSQL development workflows remain compatible
+  const prodSqliteCfg = loadConfig({ ...prodBaseEnv });
+  assert.equal(prodSqliteCfg.databaseUrl, null);
+  assert.equal(prodSqliteCfg.pgSslMode, 'auto');
+
+  for (const localPgUrl of [
+    'postgresql://user:pass@localhost:5432/sypher_cloud',
+    'postgresql://user:pass@127.0.0.1:5432/sypher_cloud',
+    'postgresql://user:pass@[::1]:5432/sypher_cloud',
+    'postgresql:///sypher_cloud?host=/var/run/postgresql',
+  ]) {
+    const prodLocalCfg = loadConfig({
+      ...prodBaseEnv,
+      DATABASE_URL: localPgUrl,
+      SYPHER_PG_SSL_MODE: 'auto',
+    });
+    assert.equal(
+      resolvePgSslOption(prodLocalCfg.databaseUrl, prodLocalCfg.pgSslMode, {
+        nodeEnv: prodLocalCfg.nodeEnv,
+      }),
+      false,
+    );
+
+    const devLocalCfg = loadConfig({
+      NODE_ENV: 'development',
+      DATABASE_URL: localPgUrl,
+      SYPHER_PG_SSL_MODE: 'auto',
+    });
+    assert.equal(
+      resolvePgSslOption(devLocalCfg.databaseUrl, devLocalCfg.pgSslMode, {
+        nodeEnv: devLocalCfg.nodeEnv,
+      }),
+      false,
+    );
+  }
+
+  // Non-production dev/test still preserves explicit modes for controlled testing
+  const devExternalDisableCfg = loadConfig({
+    NODE_ENV: 'development',
+    DATABASE_URL: externalUrls[0],
+    SYPHER_PG_SSL_MODE: 'disable',
+  });
+  assert.equal(
+    resolvePgSslOption(devExternalDisableCfg.databaseUrl, devExternalDisableCfg.pgSslMode, {
+      nodeEnv: devExternalDisableCfg.nodeEnv,
+    }),
+    false,
+  );
+  const testExternalNoVerifyCfg = loadConfig({
+    NODE_ENV: 'test',
+    DATABASE_URL: externalUrls[0],
+    SYPHER_PG_SSL_MODE: 'no-verify',
+  });
+  assert.deepEqual(
+    resolvePgSslOption(testExternalNoVerifyCfg.databaseUrl, testExternalNoVerifyCfg.pgSslMode, {
+      nodeEnv: testExternalNoVerifyCfg.nodeEnv,
+    }),
+    { rejectUnauthorized: false },
+  );
+});
+
 if (realPgModule || REQUIRE_REAL_PG) {
   test('Phase 13B (real pg.Pool + pg.Client): effective Client/Connection SSL preserves rejectUnauthorized:true and rejects PGSSLMODE or connectionString downgrades', async () => {
     const prevPgSslMode = process.env.PGSSLMODE;
@@ -550,6 +789,40 @@ if (realPgModule || REQUIRE_REAL_PG) {
       assert.equal(fakePg.observed.cleartextStartupCount, 1);
     } finally {
       await fakePg.close();
+    }
+  });
+
+  test('Phase 13B.1 (real pg.Pool + pg.Client): production external Neon URL resolves verified TLS for require/verify-full/auto and blocks disable/no-verify', async () => {
+    const prodUrl =
+      'postgresql://neondb_owner:realpg_test_pw@ep-cool-forest-123456.us-east-2.aws.neon.tech/neondb?sslmode=require';
+    for (const forbidden of ['disable', 'no-verify']) {
+      assert.throws(
+        () => new PostgresStore(prodUrl, { sslMode: forbidden, nodeEnv: 'production' }),
+        new RegExp(forbidden),
+      );
+    }
+
+    for (const mode of ['require', 'verify-full', 'auto']) {
+      const cfg = loadConfig({
+        NODE_ENV: 'production',
+        SYPHER_ACCESS_TOKEN_SECRET: 'test-only-phase13b1-realpg-secret-32-chars',
+        DATABASE_URL: prodUrl,
+        SYPHER_PG_SSL_MODE: mode,
+      });
+      const store = new PostgresStore(cfg.databaseUrl, {
+        sslMode: cfg.pgSslMode,
+        statementTimeoutMs: cfg.databaseStatementTimeoutMs,
+        nodeEnv: cfg.nodeEnv,
+      });
+      try {
+        const pool = await store.ensurePool();
+        const client = new pool.Client(pool.options);
+        assert.deepEqual(client.connectionParameters.ssl, { rejectUnauthorized: true });
+        assert.deepEqual(client.ssl, { rejectUnauthorized: true });
+        assert.deepEqual(client.connection.ssl, { rejectUnauthorized: true });
+      } finally {
+        await store.close();
+      }
     }
   });
 }

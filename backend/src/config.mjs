@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import path from 'node:path';
+import { buildPgPoolConfig } from './db/postgresStore.mjs';
 
 const SAFE_ACCOUNT_ID_REGEX = /^[a-zA-Z0-9_-]{8,64}$/;
 const SAFE_SOURCE_ID_REGEX = /^[a-z0-9_-]{1,40}$/;
@@ -359,6 +360,13 @@ export function loadConfig(env = process.env, overrides = {}) {
   }
 
   const databaseUrl = (overrides.databaseUrl ?? env.DATABASE_URL ?? '').trim() || null;
+  if (databaseUrl) {
+    buildPgPoolConfig(databaseUrl, {
+      sslMode: pgSslMode,
+      statementTimeoutMs: databaseStatementTimeoutMs,
+      nodeEnv,
+    });
+  }
   const sqlitePathRaw = (overrides.sqlitePath ?? env.SQLITE_PATH ?? '').trim();
   const sqlitePath = sqlitePathRaw
     ? sqlitePathRaw === ':memory:'
