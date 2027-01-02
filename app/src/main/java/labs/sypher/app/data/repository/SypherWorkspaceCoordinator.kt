@@ -326,7 +326,7 @@ internal class SypherWorkspaceCoordinator(
                             explanation = broken.reason,
                             configuredDraftCount = connections.size,
                             verifiedCount = verifiedByok.size,
-                            reason = ChatUnavailableReason.LOCAL_INIT_FAILED,
+                            reason = ChatUnavailableReason.LOCAL_CORRUPTED,
                         )
                     }
                 }
@@ -503,7 +503,7 @@ internal class SypherWorkspaceCoordinator(
                 explanation = broken.reason,
                 configuredDraftCount = connections.size,
                 verifiedCount = verifiedByok.size,
-                reason = ChatUnavailableReason.LOCAL_INIT_FAILED,
+                reason = ChatUnavailableReason.LOCAL_CORRUPTED,
             )
         }
 

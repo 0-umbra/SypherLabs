@@ -569,6 +569,20 @@ fun ChatScreen(
                             }
                         }
 
+                        unavailableSelection.reason == ChatUnavailableReason.LOCAL_CORRUPTED -> {
+                            item {
+                                EmptyStatePanel(
+                                    icon = Icons.Outlined.ErrorOutline,
+                                    title = unavailableSelection.headline,
+                                    description = unavailableSelection.explanation,
+                                    primaryActionLabel = "Open Connections",
+                                    onPrimaryAction = onNavigateToConnections,
+                                    secondaryActionLabel = if (auth is CloudAuthState.Guest) "Sypher Cloud Setup" else null,
+                                    onSecondaryAction = if (auth is CloudAuthState.Guest) onOpenAccountAccess else null,
+                                )
+                            }
+                        }
+
                         unavailableSelection.reason == ChatUnavailableReason.LOCAL_DEVICE_UNAVAILABLE -> {
                             item {
                                 EmptyStatePanel(

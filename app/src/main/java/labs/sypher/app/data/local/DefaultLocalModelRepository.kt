@@ -113,6 +113,10 @@ class DefaultLocalModelRepository(
 
     override fun hardwareProfile(): DeviceHardwareProfile = inferenceEngine.hardwareProfile()
 
+    override fun refreshHardwareStatus() {
+        store.notifyDiskStateChanged()
+    }
+
     private fun mutexFor(modelId: String): Mutex = synchronized(stateLock) {
         perModelMutexes.getOrPut(modelId) { Mutex() }
     }

@@ -757,6 +757,7 @@ private fun LazyListScope.onDeviceModelsItems(
             OutlinedMonoButton(
                 text = "Import .litertlm",
                 onClick = onImportModel,
+                enabled = hw.isHardwareCapable,
                 icon = Icons.Outlined.FolderOpen,
             )
         }
@@ -833,14 +834,14 @@ private fun LazyListScope.onDeviceModelsItems(
             if (hwBlocker != null) {
                 Spacer(modifier = Modifier.height(6.dp))
                 Text(
-                    text = hwBlocker,
+                    text = "$hwBlocker Sypher Cloud and BYOK connections remain available below.",
                     style = MaterialTheme.typography.bodySmall,
                     color = tokens.primaryText,
                 )
             } else if (hw.isLowMemory) {
                 Spacer(modifier = Modifier.height(6.dp))
                 Text(
-                    text = "OS reported low memory right now (`lowMemory`); close background apps before loading large models.",
+                    text = "OS reported critical memory pressure right now; close background apps before loading a local model.",
                     style = MaterialTheme.typography.bodySmall,
                     color = tokens.primaryText,
                 )
@@ -881,6 +882,7 @@ private fun LazyListScope.onDeviceModelsItems(
                     val selected = state.runtimeBackend == backend
                     FilterChip(
                         selected = selected,
+                        enabled = runtimeSupported,
                         onClick = { onSelectBackend(backend) },
                         label = { Text(backend.name, style = MaterialTheme.typography.labelMedium) },
                         shape = RoundedCornerShape(999.dp),

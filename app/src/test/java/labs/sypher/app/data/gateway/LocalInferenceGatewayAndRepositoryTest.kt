@@ -1405,4 +1405,46 @@ class LocalInferenceGatewayAndRepositoryTest {
             }
         }
     }
+
+    @Test
+    fun `Phase 15 refreshHardwareStatus forces installedModels flow re-emission on foreground return`() = runBlocking {
+        val dir = File(tempFolder.root, "phase15_hw_refresh").apply { mkdirs() }
+        val dsScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val ds: DataStore<Preferences> = PreferenceDataStoreFactory.create(
+                scope = dsScope,
+                produceFile = { tempFolder.newFile("phase15_hw_refresh.preferences_pb") },
+            )
+            val store = DataStoreLocalModelStore(ds, verifyFilesExistOnDisk = true, verifySha256OnLoad = false)
+            val engine = FakeLocalInferenceEngine()
+            val repo = DefaultLocalModelRepository(
+                context = appContext,
+                store = store,
+                downloader = LocalModelDownloader(),
+                inferenceEngine = engine,
+                modelsDir = dir,
+                repositoryScope = repoScope,
+            )
+            repo.awaitStartupRecovery()
+
+            val emissions = mutableListOf<List<LocalInstalledModel>>()
+            val job = kotlinx.coroutines.launch(kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+                repo.installedModels.collect { emissions.add(it) }
+            }
+            try {
+                val baselineCount = emissions.size
+                assertTrue(baselineCount >= 1)
+                repo.refreshHardwareStatus()
+                val deadline = System.currentTimeMillis() + 5_000L
+                while (emissions.size <= baselineCount && System.currentTimeMillis() < deadline) {
+                    delay(20)
+                }
+                assertTrue("Expected refreshHardwareStatus() to trigger flow re-emission", emissions.size > baselineCount)
+            } finally {
+                job.cancel()
+            }
+        } finally {
+            dsScope.cancel()
+        }
+    }
 }

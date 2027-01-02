@@ -1188,15 +1188,31 @@ class SypherWorkspaceCoordinatorTest {
         assertNotNull(downloadingSel.transferProgress)
         assertTrue(downloadingSel.headline.contains("Downloading"))
 
-        // 2. Engine init failure with no ready connection -> LOCAL_INIT_FAILED
+        // 2a. Corrupted bundle with no ready connection -> LOCAL_CORRUPTED (not LOCAL_INIT_FAILED)
         transfersFlow.value = emptyMap()
         corruptedFlow.value = listOf(CorruptedLocalModel(installed, "SHA-256 verification failed"))
+        val corruptedSel = withTimeout(5_000) {
+            coord.activeSelection.first {
+                it is ActiveChatSelection.Unavailable && it.reason == ChatUnavailableReason.LOCAL_CORRUPTED
+            } as ActiveChatSelection.Unavailable
+        }
+        assertTrue(corruptedSel.explanation.contains("SHA-256"))
+
+        // 2b. Runtime init failure with an installed model and no ready connection -> LOCAL_INIT_FAILED
+        corruptedFlow.value = emptyList()
+        installedFlow.value = listOf(installed)
+        engineStatusFlow.value = LocalEngineStatus(
+            lifecycleState = LocalEngineLifecycleState.FAILED,
+            modelId = installed.id,
+            errorMessage = "Native engine failed to load.",
+        )
         val initFailedSel = withTimeout(5_000) {
             coord.activeSelection.first {
                 it is ActiveChatSelection.Unavailable && it.reason == ChatUnavailableReason.LOCAL_INIT_FAILED
             } as ActiveChatSelection.Unavailable
         }
-        assertTrue(initFailedSel.explanation.contains("SHA-256"))
+        assertTrue(initFailedSel.explanation.contains("Native engine"))
+        engineStatusFlow.value = LocalEngineStatus()
 
         // 3. Verified local connection + engineStatus transitioning INITIALIZING -> READY must preserve ActiveChatSelection.Ready
         corruptedFlow.value = emptyList()
