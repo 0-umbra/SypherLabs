@@ -741,6 +741,20 @@ private fun LazyListScope.onDeviceModelsItems(
     val hw = state.hardwareProfile
     val installedById = state.installedModels.associateBy { it.id }
     val customModels = state.installedModels.filter { it.sourceType == LocalModelSourceType.CUSTOM_IMPORT }
+    val runnableCount = state.installedModels.count { model ->
+        hw.evaluateRuntimeEligibility(
+            modelDisplayName = model.displayName,
+            estimatedRamMb = model.estimatedRamMb,
+            recommendedMinDeviceRamMb = model.recommendedMinDeviceRamMb,
+            minAvailableRamMb = model.minAvailableRamMb,
+            requestedBackend = state.runtimeBackend,
+        ).isEligible
+    }
+    val importEligibility = hw.evaluateImportEligibility(
+        modelDisplayName = "Custom .litertlm",
+        reportedSizeBytes = 0L,
+        filename = "custom.litertlm",
+    )
 
     item(key = "local-runtime-header") {
         Row(
@@ -750,14 +764,19 @@ private fun LazyListScope.onDeviceModelsItems(
         ) {
             SectionHeader(
                 title = "On-Device Models (.litertlm)",
-                trailing = "${state.installedModels.size} ready",
+                trailing = when {
+                    state.installedModels.isEmpty() -> "0 downloaded"
+                    runnableCount < state.installedModels.size ->
+                        "$runnableCount runnable · ${state.installedModels.size} downloaded"
+                    else -> "${state.installedModels.size} ready"
+                },
                 modifier = Modifier.weight(1f),
             )
             Spacer(modifier = Modifier.padding(horizontal = 6.dp))
             OutlinedMonoButton(
                 text = "Import .litertlm",
                 onClick = onImportModel,
-                enabled = hw.isHardwareCapable,
+                enabled = importEligibility.isEligible,
                 icon = Icons.Outlined.FolderOpen,
             )
         }
@@ -834,7 +853,7 @@ private fun LazyListScope.onDeviceModelsItems(
             if (hwBlocker != null) {
                 Spacer(modifier = Modifier.height(6.dp))
                 Text(
-                    text = "$hwBlocker Sypher Cloud and BYOK connections remain available below.",
+                    text = "$hwBlocker Verified .litertlm downloads and imports remain available for storage, while on-device execution stays disabled. Sypher Cloud and BYOK connections remain available below.",
                     style = MaterialTheme.typography.bodySmall,
                     color = tokens.primaryText,
                 )
@@ -1016,11 +1035,19 @@ private fun CuratedLocalModelCard(
     onWarmup: () -> Unit,
 ) {
     val tokens = LocalSypherTokens.current
+    val remainingStorageBytes = (
+        spec.sizeBytes - (transfer?.bytesDownloaded?.takeIf { transfer.canResume } ?: 0L)
+        ).coerceAtLeast(0L) + LocalModelDownloader.DISK_SAFETY_MARGIN_BYTES
     val downloadEligibility = hardware.evaluateDownloadEligibility(
+        spec = spec,
+        requiredStorageBytes = remainingStorageBytes,
+    )
+    val targetRuntimeEligibility = hardware.evaluateRuntimeEligibility(
         modelDisplayName = spec.displayName,
         estimatedRamMb = spec.estimatedRamMb,
         recommendedMinDeviceRamMb = spec.recommendedMinDeviceRamMb,
-        requiredStorageBytes = spec.sizeBytes + LocalModelDownloader.DISK_SAFETY_MARGIN_BYTES,
+        minAvailableRamMb = spec.minAvailableRamMb,
+        requestedBackend = preferredBackend,
     )
     val runtimeEligibility = installed?.let {
         hardware.evaluateRuntimeEligibility(
@@ -1064,7 +1091,7 @@ private fun CuratedLocalModelCard(
             }
             StatusPill(
                 text = when {
-                    installed != null && runtimeEligibility?.isEligible == false -> "Blocked (RAM)"
+                    installed != null && runtimeEligibility?.isEligible == false -> "Downloaded · Cannot Run"
                     isThisFailed -> "Init Failed"
                     isThisInitializing -> "Initializing"
                     isThisLoaded -> "Loaded (${engineStatus.activeBackend?.name ?: "CPU"})"
@@ -1072,11 +1099,13 @@ private fun CuratedLocalModelCard(
                     transfer?.status == LocalDownloadStatus.VERIFYING -> "Verifying"
                     transfer?.status == LocalDownloadStatus.DOWNLOADING -> "Downloading"
                     transfer?.status == LocalDownloadStatus.CANCELLED -> "Paused"
-                    transfer?.status == LocalDownloadStatus.FAILED -> "Blocked / Retry"
+                    transfer?.status == LocalDownloadStatus.FAILED ->
+                        if (!downloadEligibility.isEligible) "Storage Blocked" else "Failed · Retry"
+                    !downloadEligibility.isEligible -> "Storage Blocked"
                     else -> CuratedLocalModels.formatByteCount(spec.sizeBytes)
                 },
                 inverted = installed != null && runtimeEligibility?.isEligible != false && !isThisFailed,
-                leadingDot = installed != null && !isThisFailed,
+                leadingDot = installed != null && runtimeEligibility?.isEligible != false && !isThisFailed,
             )
         }
 
@@ -1084,6 +1113,12 @@ private fun CuratedLocalModelCard(
         Text(
             text = spec.summary,
             style = MaterialTheme.typography.bodySmall,
+            color = tokens.secondaryText,
+        )
+        Spacer(modifier = Modifier.height(6.dp))
+        Text(
+            text = "Requirements: ${CuratedLocalModels.formatByteCount(spec.sizeBytes)} download · >= ${spec.requiredDeviceRamMb} MB RAM (~${spec.estimatedRamMb} MB peak) · ${spec.requiredAbiSummary} · ${spec.requiredRuntimeSummary}",
+            style = MonoCodeStyle,
             color = tokens.secondaryText,
         )
         if (spec.upstreamRepo.isNotBlank() && spec.pinnedRevision.isNotBlank()) {
@@ -1112,11 +1147,22 @@ private fun CuratedLocalModelCard(
         if (installed != null && runtimeEligibility != null && !runtimeEligibility.isEligible) {
             Spacer(modifier = Modifier.height(8.dp))
             SypherInsetPanel {
-                Text(
-                    text = runtimeEligibility.primaryReason ?: "Insufficient device memory to run ${spec.displayName}.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = tokens.primaryText,
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.WarningAmber,
+                        contentDescription = null,
+                        tint = tokens.primaryText,
+                        modifier = Modifier.size(15.dp),
+                    )
+                    Text(
+                        text = "Downloaded & SHA-256 verified (${CuratedLocalModels.formatByteCount(installed.sizeBytes)}), but cannot run on this device: ${runtimeEligibility.primaryReason}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = tokens.primaryText,
+                    )
+                }
             }
         } else if (isThisFailed && !engineStatus.errorMessage.isNullOrBlank()) {
             Spacer(modifier = Modifier.height(8.dp))
@@ -1142,7 +1188,32 @@ private fun CuratedLocalModelCard(
                     )
                     Text(
                         text = downloadEligibility.primaryReason
-                            ?: "Device does not meet hardware requirements for ${spec.displayName}.",
+                            ?: "Download requirements are not satisfied for ${spec.displayName}.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = tokens.primaryText,
+                    )
+                }
+            }
+        } else if (installed == null && !targetRuntimeEligibility.isEligible) {
+            Spacer(modifier = Modifier.height(8.dp))
+            SypherInsetPanel {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.WarningAmber,
+                        contentDescription = null,
+                        tint = tokens.primaryText,
+                        modifier = Modifier.size(15.dp),
+                    )
+                    val headline = if (!hardware.isHardwareCapable) {
+                        "Warning — Will Not Run on This Device"
+                    } else {
+                        "Notice — May Not Run Until Memory Is Freed"
+                    }
+                    Text(
+                        text = "$headline: ${targetRuntimeEligibility.primaryReason} You can still download and verify this .litertlm file now; local execution will remain blocked.",
                         style = MaterialTheme.typography.bodySmall,
                         color = tokens.primaryText,
                     )
@@ -1321,13 +1392,13 @@ private fun CustomLocalModelCard(
             }
             StatusPill(
                 text = when {
-                    !runtimeEligibility.isEligible -> "Blocked (RAM)"
+                    !runtimeEligibility.isEligible -> "Imported · Cannot Run"
                     isThisFailed -> "Init Failed"
                     isThisLoaded -> "Loaded (${engineStatus.activeBackend?.name ?: "CPU"})"
                     else -> "Ready offline"
                 },
                 inverted = runtimeEligibility.isEligible && !isThisFailed,
-                leadingDot = !isThisFailed,
+                leadingDot = runtimeEligibility.isEligible && !isThisFailed,
             )
         }
         Spacer(modifier = Modifier.height(6.dp))
@@ -1345,7 +1416,7 @@ private fun CustomLocalModelCard(
             Spacer(modifier = Modifier.height(8.dp))
             SypherInsetPanel {
                 Text(
-                    text = runtimeEligibility.primaryReason ?: "Device memory cannot run ${model.displayName}.",
+                    text = "Imported & SHA-256 verified (${CuratedLocalModels.formatByteCount(model.sizeBytes)}), but cannot run on this device: ${runtimeEligibility.primaryReason}",
                     style = MaterialTheme.typography.bodySmall,
                     color = tokens.primaryText,
                 )

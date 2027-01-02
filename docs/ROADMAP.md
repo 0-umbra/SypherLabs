@@ -91,5 +91,13 @@ Sypher Labs is built incrementally around real, verified capabilities rather tha
 
 ## Phase 16 — Physical Android Device Acceptance Support *(Phone-Only & ADB Support Ready; Physical Device Test Blocked)*
 
-- [x] **Updated Device Acceptance Guide & Phone-Only Procedure ([`docs/MOTO_E13_ACCEPTANCE.md`](MOTO_E13_ACCEPTANCE.md)):** Updated verified APK SHA-256 and CI baseline to `develop @ f0754604`, added a PC-free / ADB-free Moto E13 manual test procedure, documented on-phone SHA-256 and Package Installer signing-conflict safety rules, separated phone-only vs. ADB-only checks, and added a structured acceptance results template
+- [x] **Updated Device Acceptance Guide & Phone-Only Procedure ([`docs/MOTO_E13_ACCEPTANCE.md`](MOTO_E13_ACCEPTANCE.md)):** Added a PC-free / ADB-free Moto E13 manual test procedure, on-phone SHA-256 and Package Installer signing-conflict safety rules, phone-only vs. ADB-only matrix, and structured acceptance results template
 - [ ] **Physical Moto E13 Hardware Verification:** Execute [`docs/MOTO_E13_ACCEPTANCE.md`](MOTO_E13_ACCEPTANCE.md) on physical Moto E13 hardware (Android 13 Go, `arm64-v8a`) and fill out the results template — remains **`BLOCKED`** pending real-device results
+
+---
+
+## Phase 17 — Separate Model Download Eligibility from Runtime Compatibility *(Code/Tests Complete; Physical Device Test Blocked)*
+
+- [x] **Decoupled Eligibility Architecture (`DeviceHardwareProfile` + `DefaultLocalModelRepository` + `LocalModelDownloader`):** Separated `evaluateDownloadEligibility` / `evaluateImportEligibility` (valid `.litertlm` catalogue entry/extension, HTTPS/loopback guard, SHA-256 format, storage headroom) from `evaluateRuntimeEligibility` (`3584 MB` RAM minimum, 64-bit `arm64-v8a`/`x86_64`, `!isLowRamDevice`, live free RAM, native JNI readiness) without weakening runtime or container/SHA-256 safety gates
+- [x] **Honest Multi-Screen Download & Runtime UI (`Connections`, `Dashboard`, `Settings`, `Chat`, `Agents`):** Added pre-download requirement summaries (`size`, `RAM`, `ABI`, `runtime`), non-runnable warnings on incompatible devices, storage-blocked download states, post-download `Downloaded · Cannot Run` status with disabled `Use in Chat` / hidden `Preload`, honest `Dashboard`/`Settings` separation of downloaded vs. runnable bundles, and verified `Agents` blueprint drafting stays isolated from future execution
+- [ ] **Physical Moto E13 Hardware Verification:** Remains **`BLOCKED`** pending real-device Moto E13 test execution per [`docs/MOTO_E13_ACCEPTANCE.md`](MOTO_E13_ACCEPTANCE.md)

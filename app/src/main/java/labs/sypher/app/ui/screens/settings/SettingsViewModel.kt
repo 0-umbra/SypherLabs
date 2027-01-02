@@ -36,6 +36,7 @@ data class SettingsUiState(
     val localModelsDiskBytes: Long = 0L,
     val localRuntimeBackend: LocalRuntimeBackend = LocalRuntimeBackend.AUTO,
     val localEngineStatus: LocalEngineStatus = LocalEngineStatus(),
+    val localHardwareCapable: Boolean = true,
     val hasLocalModelRuntime: Boolean = false,
     val vaultPosture: CredentialVaultPosture,
     val cloudAuthState: CloudAuthState = CloudAuthState.Guest(),
@@ -94,7 +95,7 @@ class SettingsViewModel(
     }
 
     private val localRuntimePairFlow = if (localModelRepository == null) {
-        flowOf(LocalSettingsSnapshot(0, 0, 0L, LocalRuntimeBackend.AUTO, LocalEngineStatus()))
+        flowOf(LocalSettingsSnapshot(0, 0, 0L, LocalRuntimeBackend.AUTO, LocalEngineStatus(), true))
     } else {
         combine(
             localModelRepository.installedModels,
@@ -108,6 +109,7 @@ class SettingsViewModel(
                 bytes = models.sumOf { it.sizeBytes },
                 backend = backend,
                 engineStatus = engineStatus,
+                hardwareCapable = localModelRepository.hardwareProfile().isHardwareCapable,
             )
         }
     }
@@ -136,6 +138,7 @@ class SettingsViewModel(
             localModelsDiskBytes = local.bytes,
             localRuntimeBackend = local.backend,
             localEngineStatus = local.engineStatus,
+            localHardwareCapable = local.hardwareCapable,
             hasLocalModelRuntime = localModelRepository != null,
             vaultPosture = vaultPosture,
             cloudAuthState = auth,
@@ -233,6 +236,7 @@ class SettingsViewModel(
         val bytes: Long,
         val backend: LocalRuntimeBackend,
         val engineStatus: LocalEngineStatus,
+        val hardwareCapable: Boolean,
     )
 
     private data class BaseSettingsSnapshot(

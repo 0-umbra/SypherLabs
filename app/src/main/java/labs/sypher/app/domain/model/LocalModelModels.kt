@@ -1,5 +1,6 @@
 package labs.sypher.app.domain.model
 
+import java.net.URI
 import java.util.Locale
 
 enum class LocalPromptFormat(
@@ -139,7 +140,16 @@ data class CuratedLocalModelSpec(
     val pinnedRevision: String = "",
     val minRuntimeVersion: String = "0.18.0",
     val licenseNotice: String = "",
-)
+) {
+    val requiredDeviceRamMb: Int
+        get() = maxOf(recommendedMinDeviceRamMb, estimatedRamMb, DeviceHardwareProfile.MIN_LOCAL_DEVICE_RAM_MB.toInt())
+
+    val requiredAbiSummary: String
+        get() = "64-bit (${DeviceHardwareProfile.LITERTLM_SUPPORTED_ABIS.sorted().joinToString(" / ")})"
+
+    val requiredRuntimeSummary: String
+        get() = "LiteRT-LM >= $minRuntimeVersion"
+}
 
 data class CorruptedLocalModel(
     val model: LocalInstalledModel,
@@ -287,33 +297,39 @@ data class DeviceHardwareProfile(
         else -> null
     }
 
+    /**
+     * Evaluates whether a curated catalog bundle can be downloaded and safely verified on storage.
+     * Deliberately independent of CPU ABI, device RAM, Android Go (`isLowRamDevice`), and native
+     * runtime compatibility so users on unsupported devices may still download validated `.litertlm`
+     * bundles when storage and catalog integrity checks pass.
+     */
     fun evaluateDownloadEligibility(
-        modelDisplayName: String,
-        estimatedRamMb: Int,
-        recommendedMinDeviceRamMb: Int,
+        spec: CuratedLocalModelSpec,
         requiredStorageBytes: Long,
+        allowLoopbackHttpForTesting: Boolean = false,
     ): ModelHardwareEligibility {
         val reasons = mutableListOf<String>()
-        if (!nativeRuntimeAvailable) {
-            reasons += "LiteRT-LM native runtime is unavailable on this build or device."
+        val cleanDisplayName = spec.displayName.ifBlank { spec.filename.ifBlank { "model" } }
+        if (spec.id.isBlank() || spec.displayName.isBlank()) {
+            reasons += "Catalog entry metadata is incomplete."
         }
-        if (!isAbiSupported) {
-            reasons += "LiteRT-LM requires a 64-bit CPU ABI (arm64-v8a or x86_64; detected: ${
-                supportedAbis.joinToString().ifEmpty { "unknown" }
-            })."
+        val cleanFilename = spec.filename.trim()
+        if (!cleanFilename.lowercase(Locale.ROOT).endsWith(".litertlm")) {
+            reasons += "Only validated .litertlm model bundles are supported for download (got \"${cleanFilename.ifBlank { "unknown" }}\")."
         }
-        if (isLowRamDevice) {
-            reasons += "Android reported a low-memory (Android Go / memory-pressured) device profile; $modelDisplayName is blocked to prevent out-of-memory termination."
+        if (!isValidCatalogDownloadUrl(spec.downloadUrl, allowLoopbackHttpForTesting)) {
+            reasons += "Download URL for $cleanDisplayName is missing or not a valid HTTPS endpoint."
         }
-        val requiredTotalMb = maxOf(recommendedMinDeviceRamMb, estimatedRamMb, MIN_LOCAL_DEVICE_RAM_MB.toInt()).toLong()
-        if (!memoryTelemetryKnown) {
-            reasons += "Device RAM capacity could not be verified for $modelDisplayName."
-        } else if (totalRamMb < requiredTotalMb) {
-            reasons += "$modelDisplayName requires at least $requiredTotalMb MB device RAM (~$estimatedRamMb MB runtime footprint), exceeding this device's $totalRamMb MB RAM."
+        if (spec.sizeBytes <= 0L) {
+            reasons += "Catalog entry for $cleanDisplayName does not specify a valid download size."
+        }
+        val normalizedSha = spec.sha256.trim().lowercase(Locale.ROOT)
+        if (!SHA256_HEX_REGEX.matches(normalizedSha)) {
+            reasons += "Catalog entry for $cleanDisplayName lacks a valid SHA-256 verification digest."
         }
         if (requiredStorageBytes > 0L) {
             if (!diskTelemetryKnown || availableDiskBytes < 0L) {
-                reasons += "Available internal storage could not be verified for $modelDisplayName."
+                reasons += "Available internal storage could not be verified for $cleanDisplayName."
             } else if (availableDiskBytes < requiredStorageBytes) {
                 reasons += "Need at least ${CuratedLocalModels.formatByteCount(requiredStorageBytes)} free storage (${
                     CuratedLocalModels.formatByteCount(availableDiskBytes)
@@ -326,23 +342,42 @@ data class DeviceHardwareProfile(
         )
     }
 
+    /**
+     * Evaluates whether a user-selected `.litertlm` file can be imported and verified on storage.
+     * Checks format extension and storage headroom independently of runtime execution compatibility.
+     */
     fun evaluateImportEligibility(
         modelDisplayName: String,
         reportedSizeBytes: Long,
-        recommendedMinDeviceRamMb: Int = LocalInstalledModel.DEFAULT_MIN_DEVICE_RAM_MB,
+        filename: String = "custom.litertlm",
     ): ModelHardwareEligibility {
+        val reasons = mutableListOf<String>()
+        val cleanFilename = filename.trim()
+        if (!cleanFilename.lowercase(Locale.ROOT).endsWith(".litertlm")) {
+            reasons += "Only LiteRT-LM .litertlm bundles are supported for import (got \"$cleanFilename\")."
+        }
         val minRequiredStorageBytes = maxOf(
             MINIMUM_IMPORT_SAFETY_DISK_BYTES,
             reportedSizeBytes.coerceAtLeast(0L) + IMPORT_SAFETY_HEADROOM_BYTES,
         )
-        return evaluateDownloadEligibility(
-            modelDisplayName = modelDisplayName,
-            estimatedRamMb = recommendedMinDeviceRamMb,
-            recommendedMinDeviceRamMb = recommendedMinDeviceRamMb,
-            requiredStorageBytes = minRequiredStorageBytes,
+        if (!diskTelemetryKnown || availableDiskBytes < 0L) {
+            reasons += "Available internal storage could not be verified for $modelDisplayName."
+        } else if (availableDiskBytes < minRequiredStorageBytes) {
+            reasons += "Need at least ${CuratedLocalModels.formatByteCount(minRequiredStorageBytes)} free storage (${
+                CuratedLocalModels.formatByteCount(availableDiskBytes)
+            } available)."
+        }
+        return ModelHardwareEligibility(
+            isEligible = reasons.isEmpty(),
+            blockingReasons = reasons,
         )
     }
 
+    /**
+     * Evaluates whether a downloaded or imported model can safely execute on this device's hardware
+     * and OS memory state. Enforces 64-bit ABI, native LiteRT-LM availability, non-Go (`!isLowRamDevice`),
+     * `>= 3584 MB` device RAM floor, active OS `lowMemory`, and available RAM headroom.
+     */
     fun evaluateRuntimeEligibility(
         modelDisplayName: String,
         estimatedRamMb: Int,
@@ -350,13 +385,24 @@ data class DeviceHardwareProfile(
         minAvailableRamMb: Int,
         requestedBackend: LocalRuntimeBackend = LocalRuntimeBackend.AUTO,
     ): ModelHardwareEligibility {
-        val base = evaluateDownloadEligibility(
-            modelDisplayName = modelDisplayName,
-            estimatedRamMb = estimatedRamMb,
-            recommendedMinDeviceRamMb = recommendedMinDeviceRamMb,
-            requiredStorageBytes = 0L,
-        )
-        val reasons = base.blockingReasons.toMutableList()
+        val reasons = mutableListOf<String>()
+        if (!nativeRuntimeAvailable) {
+            reasons += "LiteRT-LM native runtime is unavailable on this build or device."
+        }
+        if (!isAbiSupported) {
+            reasons += "LiteRT-LM requires a 64-bit CPU ABI (arm64-v8a or x86_64; detected: ${
+                supportedAbis.joinToString().ifEmpty { "unknown" }
+            })."
+        }
+        if (isLowRamDevice) {
+            reasons += "Android reported a low-memory (Android Go / memory-pressured) device profile; $modelDisplayName cannot run on this device."
+        }
+        val requiredTotalMb = maxOf(recommendedMinDeviceRamMb, estimatedRamMb, MIN_LOCAL_DEVICE_RAM_MB.toInt()).toLong()
+        if (!memoryTelemetryKnown) {
+            reasons += "Device RAM capacity could not be verified for $modelDisplayName."
+        } else if (totalRamMb < requiredTotalMb) {
+            reasons += "$modelDisplayName requires at least $requiredTotalMb MB device RAM (~$estimatedRamMb MB peak runtime footprint), exceeding this device's $totalRamMb MB RAM."
+        }
         if (isLowMemory) {
             reasons += "Device is currently under OS low-memory pressure (`lowMemory`). Close background apps before loading $modelDisplayName."
         }
@@ -373,8 +419,23 @@ data class DeviceHardwareProfile(
         )
     }
 
+    private fun isValidCatalogDownloadUrl(url: String, allowLoopbackHttp: Boolean): Boolean {
+        val clean = url.trim()
+        if (clean.isEmpty()) return false
+        val uri = runCatching { URI(clean) }.getOrNull() ?: return false
+        val scheme = uri.scheme?.lowercase(Locale.ROOT) ?: return false
+        val host = uri.host?.lowercase(Locale.ROOT)?.trim('[', ']') ?: return false
+        if (host.isEmpty()) return false
+        return when (scheme) {
+            "https" -> true
+            "http" -> allowLoopbackHttp && (host == "localhost" || host == "127.0.0.1" || host == "::1")
+            else -> false
+        }
+    }
+
     companion object {
         val LITERTLM_SUPPORTED_ABIS: Set<String> = setOf("arm64-v8a", "x86_64")
+        private val SHA256_HEX_REGEX = Regex("^[0-9a-f]{64}$")
         const val MIN_LOCAL_DEVICE_RAM_MB = 3584L
         const val MIN_RUNTIME_AVAILABLE_RAM_MB = 512
         const val IMPORT_SAFETY_HEADROOM_BYTES = 64L * 1024L * 1024L

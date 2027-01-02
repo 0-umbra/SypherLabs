@@ -185,10 +185,18 @@ fun SettingsScreen(
                     )
                     SypherCard {
                         InfoRow(
-                            label = "Installed Bundles",
+                            label = if (uiState.localHardwareCapable) "Installed Bundles" else "Downloaded Bundles",
                             value = "${uiState.localModelCount} (${CuratedLocalModels.formatByteCount(uiState.localModelsDiskBytes)})",
                             mono = true,
                         )
+                        if (!uiState.localHardwareCapable) {
+                            Spacer(modifier = Modifier.height(6.dp))
+                            InfoRow(
+                                label = "Execution Support",
+                                value = "Unsupported Device (Blocked)",
+                                mono = true,
+                            )
+                        }
                         if (uiState.localCorruptedCount > 0) {
                             Spacer(modifier = Modifier.height(6.dp))
                             InfoRow(
