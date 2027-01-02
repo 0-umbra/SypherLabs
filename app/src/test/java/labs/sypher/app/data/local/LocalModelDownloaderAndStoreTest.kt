@@ -557,6 +557,23 @@ class LocalModelDownloaderAndStoreTest {
         assertTrue("Rollback must restore original v1 destination", dest2.readBytes().contentEquals(v1Bytes))
         assertFalse(bak2.exists())
 
+        // 2b. Synchronous error BEFORE backup rename must never delete existing destination
+        val preRenameFail = runCatching {
+            downloader.promotePartFile(
+                partFile = part2,
+                destinationFile = dest2,
+                expectedSizeBytes = v2Bytes.size.toLong(),
+                expectedSha256 = sha256(v2Bytes),
+            ) { stage ->
+                if (stage == PromotionStage.BEFORE_BACKUP_RENAME) {
+                    throw java.io.IOException("Simulated pre-rename error")
+                }
+            }
+        }
+        assertTrue(preRenameFail.isFailure)
+        assertTrue("Pre-rename error must leave v1 destination intact", dest2.readBytes().contentEquals(v1Bytes))
+        assertFalse(bak2.exists())
+
         // 3. Corrupt destination + corrupt backup -> recoverBackupForDestination fails with diagnostics and never overwrites
         val dir3 = File(tempFolder.root, "recover_both_corrupt").apply { mkdirs() }
         val dest3 = File(dir3, "model.litertlm").apply { writeBytes(ByteArray(256) { 0x01 }) }

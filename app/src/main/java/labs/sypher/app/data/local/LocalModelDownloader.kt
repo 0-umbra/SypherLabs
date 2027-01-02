@@ -560,55 +560,64 @@ class LocalModelDownloader(
         }
 
         var hasValidBackup = false
-        if (backupFile.exists()) {
-            val backupValid = isPreviousValid(backupFile)
-            if (destinationFile.exists()) {
-                val destValid = isPreviousValid(destinationFile)
-                if (destValid) {
-                    onStage(PromotionStage.BEFORE_BACKUP_RENAME)
-                    if (!destinationFile.renameTo(backupFile)) {
-                        backupFile.delete()
+        var destinationModified = false
+        try {
+            if (backupFile.exists()) {
+                val backupValid = isPreviousValid(backupFile)
+                if (destinationFile.exists()) {
+                    val destValid = isPreviousValid(destinationFile)
+                    if (destValid) {
+                        onStage(PromotionStage.BEFORE_BACKUP_RENAME)
                         if (!destinationFile.renameTo(backupFile)) {
-                            throw IOException("Unable to stage existing model file for atomic replacement.")
+                            backupFile.delete()
+                            if (!destinationFile.renameTo(backupFile)) {
+                                throw IOException("Unable to stage existing model file for atomic replacement.")
+                            }
                         }
-                    }
-                    hasValidBackup = true
-                    onStage(PromotionStage.AFTER_BACKUP_RENAME)
-                } else if (backupValid) {
-                    // Existing destination is corrupt while backup is valid: preserve verified backup.
-                    hasValidBackup = true
-                    if (corruptTmp.exists()) corruptTmp.delete()
-                    if (!destinationFile.renameTo(corruptTmp)) {
-                        destinationFile.delete()
+                        hasValidBackup = true
+                        destinationModified = true
+                        onStage(PromotionStage.AFTER_BACKUP_RENAME)
+                    } else if (backupValid) {
+                        // Existing destination is corrupt while backup is valid: preserve verified backup.
+                        hasValidBackup = true
+                        if (corruptTmp.exists()) corruptTmp.delete()
+                        if (!destinationFile.renameTo(corruptTmp)) {
+                            destinationFile.delete()
+                        }
+                        destinationModified = true
+                    } else {
+                        // Neither destination nor backup validates: quarantine corrupt destination,
+                        // retain corrupt backup until new destination verifies so diagnostics survive crash.
+                        if (corruptTmp.exists()) corruptTmp.delete()
+                        if (!destinationFile.renameTo(corruptTmp)) {
+                            destinationFile.delete()
+                        }
+                        destinationModified = true
                     }
                 } else {
-                    // Neither destination nor backup validates: quarantine corrupt destination,
-                    // retain corrupt backup until new destination verifies so diagnostics survive crash.
+                    hasValidBackup = backupValid
+                    destinationModified = true
+                }
+            } else if (destinationFile.exists()) {
+                if (isPreviousValid(destinationFile)) {
+                    onStage(PromotionStage.BEFORE_BACKUP_RENAME)
+                    if (!destinationFile.renameTo(backupFile)) {
+                        throw IOException("Unable to stage existing model file for atomic replacement.")
+                    }
+                    hasValidBackup = true
+                    destinationModified = true
+                    onStage(PromotionStage.AFTER_BACKUP_RENAME)
+                } else {
                     if (corruptTmp.exists()) corruptTmp.delete()
                     if (!destinationFile.renameTo(corruptTmp)) {
                         destinationFile.delete()
                     }
+                    destinationModified = true
                 }
             } else {
-                hasValidBackup = backupValid
+                destinationModified = true
             }
-        } else if (destinationFile.exists()) {
-            if (isPreviousValid(destinationFile)) {
-                onStage(PromotionStage.BEFORE_BACKUP_RENAME)
-                if (!destinationFile.renameTo(backupFile)) {
-                    throw IOException("Unable to stage existing model file for atomic replacement.")
-                }
-                hasValidBackup = true
-                onStage(PromotionStage.AFTER_BACKUP_RENAME)
-            } else {
-                if (corruptTmp.exists()) corruptTmp.delete()
-                if (!destinationFile.renameTo(corruptTmp)) {
-                    destinationFile.delete()
-                }
-            }
-        }
 
-        try {
             if (!partFile.renameTo(destinationFile)) {
                 if (stagingFile.exists()) stagingFile.delete()
                 FileInputStream(partFile).use { input ->
@@ -650,6 +659,9 @@ class LocalModelDownloader(
             if (err is SimulatedProcessTerminationError) throw err
 
             runCatching { if (stagingFile.exists()) stagingFile.delete() }
+            if (!destinationModified) {
+                throw err
+            }
 
             val destinationVerified = destinationFile.isFile &&
                 LocalModelRecovery.validateCandidateFile(
