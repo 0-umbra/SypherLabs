@@ -121,6 +121,16 @@ data class PromptStarter(
     val prompt: String,
 )
 
+enum class ChatUnavailableReason {
+    UNSPECIFIED,
+    LOCAL_DOWNLOADING,
+    LOCAL_INITIALIZING,
+    LOCAL_INIT_FAILED,
+    LOCAL_DEVICE_UNAVAILABLE,
+    CLOUD_UNAVAILABLE,
+    NO_ACTIVE_PROVIDER,
+}
+
 sealed interface ActiveChatSelection {
     data class Ready(
         val connection: ProviderConnectionProfile,
@@ -137,6 +147,8 @@ sealed interface ActiveChatSelection {
         val explanation: String,
         val configuredDraftCount: Int,
         val verifiedCount: Int,
+        val reason: ChatUnavailableReason = ChatUnavailableReason.UNSPECIFIED,
+        val transferProgress: LocalModelTransferState? = null,
     ) : ActiveChatSelection
 }
 

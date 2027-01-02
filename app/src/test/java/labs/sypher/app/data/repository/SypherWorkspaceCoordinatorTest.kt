@@ -26,14 +26,28 @@ import labs.sypher.app.domain.model.BillingTier
 import labs.sypher.app.domain.model.ChatDispatchResult
 import labs.sypher.app.domain.model.ChatMessageStatus
 import labs.sypher.app.domain.model.ChatRole
+import labs.sypher.app.domain.model.ChatUnavailableReason
 import labs.sypher.app.domain.model.CloudAuthResult
 import labs.sypher.app.domain.model.CloudAuthState
 import labs.sypher.app.domain.model.CloudCatalogState
 import labs.sypher.app.domain.model.ConnectionStatus
+import labs.sypher.app.domain.model.CorruptedLocalModel
 import labs.sypher.app.domain.model.CredentialStorageState
+import labs.sypher.app.domain.model.CuratedLocalModelSpec
+import labs.sypher.app.domain.model.CuratedLocalModels
+import labs.sypher.app.domain.model.DeviceHardwareProfile
 import labs.sypher.app.domain.model.DiscoveryCategory
 import labs.sypher.app.domain.model.FreeProviderPresetId
 import labs.sypher.app.domain.model.GuestTransferOutcome
+import labs.sypher.app.domain.model.LocalDownloadStatus
+import labs.sypher.app.domain.model.LocalEngineLifecycleState
+import labs.sypher.app.domain.model.LocalEngineStatus
+import labs.sypher.app.domain.model.LocalInstalledModel
+import labs.sypher.app.domain.model.LocalModelSourceType
+import labs.sypher.app.domain.model.LocalModelTransferState
+import labs.sypher.app.domain.model.LocalModelTrustState
+import labs.sypher.app.domain.model.LocalPromptFormat
+import labs.sypher.app.domain.model.LocalRuntimeBackend
 import labs.sypher.app.domain.model.ModelDescriptor
 import labs.sypher.app.domain.model.OAuthConnectionMetadata
 import labs.sypher.app.domain.model.OAuthExpiryState
@@ -44,6 +58,7 @@ import labs.sypher.app.domain.model.ProviderKind
 import labs.sypher.app.domain.model.ThemeMode
 import labs.sypher.app.domain.model.UserPreferences
 import labs.sypher.app.domain.repository.ConnectionMutationResult
+import labs.sypher.app.domain.repository.LocalModelRepository
 import labs.sypher.app.domain.repository.PreferencesRepository
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.Dispatcher
@@ -183,6 +198,7 @@ class SypherWorkspaceCoordinatorTest {
     private fun createCoordinator(
         buildUrl: String = cloudServer.url("").toString().trimEnd('/'),
         connRepo: FoundationConnectionRepository = connectionRepo,
+        localModelRepository: LocalModelRepository? = null,
     ): SypherWorkspaceCoordinator {
         val clientFactory = ProviderHttpClientFactory(
             baseClient = OkHttpClient.Builder()
@@ -200,6 +216,7 @@ class SypherWorkspaceCoordinatorTest {
             connectionRepository = connRepo,
             byokChatRepository = byokChatRepo,
             buildCloudBaseUrl = buildUrl,
+            localModelRepository = localModelRepository,
             scope = scope,
             clock = { System.currentTimeMillis() },
         )
@@ -1085,5 +1102,157 @@ class SypherWorkspaceCoordinatorTest {
         }
         assertEquals("openrouter/free", cloudReady.model.id)
         Unit
+    }
+
+    @Test
+    fun `Phase 14 coordinator classifies local downloading device ineligible init failed and keeps verified local Ready during init`() = runBlocking {
+        val installed = LocalInstalledModel(
+            id = CuratedLocalModels.QWEN3_0_6B_INT4.id,
+            displayName = CuratedLocalModels.QWEN3_0_6B_INT4.displayName,
+            filename = CuratedLocalModels.QWEN3_0_6B_INT4.filename,
+            filePath = "/tmp/qwen3.litertlm",
+            sizeBytes = CuratedLocalModels.QWEN3_0_6B_INT4.sizeBytes,
+            sha256 = CuratedLocalModels.QWEN3_0_6B_INT4.sha256,
+            contextLengthTokens = 4096,
+            estimatedRamMb = 2123,
+            supportsGpu = true,
+            promptFormat = LocalPromptFormat.CHAT_ML,
+            sourceType = LocalModelSourceType.CURATED_DOWNLOAD,
+            licenseLabel = "Apache-2.0",
+            installedAtEpochMs = 1L,
+        )
+
+        val installedFlow = MutableStateFlow<List<LocalInstalledModel>>(emptyList())
+        val corruptedFlow = MutableStateFlow<List<CorruptedLocalModel>>(emptyList())
+        val transfersFlow = MutableStateFlow<Map<String, LocalModelTransferState>>(
+            mapOf(
+                installed.id to LocalModelTransferState(
+                    modelId = installed.id,
+                    displayName = installed.displayName,
+                    status = LocalDownloadStatus.DOWNLOADING,
+                    bytesDownloaded = 100L * 1024L * 1024L,
+                    totalBytes = installed.sizeBytes,
+                ),
+            ),
+        )
+        val backendFlow = MutableStateFlow(LocalRuntimeBackend.AUTO)
+        val engineStatusFlow = MutableStateFlow(LocalEngineStatus())
+        var hw = DeviceHardwareProfile(
+            supportedAbis = listOf("arm64-v8a"),
+            isAbiSupported = true,
+            totalRamMb = 6144L,
+            availableRamMb = 3072L,
+            availableDiskBytes = 8L * 1024L * 1024L * 1024L,
+        )
+
+        val fakeLocalRepo = object : LocalModelRepository {
+            override val curatedCatalog = CuratedLocalModels.ALL
+            override val installedModels = installedFlow
+            override val corruptedModels = corruptedFlow
+            override val transferStates = transfersFlow
+            override val runtimeBackend = backendFlow
+            override val engineStatus = engineStatusFlow
+            override fun hardwareProfile() = hw
+            override fun startDownload(spec: CuratedLocalModelSpec) = Unit
+            override fun cancelDownload(modelId: String, discardPartial: Boolean) = Unit
+            override suspend fun cancelDownloadAndAwait(modelId: String, discardPartial: Boolean) = Unit
+            override suspend fun importLocalModelFile(
+                uri: android.net.Uri,
+                displayNameOverride: String?,
+                promptFormat: LocalPromptFormat?,
+            ) = Result.failure<LocalInstalledModel>(UnsupportedOperationException())
+            override suspend fun deleteInstalledModel(modelId: String) = Unit
+            override suspend fun setRuntimeBackend(backend: LocalRuntimeBackend) = Unit
+            override suspend fun clearAll() = Unit
+        }
+
+        val localStore = InMemoryConnectionProfileStore()
+        val localConnRepo = FoundationConnectionRepository(
+            store = localStore,
+            gatewayRegistry = Phase2ProviderGatewayRegistry(vault),
+            credentialVault = vault,
+            clock = { 100L },
+        )
+        val coord = createCoordinator(
+            buildUrl = "",
+            connRepo = localConnRepo,
+            localModelRepository = fakeLocalRepo,
+        )
+
+        // 1. Active local download with no verified connection -> LOCAL_DOWNLOADING
+        val downloadingSel = withTimeout(5_000) {
+            coord.activeSelection.first {
+                it is ActiveChatSelection.Unavailable && it.reason == ChatUnavailableReason.LOCAL_DOWNLOADING
+            } as ActiveChatSelection.Unavailable
+        }
+        assertNotNull(downloadingSel.transferProgress)
+        assertTrue(downloadingSel.headline.contains("Downloading"))
+
+        // 2. Engine init failure with no ready connection -> LOCAL_INIT_FAILED
+        transfersFlow.value = emptyMap()
+        corruptedFlow.value = listOf(CorruptedLocalModel(installed, "SHA-256 verification failed"))
+        val initFailedSel = withTimeout(5_000) {
+            coord.activeSelection.first {
+                it is ActiveChatSelection.Unavailable && it.reason == ChatUnavailableReason.LOCAL_INIT_FAILED
+            } as ActiveChatSelection.Unavailable
+        }
+        assertTrue(initFailedSel.explanation.contains("SHA-256"))
+
+        // 3. Verified local connection + engineStatus transitioning INITIALIZING -> READY must preserve ActiveChatSelection.Ready
+        corruptedFlow.value = emptyList()
+        installedFlow.value = listOf(installed)
+        localStore.upsert(
+            ProviderConnectionProfile(
+                id = "conn-local-p14",
+                displayName = "On-Device Local AI",
+                kind = ProviderKind.LOCAL_INFERENCE,
+                baseUrl = "local://litert-lm",
+                authScheme = AuthScheme.NONE_LOCAL,
+                credentialState = CredentialStorageState.NOT_REQUIRED,
+                status = ConnectionStatus.VERIFIED,
+                notes = "",
+                createdAtEpochMs = 100L,
+                billingMode = BillingMode.FREE_ONLY,
+                billingTier = BillingTier.FREE,
+                billingConfidence = BillingConfidence.VERIFIED_ZERO_PRICE,
+                availabilityState = AvailabilityState.AVAILABLE,
+                discoveredModels = listOf(
+                    ModelDescriptor(
+                        id = installed.id,
+                        displayName = installed.displayName,
+                        sourceConnectionId = "conn-local-p14",
+                        sourceConnectionName = "On-Device Local AI",
+                        category = DiscoveryCategory.ON_DEVICE,
+                        billingTier = BillingTier.FREE,
+                        billingConfidence = BillingConfidence.VERIFIED_ZERO_PRICE,
+                    ),
+                ),
+            ),
+        )
+        prefsRepo.setActiveSelection("conn-local-p14", installed.id)
+        engineStatusFlow.value = LocalEngineStatus(
+            lifecycleState = LocalEngineLifecycleState.INITIALIZING,
+            modelId = installed.id,
+        )
+        val readyDuringInit = withTimeout(5_000) {
+            coord.activeSelection.first { it is ActiveChatSelection.Ready } as ActiveChatSelection.Ready
+        }
+        assertEquals(installed.id, readyDuringInit.model.id)
+
+        // 4. Device RAM blocker -> LOCAL_DEVICE_UNAVAILABLE
+        hw = DeviceHardwareProfile(
+            supportedAbis = listOf("arm64-v8a"),
+            isAbiSupported = true,
+            totalRamMb = 2048L,
+            availableRamMb = 800L,
+        )
+        installedFlow.value = emptyList()
+        localStore.remove("conn-local-p14")
+        val deviceBlockedSel = withTimeout(5_000) {
+            coord.activeSelection.first {
+                it is ActiveChatSelection.Unavailable && it.reason == ChatUnavailableReason.LOCAL_DEVICE_UNAVAILABLE
+            } as ActiveChatSelection.Unavailable
+        }
+        assertEquals(ChatUnavailableReason.LOCAL_DEVICE_UNAVAILABLE, deviceBlockedSel.reason)
     }
 }

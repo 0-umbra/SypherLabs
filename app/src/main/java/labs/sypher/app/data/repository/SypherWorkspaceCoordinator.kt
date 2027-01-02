@@ -13,6 +13,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -37,6 +38,7 @@ import labs.sypher.app.domain.model.ChatDispatchResult
 import labs.sypher.app.domain.model.ChatMessage
 import labs.sypher.app.domain.model.ChatMessageStatus
 import labs.sypher.app.domain.model.ChatRole
+import labs.sypher.app.domain.model.ChatUnavailableReason
 import labs.sypher.app.domain.model.CloudAccessMode
 import labs.sypher.app.domain.model.CloudAuthResult
 import labs.sypher.app.domain.model.CloudAuthState
@@ -44,18 +46,29 @@ import labs.sypher.app.domain.model.CloudCatalogState
 import labs.sypher.app.domain.model.CloudConversationSummary
 import labs.sypher.app.domain.model.CloudEndpointInfo
 import labs.sypher.app.domain.model.CloudQuotaStatus
+import labs.sypher.app.domain.model.CorruptedLocalModel
+import labs.sypher.app.domain.model.CuratedLocalModels
+import labs.sypher.app.domain.model.DeviceHardwareProfile
 import labs.sypher.app.domain.model.GatewayChatMessage
 import labs.sypher.app.domain.model.GatewayFailure
 import labs.sypher.app.domain.model.GatewayMessageRole
 import labs.sypher.app.domain.model.GatewayStreamEvent
-import labs.sypher.app.domain.model.OAuthExpiryState
 import labs.sypher.app.domain.model.GatewayUsage
 import labs.sypher.app.domain.model.GuestTransferOffer
 import labs.sypher.app.domain.model.GuestTransferOutcome
+import labs.sypher.app.domain.model.LocalDownloadStatus
+import labs.sypher.app.domain.model.LocalEngineLifecycleState
+import labs.sypher.app.domain.model.LocalEngineStatus
+import labs.sypher.app.domain.model.LocalInstalledModel
+import labs.sypher.app.domain.model.LocalModelTransferState
+import labs.sypher.app.domain.model.LocalRuntimeBackend
 import labs.sypher.app.domain.model.ModelDescriptor
+import labs.sypher.app.domain.model.OAuthExpiryState
 import labs.sypher.app.domain.model.PromptStarter
+import labs.sypher.app.domain.model.ProviderKind
 import labs.sypher.app.domain.repository.ChatRepository
 import labs.sypher.app.domain.repository.ConnectionRepository
+import labs.sypher.app.domain.repository.LocalModelRepository
 import labs.sypher.app.domain.repository.PreferencesRepository
 import labs.sypher.app.domain.repository.SypherCloudRepository
 import java.util.UUID
@@ -67,6 +80,7 @@ internal class SypherWorkspaceCoordinator(
     private val preferencesRepository: PreferencesRepository,
     private val connectionRepository: ConnectionRepository,
     private val byokChatRepository: ChatRepository,
+    private val localModelRepository: LocalModelRepository? = null,
     private val buildCloudBaseUrl: String = BuildConfig.SYPHER_CLOUD_BASE_URL,
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
     private val maxAssistantBufferChars: Int = 512 * 1024,
@@ -213,13 +227,50 @@ internal class SypherWorkspaceCoordinator(
         }
     }
 
+    private data class LocalRuntimeSnapshot(
+        val hasLocalRepository: Boolean = false,
+        val installedModels: List<LocalInstalledModel> = emptyList(),
+        val corruptedModels: List<CorruptedLocalModel> = emptyList(),
+        val transferStates: Map<String, LocalModelTransferState> = emptyMap(),
+        val engineStatus: LocalEngineStatus = LocalEngineStatus(),
+        val preferredBackend: LocalRuntimeBackend = LocalRuntimeBackend.AUTO,
+        val hardwareProfile: DeviceHardwareProfile = DeviceHardwareProfile(),
+    ) {
+        val activeTransfer: LocalModelTransferState?
+            get() = transferStates.values.firstOrNull {
+                it.status == LocalDownloadStatus.DOWNLOADING || it.status == LocalDownloadStatus.VERIFYING
+            }
+    }
+
+    private val localRuntimeFlow: Flow<LocalRuntimeSnapshot> = if (localModelRepository == null) {
+        flowOf(LocalRuntimeSnapshot())
+    } else {
+        combine(
+            localModelRepository.installedModels,
+            localModelRepository.corruptedModels,
+            localModelRepository.transferStates,
+            localModelRepository.engineStatus,
+            localModelRepository.runtimeBackend,
+        ) { installed, corrupted, transfers, engineStatus, backend ->
+            LocalRuntimeSnapshot(
+                hasLocalRepository = true,
+                installedModels = installed,
+                corruptedModels = corrupted,
+                transferStates = transfers,
+                engineStatus = engineStatus,
+                preferredBackend = backend,
+                hardwareProfile = localModelRepository.hardwareProfile(),
+            )
+        }
+    }
+
     override val activeSelection: Flow<ActiveChatSelection> = combine(
         preferencesRepository.preferences,
         connectionRepository.connections,
         cloudCatalogMutable,
         authState,
-        endpointInfo,
-    ) { prefs, connections, cloudCatalog, auth, endpoint ->
+        combine(endpointInfo, localRuntimeFlow) { ep, local -> ep to local },
+    ) { prefs, connections, cloudCatalog, auth, (endpoint, local) ->
         val now = clock()
         val verifiedByok = connections.filter { it.isVerified }
         val pinnedConnectionId = prefs.activeConnectionId
@@ -232,12 +283,66 @@ internal class SypherWorkspaceCoordinator(
         }
 
         if (pinnedConn != null) {
+            if (pinnedConn.kind == ProviderKind.LOCAL_INFERENCE && local.hasLocalRepository) {
+                val transfer = local.activeTransfer
+                if (!pinnedConn.isVerified) {
+                    if (transfer != null) {
+                        val actionLabel = if (transfer.status == LocalDownloadStatus.VERIFYING) {
+                            "Verifying"
+                        } else {
+                            "Downloading"
+                        }
+                        return@combine ActiveChatSelection.Unavailable(
+                            headline = "$actionLabel ${transfer.displayName}",
+                            explanation = "${CuratedLocalModels.formatByteCount(transfer.bytesDownloaded)} / ${CuratedLocalModels.formatByteCount(transfer.totalBytes)} downloaded for offline inference.",
+                            configuredDraftCount = connections.size,
+                            verifiedCount = verifiedByok.size,
+                            reason = ChatUnavailableReason.LOCAL_DOWNLOADING,
+                            transferProgress = transfer,
+                        )
+                    }
+                    local.hardwareProfile.hardwareBlockerSummary()?.let { blocker ->
+                        return@combine ActiveChatSelection.Unavailable(
+                            headline = "Local AI Unavailable on This Device",
+                            explanation = blocker,
+                            configuredDraftCount = connections.size,
+                            verifiedCount = verifiedByok.size,
+                            reason = ChatUnavailableReason.LOCAL_DEVICE_UNAVAILABLE,
+                        )
+                    }
+                    if (local.engineStatus.lifecycleState == LocalEngineLifecycleState.FAILED) {
+                        return@combine ActiveChatSelection.Unavailable(
+                            headline = "Local Model Failed to Initialize",
+                            explanation = local.engineStatus.errorMessage
+                                ?: "On-device LiteRT-LM runtime failed to initialize the selected model.",
+                            configuredDraftCount = connections.size,
+                            verifiedCount = verifiedByok.size,
+                            reason = ChatUnavailableReason.LOCAL_INIT_FAILED,
+                        )
+                    }
+                    local.corruptedModels.firstOrNull()?.let { broken ->
+                        return@combine ActiveChatSelection.Unavailable(
+                            headline = "Local Model Bundle Corrupted",
+                            explanation = broken.reason,
+                            configuredDraftCount = connections.size,
+                            verifiedCount = verifiedByok.size,
+                            reason = ChatUnavailableReason.LOCAL_INIT_FAILED,
+                        )
+                    }
+                }
+            }
+
             if (!pinnedConn.isVerified) {
                 return@combine ActiveChatSelection.Unavailable(
                     headline = "Pinned Connection Not Verified",
                     explanation = "\"${pinnedConn.displayName}\" is not verified yet. Run Test Connection in Connections or switch models.",
                     configuredDraftCount = connections.size,
                     verifiedCount = verifiedByok.size,
+                    reason = if (pinnedConn.kind == ProviderKind.LOCAL_INFERENCE) {
+                        ChatUnavailableReason.NO_ACTIVE_PROVIDER
+                    } else {
+                        ChatUnavailableReason.CLOUD_UNAVAILABLE
+                    },
                 )
             }
             if (pinnedConn.isAuthExpired(now)) {
@@ -251,6 +356,7 @@ internal class SypherWorkspaceCoordinator(
                     },
                     configuredDraftCount = connections.size,
                     verifiedCount = verifiedByok.size,
+                    reason = ChatUnavailableReason.CLOUD_UNAVAILABLE,
                 )
             }
             if (pinnedConn.discoveredModels.isEmpty()) {
@@ -261,6 +367,7 @@ internal class SypherWorkspaceCoordinator(
                         explanation = blocked.userMessage,
                         configuredDraftCount = connections.size,
                         verifiedCount = verifiedByok.size,
+                        reason = ChatUnavailableReason.CLOUD_UNAVAILABLE,
                     )
                 }
                 return@combine ActiveChatSelection.Unavailable(
@@ -268,6 +375,7 @@ internal class SypherWorkspaceCoordinator(
                     explanation = "\"${pinnedConn.displayName}\" has zero eligible models under ${pinnedConn.billingMode.name}. Refresh discovery or switch providers.",
                     configuredDraftCount = connections.size,
                     verifiedCount = verifiedByok.size,
+                    reason = ChatUnavailableReason.CLOUD_UNAVAILABLE,
                 )
             }
             val pinnedModelId = prefs.activeModelId
@@ -284,6 +392,7 @@ internal class SypherWorkspaceCoordinator(
                         explanation = blocked.userMessage,
                         configuredDraftCount = connections.size,
                         verifiedCount = verifiedByok.size,
+                        reason = ChatUnavailableReason.CLOUD_UNAVAILABLE,
                     )
                 }
             }
@@ -298,7 +407,30 @@ internal class SypherWorkspaceCoordinator(
                     explanation = failure.userMessage,
                     configuredDraftCount = connections.size,
                     verifiedCount = verifiedByok.size,
+                    reason = ChatUnavailableReason.CLOUD_UNAVAILABLE,
                 )
+            }
+            if (pinnedConn.kind == ProviderKind.LOCAL_INFERENCE && local.hasLocalRepository) {
+                val installed = local.installedModels.firstOrNull { it.id == model.id }
+                if (installed != null) {
+                    val runtimeCheck = local.hardwareProfile.evaluateRuntimeEligibility(
+                        modelDisplayName = installed.displayName,
+                        estimatedRamMb = installed.estimatedRamMb,
+                        recommendedMinDeviceRamMb = installed.recommendedMinDeviceRamMb,
+                        minAvailableRamMb = installed.minAvailableRamMb,
+                        requestedBackend = local.preferredBackend,
+                    )
+                    if (!runtimeCheck.isEligible) {
+                        return@combine ActiveChatSelection.Unavailable(
+                            headline = "Local AI Unavailable on This Device",
+                            explanation = runtimeCheck.primaryReason
+                                ?: "Device memory cannot safely run ${installed.displayName}.",
+                            configuredDraftCount = connections.size,
+                            verifiedCount = verifiedByok.size,
+                            reason = ChatUnavailableReason.LOCAL_DEVICE_UNAVAILABLE,
+                        )
+                    }
+                }
             }
             return@combine ActiveChatSelection.Ready(pinnedConn, model)
         }
@@ -332,34 +464,122 @@ internal class SypherWorkspaceCoordinator(
             }
         }
 
-        val (headline, explanation) = when {
-            !endpoint.isConfigured && verifiedByok.isEmpty() -> {
-                "No Active AI Provider" to
-                    "No Sypher Cloud gateway URL is configured in this build, and no BYOK endpoints are verified. Add a self-hosted Sypher Cloud URL in Account/Settings or verify a BYOK key in Connections."
+        val activeTransfer = local.activeTransfer
+        if (activeTransfer != null && !useCloudExplicit) {
+            val actionLabel = if (activeTransfer.status == LocalDownloadStatus.VERIFYING) {
+                "Verifying"
+            } else {
+                "Downloading"
             }
-            cloudCatalog is CloudCatalogState.Loading -> {
-                "Connecting to Sypher Cloud" to "Discovering enabled models from Sypher Cloud..."
+            return@combine ActiveChatSelection.Unavailable(
+                headline = "$actionLabel ${activeTransfer.displayName}",
+                explanation = "${CuratedLocalModels.formatByteCount(activeTransfer.bytesDownloaded)} / ${CuratedLocalModels.formatByteCount(activeTransfer.totalBytes)} downloaded for offline inference.",
+                configuredDraftCount = connections.size,
+                verifiedCount = verifiedByok.size,
+                reason = ChatUnavailableReason.LOCAL_DOWNLOADING,
+                transferProgress = activeTransfer,
+            )
+        }
+
+        if (local.hasLocalRepository &&
+            !useCloudExplicit &&
+            local.engineStatus.lifecycleState == LocalEngineLifecycleState.FAILED &&
+            local.installedModels.isNotEmpty()
+        ) {
+            return@combine ActiveChatSelection.Unavailable(
+                headline = "Local Model Failed to Initialize",
+                explanation = local.engineStatus.errorMessage
+                    ?: "On-device LiteRT-LM runtime failed to initialize the downloaded model.",
+                configuredDraftCount = connections.size,
+                verifiedCount = verifiedByok.size,
+                reason = ChatUnavailableReason.LOCAL_INIT_FAILED,
+            )
+        }
+
+        if (local.hasLocalRepository && !useCloudExplicit && local.corruptedModels.isNotEmpty()) {
+            val broken = local.corruptedModels.first()
+            return@combine ActiveChatSelection.Unavailable(
+                headline = "Local Model Bundle Corrupted",
+                explanation = broken.reason,
+                configuredDraftCount = connections.size,
+                verifiedCount = verifiedByok.size,
+                reason = ChatUnavailableReason.LOCAL_INIT_FAILED,
+            )
+        }
+
+        if (local.hasLocalRepository &&
+            !useCloudExplicit &&
+            (!endpoint.isConfigured || local.installedModels.isNotEmpty() || connections.any { it.kind == ProviderKind.LOCAL_INFERENCE })
+        ) {
+            local.hardwareProfile.hardwareBlockerSummary()?.let { blocker ->
+                return@combine ActiveChatSelection.Unavailable(
+                    headline = "Local AI Unavailable on This Device",
+                    explanation = blocker,
+                    configuredDraftCount = connections.size,
+                    verifiedCount = verifiedByok.size,
+                    reason = ChatUnavailableReason.LOCAL_DEVICE_UNAVAILABLE,
+                )
             }
-            cloudCatalog is CloudCatalogState.Error -> {
-                "Sypher Cloud Unavailable" to cloudCatalog.message
+            val firstInstalled = local.installedModels.firstOrNull()
+            if (firstInstalled != null) {
+                val runtimeCheck = local.hardwareProfile.evaluateRuntimeEligibility(
+                    modelDisplayName = firstInstalled.displayName,
+                    estimatedRamMb = firstInstalled.estimatedRamMb,
+                    recommendedMinDeviceRamMb = firstInstalled.recommendedMinDeviceRamMb,
+                    minAvailableRamMb = firstInstalled.minAvailableRamMb,
+                    requestedBackend = local.preferredBackend,
+                )
+                if (!runtimeCheck.isEligible) {
+                    return@combine ActiveChatSelection.Unavailable(
+                        headline = "Local AI Unavailable on This Device",
+                        explanation = runtimeCheck.primaryReason
+                            ?: "Device memory cannot safely run ${firstInstalled.displayName}.",
+                        configuredDraftCount = connections.size,
+                        verifiedCount = verifiedByok.size,
+                        reason = ChatUnavailableReason.LOCAL_DEVICE_UNAVAILABLE,
+                    )
+                }
             }
-            cloudCatalog is CloudCatalogState.Empty -> {
-                "No Cloud Models Enabled" to cloudCatalog.reason
-            }
-            verifiedByok.any { it.isAuthExpired(now) } -> {
-                "OAuth Credential Expired" to
-                    "Your OAuth credential has expired. Re-authorize in Connections (no refresh token is issued)."
-            }
-            else -> {
-                "No Verified Provider" to
-                    "Verify a BYOK connection in Connections or configure Sypher Cloud to start chatting."
-            }
+        }
+
+        val (headline, explanation, reason) = when {
+            !endpoint.isConfigured && verifiedByok.isEmpty() -> Triple(
+                "No Active AI Provider",
+                "No Sypher Cloud gateway URL is configured in this build, and no local or BYOK providers are ready. Download an offline model or add a connection in Connections.",
+                ChatUnavailableReason.NO_ACTIVE_PROVIDER,
+            )
+            cloudCatalog is CloudCatalogState.Loading -> Triple(
+                "Connecting to Sypher Cloud",
+                "Discovering enabled models from Sypher Cloud...",
+                ChatUnavailableReason.CLOUD_UNAVAILABLE,
+            )
+            cloudCatalog is CloudCatalogState.Error -> Triple(
+                "Sypher Cloud Unavailable",
+                cloudCatalog.message,
+                ChatUnavailableReason.CLOUD_UNAVAILABLE,
+            )
+            cloudCatalog is CloudCatalogState.Empty -> Triple(
+                "No Cloud Models Enabled",
+                cloudCatalog.reason,
+                ChatUnavailableReason.CLOUD_UNAVAILABLE,
+            )
+            verifiedByok.any { it.isAuthExpired(now) } -> Triple(
+                "OAuth Credential Expired",
+                "Your OAuth credential has expired. Re-authorize in Connections (no refresh token is issued).",
+                ChatUnavailableReason.CLOUD_UNAVAILABLE,
+            )
+            else -> Triple(
+                "No Verified Provider",
+                "Verify a BYOK connection, download an on-device model in Connections, or configure Sypher Cloud to start chatting.",
+                ChatUnavailableReason.NO_ACTIVE_PROVIDER,
+            )
         }
         ActiveChatSelection.Unavailable(
             headline = headline,
             explanation = explanation,
             configuredDraftCount = connections.size,
             verifiedCount = verifiedByok.size,
+            reason = reason,
         )
     }
 

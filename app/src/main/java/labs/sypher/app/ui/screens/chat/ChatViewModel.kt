@@ -15,11 +15,15 @@ import labs.sypher.app.domain.model.ChatMessage
 import labs.sypher.app.domain.model.CloudAuthState
 import labs.sypher.app.domain.model.CloudCatalogState
 import labs.sypher.app.domain.model.CloudConversationSummary
+import labs.sypher.app.domain.model.CuratedLocalModels
+import labs.sypher.app.domain.model.LocalModelAvailability
 import labs.sypher.app.domain.model.ModelDescriptor
 import labs.sypher.app.domain.model.PromptStarter
 import labs.sypher.app.domain.model.ProviderConnectionProfile
+import labs.sypher.app.domain.model.ProviderKind
 import labs.sypher.app.domain.repository.ChatRepository
 import labs.sypher.app.domain.repository.ConnectionRepository
+import labs.sypher.app.domain.repository.LocalModelRepository
 import labs.sypher.app.domain.repository.PreferencesRepository
 import labs.sypher.app.domain.repository.SypherCloudRepository
 
@@ -50,6 +54,7 @@ data class ChatUiState(
     val conversationError: String? = null,
     val showChatsDrawer: Boolean = false,
     val isGuestBannerDismissed: Boolean = false,
+    val localAvailability: LocalModelAvailability = LocalModelAvailability.NotInstalled,
 ) {
     val canSend: Boolean
         get() = (activeSelection is ActiveChatSelection.Ready || activeSelection is ActiveChatSelection.CloudReady) &&
@@ -61,6 +66,7 @@ class ChatViewModel(
     connectionRepository: ConnectionRepository,
     private val preferencesRepository: PreferencesRepository,
     private val sypherCloudRepository: SypherCloudRepository? = null,
+    private val localModelRepository: LocalModelRepository? = null,
 ) : ViewModel() {
 
     private val composerText = MutableStateFlow("")
@@ -153,13 +159,42 @@ class ChatViewModel(
         val dismissed: Boolean,
     )
 
+    private val localAvailabilityFlow = if (localModelRepository == null) {
+        flowOf<LocalModelAvailability>(LocalModelAvailability.NotInstalled)
+    } else {
+        combine(
+            combine(
+                localModelRepository.installedModels,
+                localModelRepository.corruptedModels,
+                localModelRepository.transferStates,
+            ) { installed, corrupted, transfers -> Triple(installed, corrupted, transfers) },
+            combine(
+                localModelRepository.runtimeBackend,
+                localModelRepository.engineStatus,
+                preferencesRepository.preferences,
+            ) { backend, engineStatus, prefs -> Triple(backend, engineStatus, prefs) },
+        ) { (installed, corrupted, transfers), (backend, engineStatus, prefs) ->
+            CuratedLocalModels.resolveAvailability(
+                hardware = localModelRepository.hardwareProfile(),
+                installedModels = installed,
+                selectedModelId = prefs.activeModelId,
+                preferredBackend = backend,
+                transferStates = transfers,
+                engineStatus = engineStatus,
+                corruptedModels = corrupted,
+            )
+        }
+    }
+
     val uiState: StateFlow<ChatUiState> = combine(
         chatRepository.activeSelection,
         connectionRepository.connections,
         chatRepository.messages,
         chatRepository.isStreaming,
-        combine(localUiFlags, cloudSnapshotFlow) { local, cloud -> local to cloud },
-    ) { selection, connections, messages, streaming, (local, cloud) ->
+        combine(localUiFlags, cloudSnapshotFlow, localAvailabilityFlow) { local, cloud, localAvail ->
+            Triple(local, cloud, localAvail)
+        },
+    ) { selection, connections, messages, streaming, (local, cloud, localAvail) ->
         ChatUiState(
             activeSelection = selection,
             verifiedConnections = connections.filter { it.isVerified && it.discoveredModels.isNotEmpty() },
@@ -182,6 +217,7 @@ class ChatViewModel(
             conversationError = cloud.conversationError,
             showChatsDrawer = local.drawer,
             isGuestBannerDismissed = cloud.isGuestBannerDismissed,
+            localAvailability = localAvail,
         )
     }.stateIn(
         scope = viewModelScope,
@@ -348,6 +384,32 @@ class ChatViewModel(
     fun retryCloudCatalog() {
         viewModelScope.launch {
             sypherCloudRepository?.refreshModels(force = true)
+        }
+    }
+
+    fun warmupLocalModel() {
+        val repo = localModelRepository ?: return
+        viewModelScope.launch {
+            val ready = uiState.value.activeSelection as? ActiveChatSelection.Ready
+            val targetId = if (ready?.connection?.kind == ProviderKind.LOCAL_INFERENCE) {
+                ready.model.id
+            } else {
+                (uiState.value.localAvailability as? LocalModelAvailability.InitializationFailed)?.model?.id
+                    ?: (uiState.value.localAvailability as? LocalModelAvailability.Ready)?.model?.id
+            }
+            val result = repo.warmupModel(targetId)
+            result.onFailure { err ->
+                validationError.value = err.message ?: "Failed to initialize local model."
+            }.onSuccess {
+                validationError.value = null
+            }
+        }
+    }
+
+    fun unloadLocalModel() {
+        val repo = localModelRepository ?: return
+        viewModelScope.launch {
+            repo.unloadActiveModel()
         }
     }
 }

@@ -11,13 +11,23 @@ import kotlinx.coroutines.launch
 import labs.sypher.app.domain.model.CloudAuthState
 import labs.sypher.app.domain.model.CloudCatalogState
 import labs.sypher.app.domain.model.CloudEndpointInfo
+import labs.sypher.app.domain.model.CorruptedLocalModel
+import labs.sypher.app.domain.model.CuratedLocalModels
+import labs.sypher.app.domain.model.DeviceHardwareProfile
+import labs.sypher.app.domain.model.LocalEngineStatus
+import labs.sypher.app.domain.model.LocalInstalledModel
+import labs.sypher.app.domain.model.LocalModelAvailability
+import labs.sypher.app.domain.model.LocalModelTransferState
+import labs.sypher.app.domain.model.LocalRuntimeBackend
 import labs.sypher.app.domain.model.ModelDescriptor
 import labs.sypher.app.domain.model.OnboardingStepId
+import labs.sypher.app.domain.model.ProviderKind
 import labs.sypher.app.domain.model.RoadmapMilestone
 import labs.sypher.app.domain.model.UserPreferences
 import labs.sypher.app.domain.model.WorkspaceReadiness
 import labs.sypher.app.domain.repository.AgentRepository
 import labs.sypher.app.domain.repository.ConnectionRepository
+import labs.sypher.app.domain.repository.LocalModelRepository
 import labs.sypher.app.domain.repository.PreferencesRepository
 import labs.sypher.app.domain.repository.SypherCloudRepository
 import labs.sypher.app.ui.state.AsyncState
@@ -32,6 +42,9 @@ data class DashboardUiData(
     val cloudEndpointInfo: CloudEndpointInfo = CloudEndpointInfo(),
     val cloudModelCount: Int = 0,
     val cloudCatalogState: CloudCatalogState = CloudCatalogState.Unconfigured,
+    val localModelCount: Int = 0,
+    val localAvailability: LocalModelAvailability = LocalModelAvailability.NotInstalled,
+    val localEngineStatus: LocalEngineStatus = LocalEngineStatus(),
 )
 
 class DashboardViewModel(
@@ -39,6 +52,7 @@ class DashboardViewModel(
     connectionRepository: ConnectionRepository,
     agentRepository: AgentRepository,
     private val sypherCloudRepository: SypherCloudRepository? = null,
+    private val localModelRepository: LocalModelRepository? = null,
 ) : ViewModel() {
 
     private val roadmapMilestones = listOf(
@@ -86,18 +100,72 @@ class DashboardViewModel(
         }
     }
 
-    val uiState: StateFlow<AsyncState<DashboardUiData>> = combine(
+    private val localRuntimeFlow = if (localModelRepository == null) {
+        flowOf(
+            LocalRuntimeDashboardSnapshot(
+                installed = emptyList(),
+                corrupted = emptyList(),
+                transfers = emptyMap(),
+                hardware = DeviceHardwareProfile(),
+                backend = LocalRuntimeBackend.AUTO,
+                engineStatus = LocalEngineStatus(),
+            ),
+        )
+    } else {
+        combine(
+            localModelRepository.installedModels,
+            localModelRepository.corruptedModels,
+            localModelRepository.transferStates,
+            localModelRepository.runtimeBackend,
+            localModelRepository.engineStatus,
+        ) { installed, corrupted, transfers, backend, engineStatus ->
+            LocalRuntimeDashboardSnapshot(
+                installed = installed,
+                corrupted = corrupted,
+                transfers = transfers,
+                hardware = localModelRepository.hardwareProfile(),
+                backend = backend,
+                engineStatus = engineStatus,
+            )
+        }
+    }
+
+    private val workspaceCoreFlow = combine(
         preferencesRepository.preferences,
         connectionRepository.connections,
         agentRepository.blueprints,
         cloudTripleFlow,
-    ) { prefs, connections, blueprints, (auth, endpoint, cloudCatalog) ->
+    ) { prefs, connections, blueprints, cloud ->
+        WorkspaceCoreSnapshot(prefs, connections, blueprints, cloud)
+    }
+
+    val uiState: StateFlow<AsyncState<DashboardUiData>> = combine(
+        workspaceCoreFlow,
+        localRuntimeFlow,
+    ) { core, local ->
+        val prefs = core.prefs
+        val connections = core.connections
+        val blueprints = core.blueprints
+        val (auth, endpoint, cloudCatalog) = core.cloud
         val verified = connections.filter { it.isVerified }
         val cloudModels = (cloudCatalog as? CloudCatalogState.Ready)?.models.orEmpty()
         val byokModelsCount = verified.sumOf { it.discoveredModels.size }
         val totalModels = cloudModels.size + byokModelsCount
 
+        val localAvailability = CuratedLocalModels.resolveAvailability(
+            hardware = local.hardware,
+            installedModels = local.installed,
+            selectedModelId = prefs.activeModelId,
+            preferredBackend = local.backend,
+            transferStates = local.transfers,
+            engineStatus = local.engineStatus,
+            corruptedModels = local.corrupted,
+        )
+
+        val activeLocalConn = verified.firstOrNull { it.id == prefs.activeConnectionId && it.kind == ProviderKind.LOCAL_INFERENCE }
         val activeModelLabel = when {
+            activeLocalConn != null && local.installed.isNotEmpty() ->
+                (local.installed.firstOrNull { it.id == prefs.activeModelId } ?: local.installed.first()).displayName
             prefs.activeConnectionId == ModelDescriptor.SYPHER_CLOUD_CONNECTION_ID && cloudModels.isNotEmpty() ->
                 (cloudModels.firstOrNull { it.id == prefs.activeModelId } ?: cloudModels.first()).id
             prefs.activeConnectionId == null && cloudModels.isNotEmpty() ->
@@ -107,6 +175,7 @@ class DashboardViewModel(
                     ?: verified.firstOrNull()
                 (activeConn?.discoveredModels?.firstOrNull { it.id == prefs.activeModelId }
                     ?: activeConn?.discoveredModels?.firstOrNull())?.id
+                    ?: local.installed.firstOrNull()?.displayName
             }
         }
 
@@ -118,7 +187,7 @@ class DashboardViewModel(
                 verified.isNotEmpty() || endpoint.isConfigured -> "0"
                 else -> "Pending"
             },
-            gatewayStatusLabel = if (cloudModels.isNotEmpty() || verified.isNotEmpty()) "Active" else "Idle",
+            gatewayStatusLabel = if (cloudModels.isNotEmpty() || verified.isNotEmpty() || local.installed.isNotEmpty()) "Active" else "Idle",
             savedAgentBlueprints = blueprints.size,
         )
         AsyncState.Ready(
@@ -132,12 +201,31 @@ class DashboardViewModel(
                 cloudEndpointInfo = endpoint,
                 cloudModelCount = cloudModels.size,
                 cloudCatalogState = cloudCatalog,
+                localModelCount = local.installed.size,
+                localAvailability = localAvailability,
+                localEngineStatus = local.engineStatus,
             ),
         )
     }.stateIn(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(5_000),
         initialValue = AsyncState.Loading,
+    )
+
+    private data class LocalRuntimeDashboardSnapshot(
+        val installed: List<LocalInstalledModel>,
+        val corrupted: List<CorruptedLocalModel>,
+        val transfers: Map<String, LocalModelTransferState>,
+        val hardware: DeviceHardwareProfile,
+        val backend: LocalRuntimeBackend,
+        val engineStatus: LocalEngineStatus,
+    )
+
+    private data class WorkspaceCoreSnapshot(
+        val prefs: UserPreferences,
+        val connections: List<labs.sypher.app.domain.model.ProviderConnectionProfile>,
+        val blueprints: List<labs.sypher.app.domain.model.AgentBlueprint>,
+        val cloud: Triple<CloudAuthState, CloudEndpointInfo, CloudCatalogState>,
     )
 
     fun toggleStep(stepId: OnboardingStepId) {

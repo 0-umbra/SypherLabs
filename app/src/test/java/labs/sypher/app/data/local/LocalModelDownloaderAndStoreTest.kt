@@ -52,8 +52,8 @@ class LocalModelDownloaderAndStoreTest {
 
     private fun createLiteRtLmPayload(size: Int, fillSeed: Int = 1): ByteArray =
         ByteArray(size) { idx -> ((idx * fillSeed + 7) % 251).toByte() }.also { bytes ->
-            val magic = "LITERTLM".toByteArray(Charsets.US_ASCII)
-            System.arraycopy(magic, 0, bytes, 0, magic.size)
+            val prefix = LocalModelIntegrity.buildValidHeaderPrefix()
+            System.arraycopy(prefix, 0, bytes, 0, minOf(prefix.size, bytes.size))
         }
 
     private fun sha256(bytes: ByteArray): String =
@@ -382,11 +382,213 @@ class LocalModelDownloaderAndStoreTest {
 
             assertTrue(customFile.delete())
             assertTrue(store.installedModels.first().isEmpty())
+            val corrupted = store.corruptedModels.first()
+            assertEquals(3, corrupted.size)
+            assertTrue(corrupted.any { it.model.id == "custom-1" })
+            assertEquals(3, store.getPersistedModels().size)
 
             store.clear()
             assertEquals(LocalRuntimeBackend.AUTO, store.runtimeBackend.first())
+            assertTrue(store.corruptedModels.first().isEmpty())
         } finally {
             dsScope.cancel()
         }
+    }
+
+    @Test
+    fun `LocalModelIntegrity validates 32 byte LiteRT LM container preamble bounds and semver comparison`() {
+        val valid = createLiteRtLmPayload(4096)
+        assertTrue(
+            LocalModelIntegrity.verifyHeaderBytes(
+                header = valid,
+                length = valid.size,
+                totalSizeBytes = valid.size.toLong(),
+            ) is LocalModelFormatCheck.ValidLiteRtLm,
+        )
+
+        val badVersion = valid.copyOf().apply {
+            this[8] = 2 // major_version = 2
+        }
+        val badVerResult = LocalModelIntegrity.verifyHeaderBytes(
+            header = badVersion,
+            length = badVersion.size,
+            totalSizeBytes = badVersion.size.toLong(),
+        )
+        assertTrue(badVerResult is LocalModelFormatCheck.Invalid)
+        assertTrue((badVerResult as LocalModelFormatCheck.Invalid).userMessage.contains("major version"))
+
+        val badHeaderEnd = LocalModelIntegrity.buildValidHeaderPrefix(
+            headerEndOffset = 20_000L, // > 16384 max bound
+        ) + ByteArray(4096 - LocalModelIntegrity.LITERTLM_HEADER_PREAMBLE_BYTES)
+        assertTrue(
+            LocalModelIntegrity.verifyHeaderBytes(
+                header = badHeaderEnd,
+                length = badHeaderEnd.size,
+                totalSizeBytes = 4096L,
+            ) is LocalModelFormatCheck.Invalid,
+        )
+
+        val truncatedHeader = LocalModelIntegrity.buildValidHeaderPrefix(
+            headerEndOffset = 512L,
+        ) + ByteArray(200) // file length < headerEndOffset
+        assertTrue(
+            LocalModelIntegrity.verifyHeaderBytes(
+                header = truncatedHeader,
+                length = truncatedHeader.size,
+                totalSizeBytes = truncatedHeader.size.toLong(),
+            ) is LocalModelFormatCheck.Invalid,
+        )
+
+        assertTrue(LocalModelIntegrity.compareSemver("0.21.0", "0.19.0") > 0)
+        assertEquals(0, LocalModelIntegrity.compareSemver("0.21", "0.21.0"))
+        assertTrue(LocalModelIntegrity.compareSemver("0.21.0", "0.22.0") < 0)
+    }
+
+    @Test
+    fun `downloader discards corrupted part before resuming and rejects mismatched HTTP 206 Content Range`() = runTest {
+        val validPayload = createLiteRtLmPayload(4096, fillSeed = 11)
+        val expectedHash = sha256(validPayload)
+
+        val modelsDir = File(tempFolder.root, "models_corrupt_part").apply { mkdirs() }
+        val dest = File(modelsDir, "recover.litertlm")
+        // Write bogus HTML .part file -> downloader must delete stale .part and restart from byte 0
+        File(modelsDir, "recover.litertlm.part").writeText("<html>corrupted partial</html>")
+
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Length", validPayload.size.toString())
+                .setBody(Buffer().write(validPayload)),
+        )
+
+        val downloader = LocalModelDownloader(
+            baseClient = OkHttpClient(),
+            allowLoopbackHttpForTesting = true,
+            diskSpaceProvider = { 500L * 1024L * 1024L },
+        )
+        val recoverResult = downloader.download(
+            url = server.url("/recover.litertlm").toString(),
+            destinationFile = dest,
+            expectedSizeBytes = validPayload.size.toLong(),
+            expectedSha256 = expectedHash,
+            onProgress = {},
+        )
+        assertTrue("Expected recovery download success, got $recoverResult", recoverResult is ModelDownloadResult.Success)
+        val req1 = server.takeRequest()
+        assertNull("Corrupted .part should trigger clean GET without Range header", req1.getHeader("Range"))
+
+        // Now test mismatched HTTP 206 Content-Range start offset rejection
+        val modelsDir2 = File(tempFolder.root, "models_bad_range").apply { mkdirs() }
+        val dest2 = File(modelsDir2, "bad_range.litertlm")
+        File(modelsDir2, "bad_range.litertlm.part").writeBytes(validPayload.copyOfRange(0, 1024))
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(206)
+                .setHeader("Content-Range", "bytes 0-${validPayload.size - 1}/${validPayload.size}")
+                .setBody(Buffer().write(validPayload)),
+        )
+        val badRangeResult = downloader.download(
+            url = server.url("/bad-range.litertlm").toString(),
+            destinationFile = dest2,
+            expectedSizeBytes = validPayload.size.toLong(),
+            expectedSha256 = expectedHash,
+            onProgress = {},
+        )
+        assertTrue(badRangeResult is ModelDownloadResult.Failed)
+        assertTrue((badRangeResult as ModelDownloadResult.Failed).message.contains("Content-Range"))
+    }
+
+    @Test
+    fun `promotePartFile preserves valid pre-existing backup rolls back on error and surfaces dual corruption`() {
+        val downloader = LocalModelDownloader()
+
+        // 1a. Pre-existing valid .bak with missing destination must NEVER be deleted when promotion rejects invalid part
+        val dir1 = File(tempFolder.root, "promote_preserve_bak").apply { mkdirs() }
+        val v1Bytes = createLiteRtLmPayload(2048, fillSeed = 5)
+        val v2Bytes = createLiteRtLmPayload(4096, fillSeed = 9)
+        val dest1 = File(dir1, "model.litertlm")
+        val bak1 = File(dir1, "model.litertlm.bak").apply { writeBytes(v1Bytes) }
+        val badPart1 = File(dir1, "model.litertlm.part").apply { writeBytes(v2Bytes) }
+
+        val rejectedBadHash = runCatching {
+            downloader.promotePartFile(
+                partFile = badPart1,
+                destinationFile = dest1,
+                expectedSizeBytes = v2Bytes.size.toLong(),
+                expectedSha256 = "f".repeat(64), // mismatch -> must refuse before touching .bak
+            )
+        }
+        assertTrue(rejectedBadHash.isFailure)
+        assertTrue("Pre-existing valid .bak must survive rejected promotion", bak1.readBytes().contentEquals(v1Bytes))
+        assertFalse(dest1.exists())
+
+        // 1b. Pre-existing valid .bak with missing destination succeeds cleanly once verified part promotes
+        val okPromote = runCatching {
+            downloader.promotePartFile(
+                partFile = badPart1,
+                destinationFile = dest1,
+                expectedSizeBytes = v2Bytes.size.toLong(),
+                expectedSha256 = sha256(v2Bytes),
+            )
+        }
+        assertTrue(okPromote.isSuccess)
+        assertTrue(dest1.readBytes().contentEquals(v2Bytes))
+        assertFalse(bak1.exists())
+
+        // 2. Synchronous in-process rollback restores backup when promotion throws after backup rename
+        val dir2 = File(tempFolder.root, "promote_sync_rollback").apply { mkdirs() }
+        val dest2 = File(dir2, "model.litertlm").apply { writeBytes(v1Bytes) }
+        val bak2 = File(dir2, "model.litertlm.bak")
+        val part2 = File(dir2, "model.litertlm.part").apply { writeBytes(v2Bytes) }
+
+        val failedPromote = runCatching {
+            downloader.promotePartFile(
+                partFile = part2,
+                destinationFile = dest2,
+                expectedSizeBytes = v2Bytes.size.toLong(),
+                expectedSha256 = sha256(v2Bytes),
+            ) { stage ->
+                if (stage == PromotionStage.AFTER_BACKUP_RENAME) {
+                    throw java.io.IOException("Simulated promotion write error")
+                }
+            }
+        }
+        assertTrue(failedPromote.isFailure)
+        assertTrue("Rollback must restore original v1 destination", dest2.readBytes().contentEquals(v1Bytes))
+        assertFalse(bak2.exists())
+
+        // 2b. Synchronous error BEFORE backup rename must never delete existing destination
+        val preRenameFail = runCatching {
+            downloader.promotePartFile(
+                partFile = part2,
+                destinationFile = dest2,
+                expectedSizeBytes = v2Bytes.size.toLong(),
+                expectedSha256 = sha256(v2Bytes),
+            ) { stage ->
+                if (stage == PromotionStage.BEFORE_BACKUP_RENAME) {
+                    throw java.io.IOException("Simulated pre-rename error")
+                }
+            }
+        }
+        assertTrue(preRenameFail.isFailure)
+        assertTrue("Pre-rename error must leave v1 destination intact", dest2.readBytes().contentEquals(v1Bytes))
+        assertFalse(bak2.exists())
+
+        // 3. Corrupt destination + corrupt backup -> recoverBackupForDestination fails with diagnostics and never overwrites
+        val dir3 = File(tempFolder.root, "recover_both_corrupt").apply { mkdirs() }
+        val dest3 = File(dir3, "model.litertlm").apply { writeBytes(ByteArray(256) { 0x01 }) }
+        val bak3 = File(dir3, "model.litertlm.bak").apply { writeBytes(ByteArray(256) { 0x02 }) }
+        val outcome = LocalModelRecovery.recoverBackupForDestination(
+            destinationFile = dest3,
+            managedDirectory = dir3,
+            expectedSizeBytes = v1Bytes.size.toLong(),
+            expectedSha256 = sha256(v1Bytes),
+            verifySha256 = true,
+        )
+        assertTrue(outcome is BackupRecoveryOutcome.Failed)
+        val failure = outcome as BackupRecoveryOutcome.Failed
+        assertTrue(failure.summary.contains("corrupted", ignoreCase = true))
+        assertTrue(dest3.readBytes().contentEquals(ByteArray(256) { 0x01 }))
+        assertTrue(bak3.readBytes().contentEquals(ByteArray(256) { 0x02 }))
     }
 }

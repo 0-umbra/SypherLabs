@@ -17,11 +17,14 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
+import labs.sypher.app.data.local.DataStoreLocalModelStore
 import labs.sypher.app.data.local.DefaultLocalModelRepository
 import labs.sypher.app.data.local.InMemoryLocalModelStore
 import labs.sypher.app.data.local.LiteRtLmLocalInferenceEngine
 import labs.sypher.app.data.local.LocalModelDownloader
 import labs.sypher.app.data.local.LocalModelIntegrity
+import labs.sypher.app.data.local.PromotionStage
+import labs.sypher.app.data.local.SimulatedProcessTerminationError
 import labs.sypher.app.data.repository.DataStoreConnectionProfileStore
 import labs.sypher.app.data.repository.FoundationConnectionRepository
 import labs.sypher.app.data.repository.InMemoryChatHistoryStore
@@ -48,7 +51,10 @@ import labs.sypher.app.domain.model.GatewayMessageRole
 import labs.sypher.app.domain.model.GatewayProbeResult
 import labs.sypher.app.domain.model.GatewayStreamEvent
 import labs.sypher.app.domain.model.LocalDownloadStatus
+import labs.sypher.app.domain.model.LocalEngineLifecycleState
+import labs.sypher.app.domain.model.LocalEngineStatus
 import labs.sypher.app.domain.model.LocalInstalledModel
+import labs.sypher.app.domain.model.LocalModelContainerMetadata
 import labs.sypher.app.domain.model.LocalModelSourceType
 import labs.sypher.app.domain.model.LocalModelTrustState
 import labs.sypher.app.domain.model.LocalPromptFormat
@@ -133,16 +139,36 @@ class LocalInferenceGatewayAndRepositoryTest {
         ),
         private val streamedDeltas: List<String> = listOf("Hello ", "world ", "from ", "local"),
         private val completedText: String = "Hello world from local 🚀",
+        private val nativeReady: Boolean = true,
+        private val containerInspectOverride: ((File) -> Result<LocalModelContainerMetadata>)? = null,
     ) : LocalInferenceEngine {
         var lastRequest: LocalInferenceRunRequest? = null
         override var loadedModelId: String? = null
+        private val _status = kotlinx.coroutines.flow.MutableStateFlow(LocalEngineStatus())
+        override val engineStatus: kotlinx.coroutines.flow.StateFlow<LocalEngineStatus> = _status
         override fun hardwareProfile(): DeviceHardwareProfile = hw
-        override suspend fun preloadModel(model: LocalInstalledModel, preferredBackend: LocalRuntimeBackend): Result<Unit> =
-            Result.success(Unit).also { loadedModelId = model.id }
+        override fun isNativeRuntimeReady(): Boolean = nativeReady
+        override suspend fun inspectContainer(modelFile: File): Result<LocalModelContainerMetadata> =
+            containerInspectOverride?.invoke(modelFile) ?: super.inspectContainer(modelFile)
+
+        override suspend fun preloadModel(model: LocalInstalledModel, preferredBackend: LocalRuntimeBackend): Result<Unit> {
+            loadedModelId = model.id
+            _status.value = LocalEngineStatus(
+                lifecycleState = LocalEngineLifecycleState.READY,
+                modelId = model.id,
+                activeBackend = if (preferredBackend == LocalRuntimeBackend.AUTO) LocalRuntimeBackend.CPU else preferredBackend,
+            )
+            return Result.success(Unit)
+        }
 
         override fun streamChat(request: LocalInferenceRunRequest): Flow<LocalInferenceEngineEvent> = flow {
             lastRequest = request
             loadedModelId = request.model.id
+            _status.value = LocalEngineStatus(
+                lifecycleState = LocalEngineLifecycleState.READY,
+                modelId = request.model.id,
+                activeBackend = if (request.preferredBackend == LocalRuntimeBackend.AUTO) LocalRuntimeBackend.CPU else request.preferredBackend,
+            )
             emit(LocalInferenceEngineEvent.Started)
             streamedDeltas.forEach { emit(LocalInferenceEngineEvent.TokenDelta(it)) }
             emit(LocalInferenceEngineEvent.Completed(fullText = completedText, inputTokens = 28, outputTokens = 6))
@@ -150,6 +176,7 @@ class LocalInferenceGatewayAndRepositoryTest {
 
         override suspend fun unloadModel() {
             loadedModelId = null
+            _status.value = LocalEngineStatus()
         }
     }
 
@@ -169,8 +196,8 @@ class LocalInferenceGatewayAndRepositoryTest {
 
     private fun writeValidLiteRtLm(file: File, size: Int = 4096): Pair<Long, String> {
         val bytes = ByteArray(size) { ((it * 5 + 3) % 251).toByte() }.also {
-            val magic = "LITERTLM".toByteArray(Charsets.US_ASCII)
-            System.arraycopy(magic, 0, it, 0, magic.size)
+            val prefix = LocalModelIntegrity.buildValidHeaderPrefix()
+            System.arraycopy(prefix, 0, it, 0, minOf(prefix.size, it.size))
         }
         file.writeBytes(bytes)
         val sha = MessageDigest.getInstance("SHA-256").digest(bytes)
@@ -548,12 +575,16 @@ class LocalInferenceGatewayAndRepositoryTest {
         assertTrue(repo.installedModels.first().isEmpty())
 
         // Verify cancelDownloadAndAwait joins active job before deleting .part file
+        val slowBytes = ByteArray(4 * 1024 * 1024) { 1 }.also { buf ->
+            val prefix = LocalModelIntegrity.buildValidHeaderPrefix()
+            System.arraycopy(prefix, 0, buf, 0, prefix.size)
+        }
         val slowServer = MockWebServer().apply {
             start()
             enqueue(
                 MockResponse()
                     .setResponseCode(200)
-                    .setBody(Buffer().write(ByteArray(4 * 1024 * 1024) { 1 }))
+                    .setBody(Buffer().write(slowBytes))
                     .throttleBody(16 * 1024, 50, TimeUnit.MILLISECONDS),
             )
         }
@@ -689,9 +720,689 @@ class LocalInferenceGatewayAndRepositoryTest {
             val failed = msgs.last()
             assertEquals(ChatRole.ERROR, failed.role)
             assertTrue(failed.retryable)
-            assertTrue(failed.statusLabel.contains("Empty Response"))
+            assertTrue(failed.statusLabel.contains("Bad Response"))
+            assertTrue(failed.content.contains("without returning any response text"))
         } finally {
             dsScope.cancel()
+        }
+    }
+
+    @Test
+    fun `Phase 14 repository cleans stale staging artifacts detects corrupted models rejects incompatible imports and guards rapid restart`() = runBlocking {
+        val modelsDir = File(tempFolder.root, "repo_hygiene_models").apply { mkdirs() }
+        // Create stale orphan .part + stale .bak alongside a VERIFIED installed model + one valid catalog resumable .part
+        val orphanImportPart = File(modelsDir, "custom-abandoned.litertlm.part").apply { writeBytes(ByteArray(128) { 1 }) }
+        val healthyFile = File(modelsDir, "healthy-custom.litertlm")
+        val (healthySize, healthySha) = writeValidLiteRtLm(healthyFile)
+        val staleBak = File(modelsDir, "healthy-custom.litertlm.bak").apply { writeBytes(ByteArray(128) { 2 }) }
+        val unrelatedUserBak = File(modelsDir, "user-notes.bak").apply { writeText("preserve user notes") }
+        val invalidCatalogPart = File(modelsDir, "${CuratedLocalModels.QWEN3_0_6B_INT8.filename}.part").apply {
+            writeText("<html>invalid</html>")
+        }
+        val validCatalogPart = File(modelsDir, "${CuratedLocalModels.QWEN3_0_6B_INT4.filename}.part").apply {
+            val bytes = ByteArray(1024) { 7 }
+            val prefix = LocalModelIntegrity.buildValidHeaderPrefix()
+            System.arraycopy(prefix, 0, bytes, 0, prefix.size)
+            writeBytes(bytes)
+        }
+
+        val dsScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val ds: DataStore<Preferences> = PreferenceDataStoreFactory.create(
+            scope = dsScope,
+            produceFile = { tempFolder.newFile("phase14_repo_hygiene.preferences_pb") },
+        )
+        val store = DataStoreLocalModelStore(ds, verifyFilesExistOnDisk = true)
+        store.upsertInstalledModel(
+            LocalInstalledModel(
+                id = "healthy-custom-id",
+                displayName = "Healthy Custom Model",
+                filename = healthyFile.name,
+                filePath = healthyFile.absolutePath,
+                sizeBytes = healthySize,
+                sha256 = healthySha,
+                contextLengthTokens = 4096,
+                estimatedRamMb = 2000,
+                supportsGpu = false,
+                promptFormat = LocalPromptFormat.CHAT_ML,
+                sourceType = LocalModelSourceType.CUSTOM_IMPORT,
+                installedAtEpochMs = 1L,
+            ),
+        )
+        // Pre-seed a broken persisted model record whose file disappeared
+        store.upsertInstalledModel(
+            LocalInstalledModel(
+                id = "missing-broken-id",
+                displayName = "Broken Persisted Model",
+                filename = "gone.litertlm",
+                filePath = File(modelsDir, "gone.litertlm").absolutePath,
+                sizeBytes = 4096L,
+                sha256 = "a".repeat(64),
+                contextLengthTokens = 4096,
+                estimatedRamMb = 2000,
+                supportsGpu = false,
+                promptFormat = LocalPromptFormat.CHAT_ML,
+                sourceType = LocalModelSourceType.CUSTOM_IMPORT,
+                installedAtEpochMs = 1L,
+            ),
+        )
+
+        val repo = DefaultLocalModelRepository(
+            context = appContext,
+            store = store,
+            downloader = LocalModelDownloader(),
+            inferenceEngine = FakeLocalInferenceEngine(),
+            modelsDir = modelsDir,
+            repositoryScope = repoScope,
+        )
+
+        try {
+            repo.awaitStartupRecovery()
+            assertFalse("Orphaned custom-*.part must be deleted on startup", orphanImportPart.exists())
+            assertFalse("Stale *.bak next to verified destination must be deleted on startup", staleBak.exists())
+            assertTrue("Verified destination must remain intact", healthyFile.isFile)
+            assertTrue("Unrelated user .bak must never be deleted", unrelatedUserBak.isFile)
+            assertFalse("Corrupted catalog .part must be deleted on startup", invalidCatalogPart.exists())
+            assertTrue("Valid catalog .part must be preserved as resumable", validCatalogPart.exists())
+            val restored = repo.transferStates.value[CuratedLocalModels.QWEN3_0_6B_INT4.id]
+            assertEquals(LocalDownloadStatus.CANCELLED, restored?.status)
+            assertTrue(restored?.canResume == true)
+
+            // Verify corrupted record is surfaced & deletable even without backing file
+            assertEquals(1, repo.corruptedModels.first().size)
+            repo.deleteInstalledModel("missing-broken-id")
+            assertTrue(repo.corruptedModels.first().isEmpty())
+            assertEquals(1, repo.installedModels.first().size)
+        } finally {
+            dsScope.cancel()
+        }
+
+        // Verify container metadata inspection blocks embedding models and newer minRuntimeVersion
+        val validFile = File(tempFolder.root, "embedding_model.litertlm")
+        writeValidLiteRtLm(validFile)
+        val embeddingEngine = FakeLocalInferenceEngine(
+            containerInspectOverride = {
+                Result.success(
+                    LocalModelContainerMetadata(
+                        isLlm = false,
+                        isEmbedding = true,
+                        maxContextTokens = 512,
+                        minRuntimeVersion = "0.18.0",
+                    ),
+                )
+            },
+        )
+        val embeddingRepo = DefaultLocalModelRepository(
+            context = appContext,
+            store = InMemoryLocalModelStore(),
+            downloader = LocalModelDownloader(),
+            inferenceEngine = embeddingEngine,
+            modelsDir = modelsDir,
+            repositoryScope = repoScope,
+        )
+        val embedImport = embeddingRepo.importLocalModelFile(Uri.fromFile(validFile))
+        assertTrue(embedImport.isFailure)
+        assertTrue(embedImport.exceptionOrNull()?.message?.contains("embedding", ignoreCase = true) == true)
+
+        val futureVersionEngine = FakeLocalInferenceEngine(
+            containerInspectOverride = {
+                Result.success(
+                    LocalModelContainerMetadata(
+                        isLlm = true,
+                        maxContextTokens = 4096,
+                        minRuntimeVersion = "0.99.0",
+                    ),
+                )
+            },
+        )
+        val futureRepo = DefaultLocalModelRepository(
+            context = appContext,
+            store = InMemoryLocalModelStore(),
+            downloader = LocalModelDownloader(),
+            inferenceEngine = futureVersionEngine,
+            modelsDir = modelsDir,
+            repositoryScope = repoScope,
+        )
+        val futureImport = futureRepo.importLocalModelFile(Uri.fromFile(validFile))
+        assertTrue(futureImport.isFailure)
+        assertTrue(futureImport.exceptionOrNull()?.message?.contains("0.99.0") == true)
+
+        // Rapid start -> cancel -> restart generation guard keeps restarted download intact
+        val fastBytes = ByteArray(1024 * 1024) { 3 }.also { buf ->
+            val prefix = LocalModelIntegrity.buildValidHeaderPrefix()
+            System.arraycopy(prefix, 0, buf, 0, prefix.size)
+        }
+        val restartSha = MessageDigest.getInstance("SHA-256").digest(fastBytes)
+            .joinToString("") { "%02x".format(Locale.ROOT, it) }
+        val restartServer = MockWebServer().apply {
+            start()
+            enqueue(
+                MockResponse()
+                    .setResponseCode(200)
+                    .setBody(Buffer().write(fastBytes))
+                    .throttleBody(32 * 1024, 50, TimeUnit.MILLISECONDS),
+            )
+            enqueue(
+                MockResponse()
+                    .setResponseCode(200)
+                    .setBody(Buffer().write(fastBytes)),
+            )
+        }
+        try {
+            val spec = CuratedLocalModels.QWEN3_0_6B_INT4.copy(
+                id = "restart-guard-test",
+                filename = "restart_guard.litertlm",
+                downloadUrl = restartServer.url("/restart.litertlm").toString(),
+                sizeBytes = fastBytes.size.toLong(),
+                sha256 = restartSha,
+            )
+            val dlStore = InMemoryLocalModelStore()
+            val dlRepo = DefaultLocalModelRepository(
+                context = appContext,
+                store = dlStore,
+                downloader = LocalModelDownloader(
+                    baseClient = OkHttpClient(),
+                    allowLoopbackHttpForTesting = true,
+                    diskSpaceProvider = { 8L * 1024L * 1024L * 1024L },
+                ),
+                inferenceEngine = FakeLocalInferenceEngine(),
+                modelsDir = modelsDir,
+                repositoryScope = repoScope,
+            )
+            dlRepo.startDownload(spec)
+            delay(60)
+            dlRepo.cancelDownloadAndAwait(spec.id, discardPartial = true)
+            dlRepo.startDownload(spec)
+            val done = kotlinx.coroutines.withTimeout(10_000) {
+                dlRepo.installedModels.first { list -> list.any { it.id == spec.id } }
+            }
+            assertEquals(1, done.size)
+            assertEquals(LocalDownloadStatus.INSTALLED, dlRepo.transferStates.value[spec.id]?.status)
+        } finally {
+            restartServer.shutdown()
+        }
+    }
+
+    @Test
+    fun `Phase 14 local gateway checks native readiness unknown RAM telemetry blank streaming output and path safety`() = runBlocking {
+        val modelFile = File(tempFolder.root, "native_gate.litertlm")
+        val (size, sha) = writeValidLiteRtLm(modelFile)
+        val installed = LocalInstalledModel(
+            id = "native-gate-model",
+            displayName = "Native Gate Model",
+            filename = modelFile.name,
+            filePath = modelFile.absolutePath,
+            sizeBytes = size,
+            sha256 = sha,
+            contextLengthTokens = 4096,
+            estimatedRamMb = 2123,
+            supportsGpu = true,
+            promptFormat = LocalPromptFormat.CHAT_ML,
+            sourceType = LocalModelSourceType.CUSTOM_IMPORT,
+            installedAtEpochMs = 1L,
+        )
+        val profile = ProviderConnectionProfile(
+            id = "local-gate",
+            displayName = "On-Device Local",
+            kind = ProviderKind.LOCAL_INFERENCE,
+            baseUrl = "local://on-device",
+            authScheme = AuthScheme.NONE_LOCAL,
+            credentialState = labs.sypher.app.domain.model.CredentialStorageState.NOT_REQUIRED,
+            status = labs.sypher.app.domain.model.ConnectionStatus.VERIFIED,
+            notes = "",
+            createdAtEpochMs = 1L,
+            billingMode = BillingMode.FREE_ONLY,
+            discoveredModels = listOf(
+                ModelDescriptor(
+                    id = installed.id,
+                    displayName = installed.displayName,
+                    sourceConnectionId = "local-gate",
+                    category = DiscoveryCategory.ON_DEVICE,
+                    billingTier = BillingTier.FREE,
+                    billingConfidence = BillingConfidence.OPERATOR_ASSERTED_FREE,
+                    localTrustState = LocalModelTrustState.UNVERIFIED_CUSTOM_IMPORT,
+                ),
+            ),
+        )
+
+        // Native runtime unavailable must fail probeConnection
+        val notReadyRepo = InMemoryLocalModelRepository(initialModels = listOf(installed))
+        val notReadyEngine = FakeLocalInferenceEngine(nativeReady = false)
+        val notReadyProbe = LocalInferenceGateway(localDescriptor, notReadyRepo, notReadyEngine).probeConnection(profile)
+        assertTrue(notReadyProbe is GatewayProbeResult.Failed)
+        assertTrue((notReadyProbe as GatewayProbeResult.Failed).failure is GatewayFailure.UnsupportedProvider)
+
+        // Unknown RAM telemetry must fail hardware eligibility cleanly
+        val unknownRamEngine = FakeLocalInferenceEngine(
+            hw = DeviceHardwareProfile(
+                supportedAbis = listOf("arm64-v8a"),
+                isAbiSupported = true,
+                totalRamMb = 0L,
+                availableRamMb = 0L,
+                memoryTelemetryKnown = false,
+            ),
+        )
+        val unknownRamProbe = LocalInferenceGateway(localDescriptor, notReadyRepo, unknownRamEngine).probeConnection(profile)
+        assertTrue(unknownRamProbe is GatewayProbeResult.Failed)
+
+        // Blank streaming response must fail closed in streamCompletion with MalformedResponse
+        val blankStreamEngine = FakeLocalInferenceEngine(
+            streamedDeltas = listOf("   ", "\n"),
+            completedText = "   ",
+        )
+        val blankEvents = LocalInferenceGateway(localDescriptor, notReadyRepo, blankStreamEngine)
+            .streamCompletion(
+                profile,
+                GatewayChatRequest("r-blank", installed.id, listOf(GatewayChatMessage(GatewayMessageRole.USER, "hi"))),
+            )
+            .toList()
+        assertTrue("Expected Failed event on blank stream, got $blankEvents", blankEvents.last() is GatewayStreamEvent.Failed)
+        assertTrue((blankEvents.last() as GatewayStreamEvent.Failed).failure is GatewayFailure.MalformedResponse)
+
+        // Path confinement helper blocks directory traversal
+        val managedDir = File(tempFolder.root, "safe_models").apply { mkdirs() }
+        val outsideFile = File(tempFolder.root, "outside.litertlm").apply { writeBytes(ByteArray(32)) }
+        val insideFile = File(managedDir, "inside.litertlm").apply { writeBytes(ByteArray(32)) }
+        assertFalse(LocalModelIntegrity.isSafeManagedFilePath(outsideFile, managedDir))
+        assertTrue(LocalModelIntegrity.isSafeManagedFilePath(insideFile, managedDir))
+    }
+
+    private fun writeCustomLiteRtLmBytes(file: File, seed: Int, size: Int = 4096): Pair<ByteArray, String> {
+        val bytes = ByteArray(size) { idx -> ((idx * seed + 13) % 251).toByte() }.also {
+            val prefix = LocalModelIntegrity.buildValidHeaderPrefix()
+            System.arraycopy(prefix, 0, it, 0, minOf(prefix.size, it.size))
+        }
+        file.writeBytes(bytes)
+        val sha = MessageDigest.getInstance("SHA-256").digest(bytes)
+            .joinToString("") { "%02x".format(Locale.ROOT, it) }
+        return bytes to sha
+    }
+
+    private fun createCustomInstalledRecord(
+        id: String,
+        file: File,
+        size: Long,
+        sha: String,
+    ) = LocalInstalledModel(
+        id = id,
+        displayName = "Model $id",
+        filename = file.name,
+        filePath = file.absolutePath,
+        sizeBytes = size,
+        sha256 = sha,
+        contextLengthTokens = 4096,
+        estimatedRamMb = 2123,
+        supportsGpu = false,
+        promptFormat = LocalPromptFormat.CHAT_ML,
+        sourceType = LocalModelSourceType.CUSTOM_IMPORT,
+        licenseLabel = "Custom .litertlm (Unverified)",
+        installedAtEpochMs = 10L,
+        trustState = LocalModelTrustState.UNVERIFIED_CUSTOM_IMPORT,
+    )
+
+    @Test
+    fun `Phase 14 repository crash recovery handles all promotion stages corrupt pairs and preserves unrelated user files`() = runBlocking {
+        val downloader = LocalModelDownloader()
+
+        // Helper creating unrelated user files in each modelsDir to prove Rule 7
+        fun seedUnrelatedFiles(dir: File): List<Pair<File, String>> {
+            val entries = listOf(
+                File(dir, "notes.txt") to "user notes must stay",
+                File(dir, "user-important.bak") to "user backup not a model",
+                File(dir, "notes.txt.bak") to "notes backup",
+                File(dir, "custom-user-readme.txt") to "custom prefix unrelated",
+                File(dir, "sideloaded-unmanaged.litertlm") to "unmanaged model bytes",
+                File(dir, "sideloaded-unmanaged.litertlm.bak") to "unmanaged model bak",
+            )
+            entries.forEach { (file, content) -> file.writeText(content) }
+            return entries
+        }
+
+        fun assertUnrelatedFilesIntact(entries: List<Pair<File, String>>) {
+            entries.forEach { (file, expectedContent) ->
+                assertTrue("Unrelated file ${file.name} must remain on disk", file.isFile)
+                assertEquals(expectedContent, file.readText())
+            }
+        }
+
+        // 1. Crash BEFORE original-to-backup rename -> original model stays intact and installed
+        run {
+            val dir = File(tempFolder.root, "stage1_before_bak").apply { mkdirs() }
+            val unrelated = seedUnrelatedFiles(dir)
+            val dest = File(dir, "custom_stage1.litertlm")
+            val part = File(dir, "custom_stage1.litertlm.part")
+            val bak = File(dir, "custom_stage1.litertlm.bak")
+            val (v1Bytes, v1Sha) = writeCustomLiteRtLmBytes(dest, seed = 3)
+            val (v2Bytes, v2Sha) = writeCustomLiteRtLmBytes(part, seed = 5, size = 4608)
+            val v1Model = createCustomInstalledRecord("stage1", dest, v1Bytes.size.toLong(), v1Sha)
+
+            val dsScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            try {
+                val ds: DataStore<Preferences> = PreferenceDataStoreFactory.create(
+                    scope = dsScope,
+                    produceFile = { tempFolder.newFile("stage1.preferences_pb") },
+                )
+                val store = DataStoreLocalModelStore(ds, verifyFilesExistOnDisk = true, verifySha256OnLoad = false)
+                store.upsertInstalledModel(v1Model)
+
+                var killed = false
+                try {
+                    downloader.promotePartFile(
+                        partFile = part,
+                        destinationFile = dest,
+                        expectedSizeBytes = v2Bytes.size.toLong(),
+                        expectedSha256 = v2Sha,
+                        previousModel = v1Model,
+                    ) { stage ->
+                        if (stage == PromotionStage.BEFORE_BACKUP_RENAME) {
+                            throw SimulatedProcessTerminationError()
+                        }
+                    }
+                } catch (_: SimulatedProcessTerminationError) {
+                    killed = true
+                }
+                assertTrue(killed)
+                assertFalse(bak.exists())
+
+                val repo = DefaultLocalModelRepository(
+                    context = appContext,
+                    store = store,
+                    downloader = downloader,
+                    inferenceEngine = FakeLocalInferenceEngine(),
+                    modelsDir = dir,
+                    repositoryScope = repoScope,
+                )
+                repo.awaitStartupRecovery()
+
+                assertTrue(dest.readBytes().contentEquals(v1Bytes))
+                assertFalse(bak.exists())
+                assertEquals(listOf("stage1"), repo.installedModels.first().map { it.id })
+                assertTrue(repo.corruptedModels.first().isEmpty())
+                assertUnrelatedFilesIntact(unrelated)
+            } finally {
+                dsScope.cancel()
+            }
+        }
+
+        // 2. Crash AFTER original-to-backup rename (destination missing, valid .bak present) -> verified .bak restored
+        run {
+            val dir = File(tempFolder.root, "stage2_after_bak").apply { mkdirs() }
+            val unrelated = seedUnrelatedFiles(dir)
+            val dest = File(dir, "custom_stage2.litertlm")
+            val part = File(dir, "custom_stage2.litertlm.part")
+            val bak = File(dir, "custom_stage2.litertlm.bak")
+            val (v1Bytes, v1Sha) = writeCustomLiteRtLmBytes(dest, seed = 7)
+            val (v2Bytes, v2Sha) = writeCustomLiteRtLmBytes(part, seed = 11, size = 4608)
+            val v1Model = createCustomInstalledRecord("stage2", dest, v1Bytes.size.toLong(), v1Sha)
+
+            val dsScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            try {
+                val ds: DataStore<Preferences> = PreferenceDataStoreFactory.create(
+                    scope = dsScope,
+                    produceFile = { tempFolder.newFile("stage2.preferences_pb") },
+                )
+                val store = DataStoreLocalModelStore(ds, verifyFilesExistOnDisk = true, verifySha256OnLoad = false)
+                store.upsertInstalledModel(v1Model)
+
+                var killed = false
+                try {
+                    downloader.promotePartFile(
+                        partFile = part,
+                        destinationFile = dest,
+                        expectedSizeBytes = v2Bytes.size.toLong(),
+                        expectedSha256 = v2Sha,
+                        previousModel = v1Model,
+                    ) { stage ->
+                        if (stage == PromotionStage.AFTER_BACKUP_RENAME) {
+                            throw SimulatedProcessTerminationError()
+                        }
+                    }
+                } catch (_: SimulatedProcessTerminationError) {
+                    killed = true
+                }
+                assertTrue(killed)
+                assertFalse("Destination must be missing right after original->bak rename crash", dest.exists())
+                assertTrue("Backup must hold the only surviving v1 copy", bak.isFile)
+
+                val repo = DefaultLocalModelRepository(
+                    context = appContext,
+                    store = store,
+                    downloader = downloader,
+                    inferenceEngine = FakeLocalInferenceEngine(),
+                    modelsDir = dir,
+                    repositoryScope = repoScope,
+                )
+                repo.awaitStartupRecovery()
+
+                assertTrue("Verified backup must be restored to destination", dest.isFile)
+                assertTrue(dest.readBytes().contentEquals(v1Bytes))
+                assertFalse("Restored backup file must no longer linger as .bak", bak.exists())
+                assertEquals(listOf("stage2"), repo.installedModels.first().map { it.id })
+                assertTrue(repo.corruptedModels.first().isEmpty())
+                assertUnrelatedFilesIntact(unrelated)
+            } finally {
+                dsScope.cancel()
+            }
+        }
+
+        // 3. Crash AFTER new destination promotion (both valid new dest and stale .bak exist) -> stale .bak cleaned safely
+        run {
+            val dir = File(tempFolder.root, "stage3_after_promote").apply { mkdirs() }
+            val unrelated = seedUnrelatedFiles(dir)
+            val dest = File(dir, "custom_stage3.litertlm")
+            val part = File(dir, "custom_stage3.litertlm.part")
+            val bak = File(dir, "custom_stage3.litertlm.bak")
+            val (v1Bytes, v1Sha) = writeCustomLiteRtLmBytes(dest, seed = 13)
+            val (v2Bytes, v2Sha) = writeCustomLiteRtLmBytes(part, seed = 17, size = 4608)
+            val v1Model = createCustomInstalledRecord("stage3", dest, v1Bytes.size.toLong(), v1Sha)
+            val v2Model = createCustomInstalledRecord("stage3", dest, v2Bytes.size.toLong(), v2Sha)
+
+            val dsScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            try {
+                val ds: DataStore<Preferences> = PreferenceDataStoreFactory.create(
+                    scope = dsScope,
+                    produceFile = { tempFolder.newFile("stage3.preferences_pb") },
+                )
+                val store = DataStoreLocalModelStore(ds, verifyFilesExistOnDisk = true, verifySha256OnLoad = false)
+                store.upsertInstalledModel(v2Model)
+
+                var killed = false
+                try {
+                    downloader.promotePartFile(
+                        partFile = part,
+                        destinationFile = dest,
+                        expectedSizeBytes = v2Bytes.size.toLong(),
+                        expectedSha256 = v2Sha,
+                        previousModel = v1Model,
+                    ) { stage ->
+                        if (stage == PromotionStage.AFTER_DESTINATION_PROMOTION) {
+                            throw SimulatedProcessTerminationError()
+                        }
+                    }
+                } catch (_: SimulatedProcessTerminationError) {
+                    killed = true
+                }
+                assertTrue(killed)
+                assertTrue(dest.isFile)
+                assertTrue("Stale .bak still present before cleanup", bak.isFile)
+
+                val repo = DefaultLocalModelRepository(
+                    context = appContext,
+                    store = store,
+                    downloader = downloader,
+                    inferenceEngine = FakeLocalInferenceEngine(),
+                    modelsDir = dir,
+                    repositoryScope = repoScope,
+                )
+                repo.awaitStartupRecovery()
+
+                assertTrue(dest.readBytes().contentEquals(v2Bytes))
+                assertFalse("Stale .bak must be deleted once promoted destination is verified", bak.exists())
+                assertEquals(listOf("stage3"), repo.installedModels.first().map { it.id })
+                assertTrue(repo.corruptedModels.first().isEmpty())
+                assertUnrelatedFilesIntact(unrelated)
+            } finally {
+                dsScope.cancel()
+            }
+        }
+
+        // 4. Crash DURING rollback (after failed promotion, before .bak->dest restore) -> startup completes rollback
+        run {
+            val dir = File(tempFolder.root, "stage4_during_rollback").apply { mkdirs() }
+            val unrelated = seedUnrelatedFiles(dir)
+            val dest = File(dir, "custom_stage4.litertlm")
+            val part = File(dir, "custom_stage4.litertlm.part")
+            val bak = File(dir, "custom_stage4.litertlm.bak")
+            val (v1Bytes, v1Sha) = writeCustomLiteRtLmBytes(dest, seed = 19)
+            val (v2Bytes, v2Sha) = writeCustomLiteRtLmBytes(part, seed = 23, size = 4608)
+            val v1Model = createCustomInstalledRecord("stage4", dest, v1Bytes.size.toLong(), v1Sha)
+
+            val dsScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            try {
+                val ds: DataStore<Preferences> = PreferenceDataStoreFactory.create(
+                    scope = dsScope,
+                    produceFile = { tempFolder.newFile("stage4.preferences_pb") },
+                )
+                val store = DataStoreLocalModelStore(ds, verifyFilesExistOnDisk = true, verifySha256OnLoad = false)
+                store.upsertInstalledModel(v1Model)
+
+                var killedDuringRollback = false
+                try {
+                    downloader.promotePartFile(
+                        partFile = part,
+                        destinationFile = dest,
+                        expectedSizeBytes = v2Bytes.size.toLong(),
+                        expectedSha256 = v2Sha,
+                        previousModel = v1Model,
+                    ) { stage ->
+                        when (stage) {
+                            PromotionStage.AFTER_BACKUP_RENAME ->
+                                throw java.io.IOException("Simulated disk error during promotion")
+                            PromotionStage.DURING_ROLLBACK_BEFORE_RESTORE ->
+                                throw SimulatedProcessTerminationError()
+                            else -> Unit
+                        }
+                    }
+                } catch (_: SimulatedProcessTerminationError) {
+                    killedDuringRollback = true
+                }
+                assertTrue(killedDuringRollback)
+                assertFalse(dest.exists())
+                assertTrue(bak.isFile)
+
+                val repo = DefaultLocalModelRepository(
+                    context = appContext,
+                    store = store,
+                    downloader = downloader,
+                    inferenceEngine = FakeLocalInferenceEngine(),
+                    modelsDir = dir,
+                    repositoryScope = repoScope,
+                )
+                repo.awaitStartupRecovery()
+
+                assertTrue("Startup must finish interrupted rollback from valid .bak", dest.readBytes().contentEquals(v1Bytes))
+                assertFalse(bak.exists())
+                assertEquals(listOf("stage4"), repo.installedModels.first().map { it.id })
+                assertTrue(repo.corruptedModels.first().isEmpty())
+                assertUnrelatedFilesIntact(unrelated)
+            } finally {
+                dsScope.cancel()
+            }
+        }
+
+        // 5. Corrupt destination (silent SHA-256 bit flip even with valid 32B header & size) + valid backup -> prefers verified backup
+        run {
+            val dir = File(tempFolder.root, "stage5_corrupt_dest_valid_bak").apply { mkdirs() }
+            val unrelated = seedUnrelatedFiles(dir)
+            val dest = File(dir, "custom_stage5.litertlm")
+            val bak = File(dir, "custom_stage5.litertlm.bak")
+            val (v1Bytes, v1Sha) = writeCustomLiteRtLmBytes(bak, seed = 29)
+            val corruptDestBytes = v1Bytes.copyOf().apply { this[size - 1] = (this[size - 1].toInt() xor 0xFF).toByte() }
+            dest.writeBytes(corruptDestBytes)
+            val v1Model = createCustomInstalledRecord("stage5", dest, v1Bytes.size.toLong(), v1Sha)
+
+            val dsScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            try {
+                val ds: DataStore<Preferences> = PreferenceDataStoreFactory.create(
+                    scope = dsScope,
+                    produceFile = { tempFolder.newFile("stage5.preferences_pb") },
+                )
+                // Production setting: verifySha256OnLoad = false; recovery MUST still run SHA-256 when .bak exists
+                val store = DataStoreLocalModelStore(ds, verifyFilesExistOnDisk = true, verifySha256OnLoad = false)
+                store.upsertInstalledModel(v1Model)
+
+                val repo = DefaultLocalModelRepository(
+                    context = appContext,
+                    store = store,
+                    downloader = downloader,
+                    inferenceEngine = FakeLocalInferenceEngine(),
+                    modelsDir = dir,
+                    repositoryScope = repoScope,
+                )
+                repo.awaitStartupRecovery()
+
+                assertTrue("Corrupt destination must be replaced with verified backup", dest.readBytes().contentEquals(v1Bytes))
+                assertFalse(bak.exists())
+                assertEquals(listOf("stage5"), repo.installedModels.first().map { it.id })
+                assertTrue(repo.corruptedModels.first().isEmpty())
+                assertUnrelatedFilesIntact(unrelated)
+            } finally {
+                dsScope.cancel()
+            }
+        }
+
+        // 6. Missing destination with corrupt backup -> never restores corrupt backup, preserves diagnostics & surfaces corruption
+        run {
+            val dir = File(tempFolder.root, "stage6_missing_dest_corrupt_bak").apply { mkdirs() }
+            val unrelated = seedUnrelatedFiles(dir)
+            val dest = File(dir, "custom_stage6.litertlm")
+            val bak = File(dir, "custom_stage6.litertlm.bak")
+            val (validBytes, validSha) = writeCustomLiteRtLmBytes(File(tempFolder.root, "stage6_ref.litertlm"), seed = 31)
+            // Write corrupt .bak with flipped payload byte (fails SHA-256)
+            bak.writeBytes(validBytes.copyOf().apply { this[128] = (this[128].toInt() xor 0x7F).toByte() })
+            val model = createCustomInstalledRecord("stage6", dest, validBytes.size.toLong(), validSha)
+
+            val dsScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            try {
+                val ds: DataStore<Preferences> = PreferenceDataStoreFactory.create(
+                    scope = dsScope,
+                    produceFile = { tempFolder.newFile("stage6.preferences_pb") },
+                )
+                val store = DataStoreLocalModelStore(ds, verifyFilesExistOnDisk = true, verifySha256OnLoad = false)
+                store.upsertInstalledModel(model)
+
+                val repo = DefaultLocalModelRepository(
+                    context = appContext,
+                    store = store,
+                    downloader = downloader,
+                    inferenceEngine = FakeLocalInferenceEngine(),
+                    modelsDir = dir,
+                    repositoryScope = repoScope,
+                )
+                repo.awaitStartupRecovery()
+
+                assertFalse("Corrupt .bak must NEVER be restored to destination", dest.exists())
+                assertTrue("Corrupt .bak diagnostic artifact preserved until explicit cleanup", bak.isFile)
+                assertTrue("Model must NOT appear in installedModels", repo.installedModels.first().isEmpty())
+
+                val surfaced = repo.corruptedModels.first()
+                assertEquals(1, surfaced.size)
+                assertEquals("stage6", surfaced.single().model.id)
+                assertTrue(surfaced.single().reason.contains("SHA-256", ignoreCase = true))
+
+                val diags = repo.recoveryDiagnostics.value
+                assertEquals(1, diags.size)
+                assertEquals("stage6", diags.single().modelId)
+                assertTrue(diags.single().summary.contains("missing", ignoreCase = true))
+
+                // User explicit removal cleans up corrupt .bak + diagnostics without touching unrelated files
+                repo.deleteInstalledModel("stage6")
+                assertFalse(bak.exists())
+                assertTrue(repo.corruptedModels.first().isEmpty())
+                assertTrue(repo.recoveryDiagnostics.value.isEmpty())
+                assertUnrelatedFilesIntact(unrelated)
+            } finally {
+                dsScope.cancel()
+            }
         }
     }
 }

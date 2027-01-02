@@ -31,10 +31,12 @@ import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Cloud
 import androidx.compose.material.icons.outlined.CloudOff
 import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.Hub
+import androidx.compose.material.icons.outlined.Memory
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Stop
 import androidx.compose.material.icons.outlined.SwapHoriz
@@ -43,6 +45,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -67,17 +70,23 @@ import labs.sypher.app.domain.model.ActiveChatSelection
 import labs.sypher.app.domain.model.ChatMessage
 import labs.sypher.app.domain.model.ChatMessageStatus
 import labs.sypher.app.domain.model.ChatRole
+import labs.sypher.app.domain.model.ChatUnavailableReason
 import labs.sypher.app.domain.model.CloudAuthState
 import labs.sypher.app.domain.model.CloudCatalogState
 import labs.sypher.app.domain.model.CloudConversationSummary
+import labs.sypher.app.domain.model.CuratedLocalModels
+import labs.sypher.app.domain.model.LocalDownloadStatus
+import labs.sypher.app.domain.model.LocalModelAvailability
 import labs.sypher.app.domain.model.ModelDescriptor
 import labs.sypher.app.domain.model.PromptStarter
 import labs.sypher.app.domain.model.ProviderConnectionProfile
+import labs.sypher.app.domain.model.ProviderKind
 import labs.sypher.app.ui.components.EmptyStatePanel
 import labs.sypher.app.ui.components.NoticeBanner
 import labs.sypher.app.ui.components.OutlinedMonoButton
 import labs.sypher.app.ui.components.PrimaryMonoButton
 import labs.sypher.app.ui.components.StatusPill
+import labs.sypher.app.ui.components.SypherCard
 import labs.sypher.app.ui.theme.LocalSypherSpacing
 import labs.sypher.app.ui.theme.LocalSypherTokens
 import labs.sypher.app.ui.theme.MonoCodeStyle
@@ -110,6 +119,8 @@ fun ChatScreen(
     onDismissAuthNotice: () -> Unit = {},
     onDismissConversationError: () -> Unit = {},
     onRetryCloudCatalog: () -> Unit = {},
+    onWarmupLocalModel: () -> Unit = {},
+    onUnloadLocalModel: () -> Unit = {},
 ) {
     val tokens = LocalSypherTokens.current
     val spacing = LocalSypherSpacing.current
@@ -321,6 +332,81 @@ fun ChatScreen(
             HorizontalDivider(thickness = 1.dp, color = tokens.hairline)
         }
 
+        if (byokSelection?.connection?.kind == ProviderKind.LOCAL_INFERENCE) {
+            val localStatus = uiState.localAvailability
+            when (localStatus) {
+                is LocalModelAvailability.InitializationFailed -> {
+                    NoticeBanner(
+                        icon = Icons.Outlined.ErrorOutline,
+                        title = "Local Model Initialization Failed",
+                        message = localStatus.errorMessage,
+                        modifier = Modifier.padding(horizontal = spacing.screenHorizontal, vertical = 8.dp),
+                        actionLabel = "Retry Init",
+                        onAction = onWarmupLocalModel,
+                        strongBorder = true,
+                    )
+                }
+                is LocalModelAvailability.Ready -> {
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        color = tokens.canvas,
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = spacing.screenHorizontal, vertical = 6.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = when {
+                                    localStatus.isInitializing ->
+                                        "On-Device · Initializing LiteRT-LM engine..."
+                                    localStatus.isEngineLoaded -> {
+                                        val backendLabel = localStatus.activeBackend?.name ?: "CPU"
+                                        val fallbackPart = localStatus.fallbackNotice?.let { " · $it" }.orEmpty()
+                                        "On-Device Ready · Engine Loaded ($backendLabel)$fallbackPart"
+                                    }
+                                    else ->
+                                        "On-Device Downloaded · Ready (initializes on first turn)"
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = tokens.secondaryText,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            if (localStatus.isEngineLoaded) {
+                                TextButton(
+                                    onClick = onUnloadLocalModel,
+                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                ) {
+                                    Text(
+                                        text = "Unload",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = tokens.primaryText,
+                                    )
+                                }
+                            } else if (!localStatus.isInitializing) {
+                                TextButton(
+                                    onClick = onWarmupLocalModel,
+                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                ) {
+                                    Text(
+                                        text = "Load Engine",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = tokens.primaryText,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    HorizontalDivider(thickness = 1.dp, color = tokens.hairline)
+                }
+                else -> Unit
+            }
+        }
+
         val statusNotice = auth.statusNotice
         val showStatusNoticeBanner = statusNotice != null && (
             uiState.cloudCatalogState !is CloudCatalogState.Error ||
@@ -402,37 +488,149 @@ fun ChatScreen(
             } else if (uiState.messages.isEmpty()) {
                 if (unavailableSelection != null) {
                     val cloudState = uiState.cloudCatalogState
-                    if (cloudState is CloudCatalogState.Loading) {
-                        item {
-                            NoticeBanner(
-                                icon = Icons.Outlined.Cloud,
-                                title = unavailableSelection.headline,
-                                message = unavailableSelection.explanation,
-                            )
+                    val transfer = unavailableSelection.transferProgress
+                    when {
+                        unavailableSelection.reason == ChatUnavailableReason.LOCAL_DOWNLOADING && transfer != null -> {
+                            item {
+                                SypherCard {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Outlined.Download,
+                                            contentDescription = null,
+                                            tint = tokens.primaryText,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                        Text(
+                                            text = unavailableSelection.headline,
+                                            style = MaterialTheme.typography.titleMedium,
+                                            color = tokens.primaryText,
+                                        )
+                                    }
+                                    Spacer(modifier = Modifier.height(6.dp))
+                                    Text(
+                                        text = if (transfer.status == LocalDownloadStatus.VERIFYING) {
+                                            "Verifying cryptographic SHA-256 checksum and .litertlm container header..."
+                                        } else {
+                                            unavailableSelection.explanation
+                                        },
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = tokens.secondaryText,
+                                    )
+                                    Spacer(modifier = Modifier.height(10.dp))
+                                    val fraction = transfer.progressFraction
+                                    if (transfer.status == LocalDownloadStatus.VERIFYING || fraction == null) {
+                                        LinearProgressIndicator(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            color = tokens.primaryText,
+                                            trackColor = tokens.hairline,
+                                        )
+                                    } else {
+                                        LinearProgressIndicator(
+                                            progress = { fraction },
+                                            modifier = Modifier.fillMaxWidth(),
+                                            color = tokens.primaryText,
+                                            trackColor = tokens.hairline,
+                                        )
+                                    }
+                                    Spacer(modifier = Modifier.height(12.dp))
+                                    OutlinedMonoButton(
+                                        text = "Manage Download in Connections",
+                                        onClick = onNavigateToConnections,
+                                        icon = Icons.Outlined.Hub,
+                                    )
+                                }
+                            }
                         }
-                    } else if (cloudState is CloudCatalogState.Error || cloudState is CloudCatalogState.Empty) {
-                        item {
-                            EmptyStatePanel(
-                                icon = Icons.Outlined.CloudOff,
-                                title = unavailableSelection.headline,
-                                description = unavailableSelection.explanation,
-                                primaryActionLabel = "Retry Sypher Cloud",
-                                onPrimaryAction = onRetryCloudCatalog,
-                                secondaryActionLabel = "Open Connections",
-                                onSecondaryAction = onNavigateToConnections,
-                            )
+
+                        unavailableSelection.reason == ChatUnavailableReason.LOCAL_INITIALIZING -> {
+                            item {
+                                NoticeBanner(
+                                    icon = Icons.Outlined.Memory,
+                                    title = unavailableSelection.headline,
+                                    message = unavailableSelection.explanation,
+                                )
+                            }
                         }
-                    } else {
-                        item {
-                            EmptyStatePanel(
-                                icon = Icons.Outlined.CloudOff,
-                                title = unavailableSelection.headline,
-                                description = unavailableSelection.explanation,
-                                primaryActionLabel = "Open Connections",
-                                onPrimaryAction = onNavigateToConnections,
-                                secondaryActionLabel = if (auth is CloudAuthState.Guest) "Sypher Cloud Setup" else null,
-                                onSecondaryAction = if (auth is CloudAuthState.Guest) onOpenAccountAccess else null,
-                            )
+
+                        unavailableSelection.reason == ChatUnavailableReason.LOCAL_INIT_FAILED -> {
+                            item {
+                                EmptyStatePanel(
+                                    icon = Icons.Outlined.ErrorOutline,
+                                    title = unavailableSelection.headline,
+                                    description = unavailableSelection.explanation,
+                                    primaryActionLabel = "Retry Local Engine",
+                                    onPrimaryAction = onWarmupLocalModel,
+                                    secondaryActionLabel = "Open Connections",
+                                    onSecondaryAction = onNavigateToConnections,
+                                )
+                            }
+                        }
+
+                        unavailableSelection.reason == ChatUnavailableReason.LOCAL_DEVICE_UNAVAILABLE -> {
+                            item {
+                                EmptyStatePanel(
+                                    icon = Icons.Outlined.Memory,
+                                    title = unavailableSelection.headline,
+                                    description = unavailableSelection.explanation,
+                                    primaryActionLabel = "Open Connections",
+                                    onPrimaryAction = onNavigateToConnections,
+                                    secondaryActionLabel = if (auth is CloudAuthState.Guest) "Sypher Cloud Setup" else null,
+                                    onSecondaryAction = if (auth is CloudAuthState.Guest) onOpenAccountAccess else null,
+                                )
+                            }
+                        }
+
+                        cloudState is CloudCatalogState.Loading -> {
+                            item {
+                                NoticeBanner(
+                                    icon = Icons.Outlined.Cloud,
+                                    title = unavailableSelection.headline,
+                                    message = unavailableSelection.explanation,
+                                )
+                            }
+                        }
+
+                        unavailableSelection.reason == ChatUnavailableReason.CLOUD_UNAVAILABLE ||
+                            cloudState is CloudCatalogState.Error ||
+                            cloudState is CloudCatalogState.Empty -> {
+                            item {
+                                EmptyStatePanel(
+                                    icon = Icons.Outlined.CloudOff,
+                                    title = unavailableSelection.headline,
+                                    description = unavailableSelection.explanation,
+                                    primaryActionLabel = "Retry Sypher Cloud",
+                                    onPrimaryAction = onRetryCloudCatalog,
+                                    secondaryActionLabel = "Open Connections",
+                                    onSecondaryAction = onNavigateToConnections,
+                                )
+                            }
+                        }
+
+                        else -> {
+                            item {
+                                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    EmptyStatePanel(
+                                        icon = Icons.Outlined.CloudOff,
+                                        title = unavailableSelection.headline,
+                                        description = unavailableSelection.explanation,
+                                        primaryActionLabel = "Open Connections",
+                                        onPrimaryAction = onNavigateToConnections,
+                                        secondaryActionLabel = if (auth is CloudAuthState.Guest) "Sypher Cloud Setup" else null,
+                                        onSecondaryAction = if (auth is CloudAuthState.Guest) onOpenAccountAccess else null,
+                                    )
+                                    val localAvail = uiState.localAvailability
+                                    if (localAvail is LocalModelAvailability.DeviceUnavailable) {
+                                        NoticeBanner(
+                                            icon = Icons.Outlined.Memory,
+                                            title = "Local AI Unavailable on This Device",
+                                            message = localAvail.reason,
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
                 } else if (cloudSelection != null) {

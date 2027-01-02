@@ -1,11 +1,17 @@
 package labs.sypher.app.domain.local
 
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import labs.sypher.app.domain.model.DeviceHardwareProfile
 import labs.sypher.app.domain.model.GatewayChatMessage
 import labs.sypher.app.domain.model.GatewayFailure
+import labs.sypher.app.domain.model.LocalEngineStatus
 import labs.sypher.app.domain.model.LocalInstalledModel
+import labs.sypher.app.domain.model.LocalModelContainerMetadata
 import labs.sypher.app.domain.model.LocalRuntimeBackend
+import java.io.File
 
 data class LocalInferenceRunRequest(
     val model: LocalInstalledModel,
@@ -25,6 +31,7 @@ sealed interface LocalInferenceEngineEvent {
         val fullText: String,
         val inputTokens: Int? = null,
         val outputTokens: Int? = null,
+        val finishReason: String = "stop",
     ) : LocalInferenceEngineEvent
     data class Failed(val failure: GatewayFailure) : LocalInferenceEngineEvent
 }
@@ -32,7 +39,15 @@ sealed interface LocalInferenceEngineEvent {
 interface LocalInferenceEngine {
     val loadedModelId: String?
 
+    val engineStatus: StateFlow<LocalEngineStatus>
+        get() = MutableStateFlow(LocalEngineStatus()).asStateFlow()
+
     fun hardwareProfile(): DeviceHardwareProfile
+
+    fun isNativeRuntimeReady(): Boolean = hardwareProfile().nativeRuntimeAvailable
+
+    suspend fun inspectContainer(modelFile: File): Result<LocalModelContainerMetadata> =
+        Result.failure(UnsupportedOperationException("Model container inspection is unavailable in this engine implementation."))
 
     suspend fun preloadModel(
         model: LocalInstalledModel,

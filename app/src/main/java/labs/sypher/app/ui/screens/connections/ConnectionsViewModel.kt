@@ -23,12 +23,14 @@ import labs.sypher.app.domain.model.AuthScheme
 import labs.sypher.app.domain.model.BillingConfidence
 import labs.sypher.app.domain.model.BillingMode
 import labs.sypher.app.domain.model.BillingTier
+import labs.sypher.app.domain.model.CorruptedLocalModel
 import labs.sypher.app.domain.model.CredentialStorageState
 import labs.sypher.app.domain.model.CuratedLocalModelSpec
 import labs.sypher.app.domain.model.DeviceHardwareProfile
 import labs.sypher.app.domain.model.FreeProviderPreset
 import labs.sypher.app.domain.model.FreeProviderPresets
 import labs.sypher.app.domain.model.GatewayProbeResult
+import labs.sypher.app.domain.model.LocalEngineStatus
 import labs.sypher.app.domain.model.LocalInstalledModel
 import labs.sypher.app.domain.model.LocalModelTransferState
 import labs.sypher.app.domain.model.LocalPromptFormat
@@ -67,9 +69,11 @@ data class LocalModelsUiState(
     val isAvailable: Boolean = false,
     val curatedCatalog: List<CuratedLocalModelSpec> = emptyList(),
     val installedModels: List<LocalInstalledModel> = emptyList(),
+    val corruptedModels: List<CorruptedLocalModel> = emptyList(),
     val transferStates: Map<String, LocalModelTransferState> = emptyMap(),
     val hardwareProfile: DeviceHardwareProfile = DeviceHardwareProfile(),
     val runtimeBackend: LocalRuntimeBackend = LocalRuntimeBackend.AUTO,
+    val engineStatus: LocalEngineStatus = LocalEngineStatus(),
 )
 
 data class ConnectionsUiState(
@@ -128,16 +132,20 @@ class ConnectionsViewModel(
     } else {
         combine(
             localModelRepository.installedModels,
+            localModelRepository.corruptedModels,
             localModelRepository.transferStates,
             localModelRepository.runtimeBackend,
-        ) { installed, transfers, backend ->
+            localModelRepository.engineStatus,
+        ) { installed, corrupted, transfers, backend, engineStatus ->
             LocalModelsUiState(
                 isAvailable = true,
                 curatedCatalog = localModelRepository.curatedCatalog,
                 installedModels = installed,
+                corruptedModels = corrupted,
                 transferStates = transfers,
                 hardwareProfile = localModelRepository.hardwareProfile(),
                 runtimeBackend = backend,
+                engineStatus = engineStatus,
             )
         }
     }
@@ -619,6 +627,26 @@ class ConnectionsViewModel(
         val repo = localModelRepository ?: return
         viewModelScope.launch {
             repo.setRuntimeBackend(backend)
+        }
+    }
+
+    fun warmupLocalModel(modelId: String? = null) {
+        val repo = localModelRepository ?: return
+        viewModelScope.launch {
+            val result = repo.warmupModel(modelId)
+            result.onSuccess {
+                statusNotice.value = "On-device LiteRT-LM engine initialized in memory."
+            }.onFailure { err ->
+                statusNotice.value = err.message ?: "Failed to initialize on-device LiteRT-LM engine."
+            }
+        }
+    }
+
+    fun unloadLocalModel() {
+        val repo = localModelRepository ?: return
+        viewModelScope.launch {
+            repo.unloadActiveModel()
+            statusNotice.value = "Unloaded on-device LiteRT-LM engine from memory."
         }
     }
 

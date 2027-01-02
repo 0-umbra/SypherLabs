@@ -16,6 +16,7 @@ import labs.sypher.app.domain.model.BillingMode
 import labs.sypher.app.domain.model.CloudAuthState
 import labs.sypher.app.domain.model.CloudCatalogState
 import labs.sypher.app.domain.model.CloudEndpointInfo
+import labs.sypher.app.domain.model.LocalEngineStatus
 import labs.sypher.app.domain.model.LocalRuntimeBackend
 import labs.sypher.app.domain.model.ThemeMode
 import labs.sypher.app.domain.model.UserPreferences
@@ -31,8 +32,10 @@ data class SettingsUiState(
     val verifiedConnectionCount: Int = 0,
     val agentBlueprintCount: Int = 0,
     val localModelCount: Int = 0,
+    val localCorruptedCount: Int = 0,
     val localModelsDiskBytes: Long = 0L,
     val localRuntimeBackend: LocalRuntimeBackend = LocalRuntimeBackend.AUTO,
+    val localEngineStatus: LocalEngineStatus = LocalEngineStatus(),
     val hasLocalModelRuntime: Boolean = false,
     val vaultPosture: CredentialVaultPosture,
     val cloudAuthState: CloudAuthState = CloudAuthState.Guest(),
@@ -91,13 +94,21 @@ class SettingsViewModel(
     }
 
     private val localRuntimePairFlow = if (localModelRepository == null) {
-        flowOf(Triple(0, 0L, LocalRuntimeBackend.AUTO))
+        flowOf(LocalSettingsSnapshot(0, 0, 0L, LocalRuntimeBackend.AUTO, LocalEngineStatus()))
     } else {
         combine(
             localModelRepository.installedModels,
+            localModelRepository.corruptedModels,
             localModelRepository.runtimeBackend,
-        ) { models, backend ->
-            Triple(models.size, models.sumOf { it.sizeBytes }, backend)
+            localModelRepository.engineStatus,
+        ) { models, corrupted, backend, engineStatus ->
+            LocalSettingsSnapshot(
+                count = models.size,
+                corruptedCount = corrupted.size,
+                bytes = models.sumOf { it.sizeBytes },
+                backend = backend,
+                engineStatus = engineStatus,
+            )
         }
     }
 
@@ -114,15 +125,17 @@ class SettingsViewModel(
         baseWorkspaceFlow,
         cloudTripleFlow,
         localRuntimePairFlow,
-    ) { base, (auth, endpoint, cloudCatalog), (localCount, localBytes, localBackend) ->
+    ) { base, (auth, endpoint, cloudCatalog), local ->
         SettingsUiState(
             preferences = base.prefs,
             connectionDraftCount = base.connections.size,
             verifiedConnectionCount = base.connections.count { it.isVerified },
             agentBlueprintCount = base.blueprints.size,
-            localModelCount = localCount,
-            localModelsDiskBytes = localBytes,
-            localRuntimeBackend = localBackend,
+            localModelCount = local.count,
+            localCorruptedCount = local.corruptedCount,
+            localModelsDiskBytes = local.bytes,
+            localRuntimeBackend = local.backend,
+            localEngineStatus = local.engineStatus,
             hasLocalModelRuntime = localModelRepository != null,
             vaultPosture = vaultPosture,
             cloudAuthState = auth,
@@ -194,6 +207,14 @@ class SettingsViewModel(
         }
     }
 
+    fun unloadLocalModel() {
+        val repo = localModelRepository ?: return
+        viewModelScope.launch {
+            repo.unloadActiveModel()
+            statusNotice.value = "Unloaded on-device LiteRT-LM engine from memory."
+        }
+    }
+
     fun confirmResetWorkspace() {
         showResetConfirmDialog.value = false
         viewModelScope.launch {
@@ -205,6 +226,14 @@ class SettingsViewModel(
     fun clearStatusNotice() {
         statusNotice.value = null
     }
+
+    private data class LocalSettingsSnapshot(
+        val count: Int,
+        val corruptedCount: Int,
+        val bytes: Long,
+        val backend: LocalRuntimeBackend,
+        val engineStatus: LocalEngineStatus,
+    )
 
     private data class BaseSettingsSnapshot(
         val prefs: UserPreferences,
