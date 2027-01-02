@@ -114,19 +114,17 @@ class DefaultLocalModelRepository(
             }
             if (partFile.isFile) {
                 val len = partFile.length()
-                if (len <= 0L || len > spec.sizeBytes) {
+                if (len < LocalModelIntegrity.LITERTLM_HEADER_PREAMBLE_BYTES.toLong() || len > spec.sizeBytes) {
                     partFile.delete()
                     return@forEach
                 }
-                if (len >= LocalModelIntegrity.LITERTLM_HEADER_PREAMBLE_BYTES.toLong()) {
-                    val hdr = ByteArray(64)
-                    val read = runCatching {
-                        FileInputStream(partFile).use { it.read(hdr) }
-                    }.getOrDefault(0)
-                    if (LocalModelIntegrity.verifyHeaderBytes(hdr, read) is LocalModelFormatCheck.Invalid) {
-                        partFile.delete()
-                        return@forEach
-                    }
+                val hdr = ByteArray(64)
+                val read = runCatching {
+                    FileInputStream(partFile).use { it.read(hdr) }
+                }.getOrDefault(0)
+                if (LocalModelIntegrity.verifyHeaderBytes(hdr, read) is LocalModelFormatCheck.Invalid) {
+                    partFile.delete()
+                    return@forEach
                 }
                 paused[spec.id] = LocalModelTransferState(
                     modelId = spec.id,

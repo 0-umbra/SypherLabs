@@ -717,7 +717,8 @@ class LocalInferenceGatewayAndRepositoryTest {
             val failed = msgs.last()
             assertEquals(ChatRole.ERROR, failed.role)
             assertTrue(failed.retryable)
-            assertTrue(failed.statusLabel.contains("Empty Response"))
+            assertTrue(failed.statusLabel.contains("Bad Response"))
+            assertTrue(failed.content.contains("without returning any response text"))
         } finally {
             dsScope.cancel()
         }

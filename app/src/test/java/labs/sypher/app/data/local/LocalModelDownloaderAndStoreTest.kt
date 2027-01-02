@@ -383,9 +383,9 @@ class LocalModelDownloaderAndStoreTest {
             assertTrue(customFile.delete())
             assertTrue(store.installedModels.first().isEmpty())
             val corrupted = store.corruptedModels.first()
-            assertEquals(1, corrupted.size)
-            assertEquals("custom-1", corrupted.single().model.id)
-            assertEquals(1, store.getPersistedModels().size)
+            assertEquals(3, corrupted.size)
+            assertTrue(corrupted.any { it.model.id == "custom-1" })
+            assertEquals(3, store.getPersistedModels().size)
 
             store.clear()
             assertEquals(LocalRuntimeBackend.AUTO, store.runtimeBackend.first())

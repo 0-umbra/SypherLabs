@@ -509,7 +509,7 @@ internal class SypherWorkspaceCoordinator(
 
         if (local.hasLocalRepository &&
             !useCloudExplicit &&
-            (local.installedModels.isNotEmpty() || connections.any { it.kind == ProviderKind.LOCAL_INFERENCE })
+            (!endpoint.isConfigured || local.installedModels.isNotEmpty() || connections.any { it.kind == ProviderKind.LOCAL_INFERENCE })
         ) {
             local.hardwareProfile.hardwareBlockerSummary()?.let { blocker ->
                 return@combine ActiveChatSelection.Unavailable(

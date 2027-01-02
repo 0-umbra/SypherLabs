@@ -89,9 +89,12 @@ class LocalModelDownloader(
 
         try {
             if (partFile.isFile) {
-                if (expectedSizeBytes > 0L && partFile.length() > expectedSizeBytes) {
+                val existingLen = partFile.length()
+                if ((expectedSizeBytes > 0L && existingLen > expectedSizeBytes) ||
+                    existingLen < LocalModelIntegrity.LITERTLM_HEADER_PREAMBLE_BYTES.toLong()
+                ) {
                     partFile.delete()
-                } else if (partFile.length() >= LocalModelIntegrity.LITERTLM_HEADER_PREAMBLE_BYTES.toLong()) {
+                } else {
                     val existingHeader = ByteArray(64)
                     val headerLen = runCatching {
                         FileInputStream(partFile).use { it.read(existingHeader) }
