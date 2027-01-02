@@ -153,7 +153,6 @@ class LocalInferenceGatewayAndRepositoryTest {
             _status.value = LocalEngineStatus(
                 lifecycleState = LocalEngineLifecycleState.READY,
                 modelId = model.id,
-                modelDisplayName = model.displayName,
                 activeBackend = if (preferredBackend == LocalRuntimeBackend.AUTO) LocalRuntimeBackend.CPU else preferredBackend,
             )
             return Result.success(Unit)
@@ -165,7 +164,6 @@ class LocalInferenceGatewayAndRepositoryTest {
             _status.value = LocalEngineStatus(
                 lifecycleState = LocalEngineLifecycleState.READY,
                 modelId = request.model.id,
-                modelDisplayName = request.model.displayName,
                 activeBackend = if (request.preferredBackend == LocalRuntimeBackend.AUTO) LocalRuntimeBackend.CPU else request.preferredBackend,
             )
             emit(LocalInferenceEngineEvent.Started)
@@ -195,7 +193,7 @@ class LocalInferenceGatewayAndRepositoryTest {
 
     private fun writeValidLiteRtLm(file: File, size: Int = 4096): Pair<Long, String> {
         val bytes = ByteArray(size) { ((it * 5 + 3) % 251).toByte() }.also {
-            val prefix = LocalModelIntegrity.buildValidHeaderPrefix(fileSize = size.toLong())
+            val prefix = LocalModelIntegrity.buildValidHeaderPrefix()
             System.arraycopy(prefix, 0, it, 0, minOf(prefix.size, it.size))
         }
         file.writeBytes(bytes)
@@ -575,7 +573,7 @@ class LocalInferenceGatewayAndRepositoryTest {
 
         // Verify cancelDownloadAndAwait joins active job before deleting .part file
         val slowBytes = ByteArray(4 * 1024 * 1024) { 1 }.also { buf ->
-            val prefix = LocalModelIntegrity.buildValidHeaderPrefix(fileSize = buf.size.toLong())
+            val prefix = LocalModelIntegrity.buildValidHeaderPrefix()
             System.arraycopy(prefix, 0, buf, 0, prefix.size)
         }
         val slowServer = MockWebServer().apply {
@@ -736,7 +734,7 @@ class LocalInferenceGatewayAndRepositoryTest {
         }
         val validCatalogPart = File(modelsDir, "${CuratedLocalModels.QWEN3_0_6B_INT4.filename}.part").apply {
             val bytes = ByteArray(1024) { 7 }
-            val prefix = LocalModelIntegrity.buildValidHeaderPrefix(fileSize = CuratedLocalModels.QWEN3_0_6B_INT4.sizeBytes)
+            val prefix = LocalModelIntegrity.buildValidHeaderPrefix()
             System.arraycopy(prefix, 0, bytes, 0, prefix.size)
             writeBytes(bytes)
         }
@@ -791,8 +789,8 @@ class LocalInferenceGatewayAndRepositoryTest {
             containerInspectOverride = {
                 Result.success(
                     LocalModelContainerMetadata(
-                        modelTypeLabel = "Embedding",
-                        isSupportedLlm = false,
+                        isLlm = false,
+                        isEmbedding = true,
                         maxContextTokens = 512,
                         minRuntimeVersion = "0.18.0",
                     ),
@@ -809,14 +807,13 @@ class LocalInferenceGatewayAndRepositoryTest {
         )
         val embedImport = embeddingRepo.importLocalModelFile(Uri.fromFile(validFile))
         assertTrue(embedImport.isFailure)
-        assertTrue(embedImport.exceptionOrNull()?.message?.contains("Embedding") == true)
+        assertTrue(embedImport.exceptionOrNull()?.message?.contains("embedding", ignoreCase = true) == true)
 
         val futureVersionEngine = FakeLocalInferenceEngine(
             containerInspectOverride = {
                 Result.success(
                     LocalModelContainerMetadata(
-                        modelTypeLabel = "Llm",
-                        isSupportedLlm = true,
+                        isLlm = true,
                         maxContextTokens = 4096,
                         minRuntimeVersion = "0.99.0",
                     ),
@@ -837,7 +834,7 @@ class LocalInferenceGatewayAndRepositoryTest {
 
         // Rapid start -> cancel -> restart generation guard keeps restarted download intact
         val fastBytes = ByteArray(1024 * 1024) { 3 }.also { buf ->
-            val prefix = LocalModelIntegrity.buildValidHeaderPrefix(fileSize = buf.size.toLong())
+            val prefix = LocalModelIntegrity.buildValidHeaderPrefix()
             System.arraycopy(prefix, 0, buf, 0, prefix.size)
         }
         val restartSha = MessageDigest.getInstance("SHA-256").digest(fastBytes)
@@ -885,7 +882,7 @@ class LocalInferenceGatewayAndRepositoryTest {
                 dlRepo.installedModels.first { list -> list.any { it.id == spec.id } }
             }
             assertEquals(1, done.size)
-            assertEquals(LocalDownloadStatus.COMPLETED, dlRepo.transferStates.value[spec.id]?.status)
+            assertEquals(LocalDownloadStatus.INSTALLED, dlRepo.transferStates.value[spec.id]?.status)
         } finally {
             restartServer.shutdown()
         }
@@ -971,7 +968,7 @@ class LocalInferenceGatewayAndRepositoryTest {
         val managedDir = File(tempFolder.root, "safe_models").apply { mkdirs() }
         val outsideFile = File(tempFolder.root, "outside.litertlm").apply { writeBytes(ByteArray(32)) }
         val insideFile = File(managedDir, "inside.litertlm").apply { writeBytes(ByteArray(32)) }
-        assertFalse(LocalModelIntegrity.isSafeManagedFilePath(managedDir, outsideFile))
-        assertTrue(LocalModelIntegrity.isSafeManagedFilePath(managedDir, insideFile))
+        assertFalse(LocalModelIntegrity.isSafeManagedFilePath(outsideFile, managedDir))
+        assertTrue(LocalModelIntegrity.isSafeManagedFilePath(insideFile, managedDir))
     }
 }

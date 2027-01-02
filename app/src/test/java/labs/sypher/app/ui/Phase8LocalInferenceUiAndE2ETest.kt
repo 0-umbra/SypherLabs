@@ -391,7 +391,7 @@ class Phase8LocalInferenceUiAndE2ETest {
     @Test
     fun endToEndLocalModelInstallActivatesDiscoverAndStreamsChatResponse() = runBlocking {
         val bytes = ByteArray(4096) { 5 }.also {
-            val prefix = LocalModelIntegrity.buildValidHeaderPrefix(fileSize = it.size.toLong())
+            val prefix = LocalModelIntegrity.buildValidHeaderPrefix()
             System.arraycopy(prefix, 0, it, 0, prefix.size)
         }
         val sha = MessageDigest.getInstance("SHA-256").digest(bytes)
@@ -532,7 +532,6 @@ class Phase8LocalInferenceUiAndE2ETest {
             engineStatus = LocalEngineStatus(
                 lifecycleState = LocalEngineLifecycleState.READY,
                 modelId = "other",
-                modelDisplayName = "Other",
                 activeBackend = LocalRuntimeBackend.CPU,
             ),
         )
@@ -680,7 +679,6 @@ class Phase8LocalInferenceUiAndE2ETest {
                         localEngineStatus = LocalEngineStatus(
                             lifecycleState = LocalEngineLifecycleState.READY,
                             modelId = CuratedLocalModels.QWEN3_0_6B_INT4.id,
-                            modelDisplayName = CuratedLocalModels.QWEN3_0_6B_INT4.displayName,
                             activeBackend = LocalRuntimeBackend.CPU,
                         ),
                         hasLocalModelRuntime = true,

@@ -52,7 +52,7 @@ class LocalModelDownloaderAndStoreTest {
 
     private fun createLiteRtLmPayload(size: Int, fillSeed: Int = 1): ByteArray =
         ByteArray(size) { idx -> ((idx * fillSeed + 7) % 251).toByte() }.also { bytes ->
-            val prefix = LocalModelIntegrity.buildValidHeaderPrefix(fileSize = size.toLong())
+            val prefix = LocalModelIntegrity.buildValidHeaderPrefix()
             System.arraycopy(prefix, 0, bytes, 0, minOf(prefix.size, bytes.size))
         }
 
@@ -398,29 +398,49 @@ class LocalModelDownloaderAndStoreTest {
     @Test
     fun `LocalModelIntegrity validates 32 byte LiteRT LM container preamble bounds and semver comparison`() {
         val valid = createLiteRtLmPayload(4096)
-        assertTrue(LocalModelIntegrity.validateLiteRtLmHeader(valid, fileLength = valid.size.toLong()).isSuccess)
+        assertTrue(
+            LocalModelIntegrity.verifyHeaderBytes(
+                header = valid,
+                length = valid.size,
+                totalSizeBytes = valid.size.toLong(),
+            ) is LocalModelFormatCheck.ValidLiteRtLm,
+        )
 
         val badVersion = valid.copyOf().apply {
             this[8] = 2 // major_version = 2
         }
-        val badVerResult = LocalModelIntegrity.validateLiteRtLmHeader(badVersion, fileLength = badVersion.size.toLong())
-        assertTrue(badVerResult.isFailure)
-        assertTrue(badVerResult.exceptionOrNull()?.message?.contains("major version") == true)
+        val badVerResult = LocalModelIntegrity.verifyHeaderBytes(
+            header = badVersion,
+            length = badVersion.size,
+            totalSizeBytes = badVersion.size.toLong(),
+        )
+        assertTrue(badVerResult is LocalModelFormatCheck.Invalid)
+        assertTrue((badVerResult as LocalModelFormatCheck.Invalid).userMessage.contains("major version"))
 
         val badHeaderEnd = LocalModelIntegrity.buildValidHeaderPrefix(
-            fileSize = 4096L,
             headerEndOffset = 20_000L, // > 16384 max bound
         ) + ByteArray(4096 - LocalModelIntegrity.LITERTLM_HEADER_PREAMBLE_BYTES)
-        assertTrue(LocalModelIntegrity.validateLiteRtLmHeader(badHeaderEnd, fileLength = 4096L).isFailure)
+        assertTrue(
+            LocalModelIntegrity.verifyHeaderBytes(
+                header = badHeaderEnd,
+                length = badHeaderEnd.size,
+                totalSizeBytes = 4096L,
+            ) is LocalModelFormatCheck.Invalid,
+        )
 
         val truncatedHeader = LocalModelIntegrity.buildValidHeaderPrefix(
-            fileSize = 4096L,
             headerEndOffset = 512L,
         ) + ByteArray(200) // file length < headerEndOffset
-        assertTrue(LocalModelIntegrity.validateLiteRtLmHeader(truncatedHeader, fileLength = truncatedHeader.size.toLong()).isFailure)
+        assertTrue(
+            LocalModelIntegrity.verifyHeaderBytes(
+                header = truncatedHeader,
+                length = truncatedHeader.size,
+                totalSizeBytes = truncatedHeader.size.toLong(),
+            ) is LocalModelFormatCheck.Invalid,
+        )
 
         assertTrue(LocalModelIntegrity.compareSemver("0.21.0", "0.19.0") > 0)
-        assertEquals(0, LocalModelIntegrity.compareSemver("v0.21.0", "0.21.0"))
+        assertEquals(0, LocalModelIntegrity.compareSemver("0.21", "0.21.0"))
         assertTrue(LocalModelIntegrity.compareSemver("0.21.0", "0.22.0") < 0)
     }
 

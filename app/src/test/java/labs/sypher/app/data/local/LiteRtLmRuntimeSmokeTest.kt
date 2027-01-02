@@ -109,7 +109,7 @@ class LiteRtLmRuntimeSmokeTest {
             val meta = engine.inspectContainer(fixture)
             assertTrue("Expected ModelInfo inspection success, got ${meta.exceptionOrNull()}", meta.isSuccess)
             val inspected = meta.getOrThrow()
-            assertTrue("Expected positive maxContextTokens in fixture, got $inspected", inspected.maxContextTokens > 0)
+            assertTrue("Expected positive maxContextTokens in fixture, got $inspected", (inspected.maxContextTokens ?: 0) > 0)
 
             val preload = engine.preloadModel(model, LocalRuntimeBackend.CPU)
             assertTrue("Native LiteRT-LM preload failed: ${preload.exceptionOrNull()}", preload.isSuccess)

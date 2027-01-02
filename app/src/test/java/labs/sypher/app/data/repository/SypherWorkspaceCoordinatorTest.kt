@@ -1233,7 +1233,6 @@ class SypherWorkspaceCoordinatorTest {
         engineStatusFlow.value = LocalEngineStatus(
             lifecycleState = LocalEngineLifecycleState.INITIALIZING,
             modelId = installed.id,
-            modelDisplayName = installed.displayName,
         )
         val readyDuringInit = withTimeout(5_000) {
             coord.activeSelection.first { it is ActiveChatSelection.Ready } as ActiveChatSelection.Ready
