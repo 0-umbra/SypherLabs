@@ -1041,8 +1041,21 @@ test('CORS denies unconfigured origins by default, permits explicit allowlist on
   assert.equal(resolvePgSslOption('postgresql://u:p@db.host:5432/db', 'disable'), false);
   assert.deepEqual(resolvePgSslOption('postgresql://u:p@db.host:5432/db', 'no-verify'), { rejectUnauthorized: false });
   assert.deepEqual(resolvePgSslOption('postgresql://u:p@db.host:5432/db?sslmode=require', 'auto'), { rejectUnauthorized: true });
-  assert.equal(resolvePgSslOption('postgresql://u:p@dpg-internal:5432/db', 'auto'), undefined);
-  assert.equal(resolvePgSslOption('postgresql://u:p@postgres.internal:5432/db', 'auto'), undefined);
+  // Ambiguous single-label and .internal hosts are NOT implicitly trusted by default; explicit allowlist required
+  assert.deepEqual(resolvePgSslOption('postgresql://u:p@dpg-internal:5432/db', 'auto'), { rejectUnauthorized: true });
+  assert.deepEqual(resolvePgSslOption('postgresql://u:p@postgres.internal:5432/db', 'auto'), { rejectUnauthorized: true });
+  assert.equal(
+    resolvePgSslOption('postgresql://u:p@dpg-internal:5432/db', 'auto', {
+      trustedInternalHosts: ['dpg-internal'],
+    }),
+    undefined,
+  );
+  assert.equal(
+    resolvePgSslOption('postgresql://u:p@postgres.internal:5432/db', 'auto', {
+      trustedInternalHosts: ['postgres.internal'],
+    }),
+    undefined,
+  );
   assert.deepEqual(
     resolvePgSslOption('postgresql://u:p@dpg-123.oregon-postgres.render.com:5432/db', 'auto'),
     { rejectUnauthorized: true },

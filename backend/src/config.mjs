@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import path from 'node:path';
+import { buildPgPoolConfig, normalizeTrustedPgInternalHosts } from './db/postgresStore.mjs';
 
 const SAFE_ACCOUNT_ID_REGEX = /^[a-zA-Z0-9_-]{8,64}$/;
 const SAFE_SOURCE_ID_REGEX = /^[a-z0-9_-]{1,40}$/;
@@ -153,6 +154,11 @@ export function loadConfig(env = process.env, overrides = {}) {
       `Invalid SYPHER_PG_SSL_MODE '${pgSslMode}'. Expected one of: auto, disable, require, verify-full, no-verify.`,
     );
   }
+  const pgTrustedInternalHosts = [
+    ...normalizeTrustedPgInternalHosts(
+      overrides.pgTrustedInternalHosts ?? env.SYPHER_PG_TRUSTED_INTERNAL_HOSTS,
+    ),
+  ];
   const databaseStatementTimeoutMs =
     overrides.databaseStatementTimeoutMs ??
     intEnv(env, 'SYPHER_DATABASE_STATEMENT_TIMEOUT_MS', 30_000, 1000, 300_000);
@@ -359,6 +365,14 @@ export function loadConfig(env = process.env, overrides = {}) {
   }
 
   const databaseUrl = (overrides.databaseUrl ?? env.DATABASE_URL ?? '').trim() || null;
+  if (databaseUrl) {
+    buildPgPoolConfig(databaseUrl, {
+      sslMode: pgSslMode,
+      statementTimeoutMs: databaseStatementTimeoutMs,
+      nodeEnv,
+      trustedInternalHosts: pgTrustedInternalHosts,
+    });
+  }
   const sqlitePathRaw = (overrides.sqlitePath ?? env.SQLITE_PATH ?? '').trim();
   const sqlitePath = sqlitePathRaw
     ? sqlitePathRaw === ':memory:'
@@ -380,6 +394,7 @@ export function loadConfig(env = process.env, overrides = {}) {
     trustProxyHops: overrides.trustProxyHops ?? intEnv(env, 'SYPHER_TRUST_PROXY_HOPS', 1, 1, 10),
     databaseUrl,
     pgSslMode,
+    pgTrustedInternalHosts,
     databaseStatementTimeoutMs,
     sqlitePath,
     accessTokenSecret,

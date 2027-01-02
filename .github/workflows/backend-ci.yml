@@ -84,7 +84,14 @@ jobs:
           node-version: '22'
 
       - name: Install PostgreSQL driver (pg)
-        run: npm install --no-package-lock
+        run: npm install --no-package-lock --ignore-scripts
+
+      - name: Run full unit & real-pg TLS regression suite with pg installed
+        env:
+          SYPHER_REQUIRE_REAL_PG: '1'
+        run: |
+          npm test
+          npm run security-check
 
       - name: Provision dedicated temporary test database
         run: |

@@ -872,3 +872,28 @@ test('PostgreSQL Phase 10 multi-user concurrent FREE_ONLY streaming enforces str
     await upstream.close();
   }
 });
+
+test('PostgreSQL effective Pool TLS fails closed without cleartext fallback when require/verify-full runs against a non-TLS PostgreSQL server', async () => {
+  assertLivePostgresConfigured();
+  const parsed = new URL(DATABASE_URL);
+  const host = parsed.hostname.toLowerCase();
+  if (host !== '127.0.0.1' && host !== 'localhost' && host !== '::1') {
+    return;
+  }
+
+  for (const mode of ['require', 'verify-full']) {
+    const strictStore = new PostgresStore(`${DATABASE_URL}${DATABASE_URL.includes('?') ? '&' : '?'}sslmode=disable`, {
+      sslMode: mode,
+    });
+    try {
+      const pool = await strictStore.ensurePool();
+      const client = new pool.Client(pool.options);
+      assert.deepEqual(client.connectionParameters.ssl, { rejectUnauthorized: true });
+      assert.deepEqual(client.ssl, { rejectUnauthorized: true });
+      assert.deepEqual(client.connection.ssl, { rejectUnauthorized: true });
+      await assert.rejects(() => pool.query('SELECT 1'), /does not support SSL/i);
+    } finally {
+      await strictStore.close();
+    }
+  }
+});
