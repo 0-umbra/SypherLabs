@@ -51,7 +51,7 @@ backend/
 ├── package.json                            # Node.js 22+ ESM package (`node:sqlite`, `node:crypto`, `node:http`, `node:test`, optional `pg`)
 ├── .env.example                            # Safe configuration template (no real secrets)
 ├── Dockerfile                              # Multi-env container build for Cloud Run / Fly.io / VPS
-├── render.yaml                             # Render Blueprint (Web Service + managed Postgres)
+├── render.yaml                             # Render Blueprint (Web Service targeting external Neon Postgres, FREE_ONLY)
 ├── migrations/
 │   ├── 001_initial_sqlite.sql              # Versioned SQLite schema (users, guest_sessions, auth_sessions, conversations, messages, daily_usage_ledger)
 │   └── 001_initial_postgres.sql            # Versioned PostgreSQL schema

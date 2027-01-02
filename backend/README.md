@@ -76,7 +76,7 @@ DATABASE_URL=postgresql://user:pass@127.0.0.1:5432/sypher_test npm run test:post
 
 See [`docs/DEPLOYMENT.md`](../docs/DEPLOYMENT.md) for the complete deployment & verification guide, environment variable matrix, free-tier trade-offs, and external prerequisites checklist.
 
-1. **Database**: Provision a managed PostgreSQL instance (e.g., Neon, Supabase Postgres, or Render Postgres) and set `DATABASE_URL` (`SYPHER_PG_SSL_MODE=require` or `auto`, `npm install --omit=dev`).
+1. **Database**: Provision a durable PostgreSQL instance (recommended: **Neon** direct non-`-pooler` connection string with `?sslmode=require`) and set `DATABASE_URL` (`SYPHER_PG_SSL_MODE=require`, `npm install --omit=dev`).
 2. **Required Secrets**:
    - `NODE_ENV=production`
    - `SYPHER_ACCESS_TOKEN_SECRET`: minimum 32 random characters (`node -e "console.log(require('crypto').randomBytes(48).toString('base64url'))"`).
@@ -85,7 +85,7 @@ See [`docs/DEPLOYMENT.md`](../docs/DEPLOYMENT.md) for the complete deployment & 
      - Default `SYPHER_BILLING_MODE=FREE_ONLY` enables `OPENROUTER_API_KEY` (`:free` / `openrouter/free` zero-price models), `GROQ_API_KEY` (requires `SYPHER_GROQ_FREE_PLAN_CONFIRMED=true` + `SYPHER_GROQ_FREE_MODELS`), `GEMINI_API_KEY` (requires `SYPHER_GEMINI_BILLING_DISABLED_CONFIRMED=true` + `SYPHER_GEMINI_FREE_MODELS`), and Cloudflare Workers AI (`CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN`, `SYPHER_CLOUDFLARE_FREE_PLAN_CONFIRMED=true`, `SYPHER_CLOUDFLARE_OVERAGE_PROTECTED=true`, `SYPHER_CLOUDFLARE_FREE_MODELS`; `CLOUDFLARE_AI_GATEWAY_ID` is parsed/reserved and currently unused by direct Workers AI routing), while blocking paid `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` routes unless `SYPHER_BILLING_MODE=ALLOW_PAID` is explicitly set.
    - Optional: `SYPHER_CLOUD_ALLOWED_MODELS` to pin specific model IDs, `SYPHER_FREE_FALLBACK_GROUPS` for cross-source failover chains, and `SYPHER_CORS_ALLOWED_ORIGINS` if browser origins require CORS.
 3. **Host Options**:
-   - **Render**: Use `backend/render.yaml` (Blueprint for Web Service + PostgreSQL).
+   - **Render + Neon**: Use `backend/render.yaml` (Blueprint for Render Web Service connecting to external Neon PostgreSQL via `DATABASE_URL` with `SYPHER_PG_SSL_MODE=require` and `SYPHER_BILLING_MODE=FREE_ONLY`).
    - **Container / Fly.io / Cloud Run**: Build and run `backend/Dockerfile` with `PORT=8787`, non-root `node` user, and `SYPHER_TRUST_PROXY=true` behind TLS termination.
-4. **Android Build Wiring**:
-   - Point the Android build to your HTTPS gateway via Gradle property `-PSYPHER_CLOUD_BASE_URL=https://your-gateway.example.com` or environment variable `SYPHER_CLOUD_BASE_URL` (leave empty if unconfigured; users can also set a self-hosted HTTPS endpoint in Account/Settings).
+4. **Android Runtime & Build Wiring**:
+   - Users/operators can configure or change the `https://` gateway URL **at runtime without rebuilding the APK** via **Account / Settings -> Configure URL** (`AccountAccessDialog`), or optionally bake a default via `-PSYPHER_CLOUD_BASE_URL=https://your-gateway.example.com` / `SYPHER_CLOUD_BASE_URL`.

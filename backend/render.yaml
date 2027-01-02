@@ -1,10 +1,20 @@
-# Render Blueprint for Sypher Cloud Gateway (v0.5.0)
-# NOTE ON FREE TIER RELIABILITY:
+# Render Blueprint for Sypher Cloud Gateway (v0.5.0) — Render Web Service + External Neon PostgreSQL
+#
+# ARCHITECTURE (ZERO-COST PREPARATION / FREE_ONLY):
+#   - Gateway Host: Render Web Service (`runtime: node`, `plan: free` or `starter`, `rootDir: backend`).
+#   - PostgreSQL Host: External Neon PostgreSQL (supply Neon's DIRECT, non-`-pooler` connection string
+#     with `?sslmode=require` as `DATABASE_URL` in Render Dashboard — e.g.:
+#     `postgresql://USER:PASS@ep-xxxx.REGION.aws.neon.tech/neondb?sslmode=require`).
+#   - Paid providers (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`) are intentionally omitted from this `FREE_ONLY` Blueprint.
+#
+# FREE-TIER & MIGRATION RELIABILITY NOTES:
 #   - Render Free web services spin down after 15 minutes of inactivity (~30–60s cold starts).
-#   - Render Free PostgreSQL databases expire and are deleted after 30 days and have strict CPU/RAM/connection limits.
-#   - For always-on public availability and persistent accounts, upgrade both services to `plan: starter` or higher.
-#   - Paid Render plans execute `preDeployCommand` automatically; `node src/index.mjs` also runs idempotent
-#     migrations at startup so Free plans remain migration-safe.
+#   - Render Free plans skip `preDeployCommand`; `node src/index.mjs` runs advisory-locked idempotent SQL
+#     migrations (`001`–`004`) at startup so Free and Starter deploys remain migration-safe.
+#   - Use Neon's DIRECT (unpooled) endpoint rather than `-pooler` so `pg_advisory_lock` migrations and
+#     `statement_timeout` run on full PostgreSQL sessions alongside `PostgresStore`'s internal `pg.Pool` (`max: 10`).
+#   - Neon Free computes auto-suspend after 5 minutes of inactivity (~0.5–4s wake latency on first query).
+#   - For always-on public availability, upgrade Render to `plan: starter` and tune Neon compute settings accordingly.
 
 services:
   - type: web
@@ -12,35 +22,46 @@ services:
     runtime: node
     plan: free
     rootDir: backend
-    buildCommand: npm install --omit=dev && node -e "import('pg').catch((e) => { console.error(e); process.exit(1); })"
+    buildCommand: npm install --omit=dev --ignore-scripts && node -e "import('pg').catch((e) => { console.error(e); process.exit(1); })"
     preDeployCommand: node src/migrate.mjs
     startCommand: node src/index.mjs
     healthCheckPath: /health
     envVars:
+      # --- Required Production Runtime & Networking ---
       - key: NODE_ENV
         value: production
       - key: SYPHER_TRUST_PROXY
         value: "true"
       - key: SYPHER_TRUST_PROXY_HOPS
         value: "1"
-      - key: SYPHER_PG_SSL_MODE
-        value: auto
-      - key: SYPHER_CORS_ALLOWED_ORIGINS
-        value: ""
+
+      # --- Required Neon PostgreSQL & TLS (paste DIRECT non-pooler Neon URI in Render Dashboard) ---
       - key: DATABASE_URL
-        fromDatabase:
-          name: sypher-cloud-db
-          property: connectionString
+        sync: false
+      - key: SYPHER_PG_SSL_MODE
+        value: require
+      - key: SYPHER_DATABASE_STATEMENT_TIMEOUT_MS
+        value: "30000"
+
+      # --- Required Server Secrets (auto-generated securely by Render Blueprint) ---
       - key: SYPHER_ACCESS_TOKEN_SECRET
         generateValue: true
       - key: SYPHER_ABUSE_HMAC_SECRET
         generateValue: true
+
+      # --- Required Billing Guard Policy ---
       - key: SYPHER_BILLING_MODE
         value: FREE_ONLY
+
+      # --- Optional CORS & Global Model / Fallback Pinning ---
+      - key: SYPHER_CORS_ALLOWED_ORIGINS
+        value: ""
       - key: SYPHER_CLOUD_ALLOWED_MODELS
         sync: false
       - key: SYPHER_FREE_FALLBACK_GROUPS
         sync: false
+
+      # --- Free-Tier Providers (supply >= 1 only when ready; unverified providers remain disabled) ---
       - key: OPENROUTER_API_KEY
         sync: false
       - key: GROQ_API_KEY
@@ -65,11 +86,3 @@ services:
         value: "false"
       - key: SYPHER_CLOUDFLARE_FREE_MODELS
         sync: false
-      - key: ANTHROPIC_API_KEY
-        sync: false
-      - key: OPENAI_API_KEY
-        sync: false
-
-databases:
-  - name: sypher-cloud-db
-    plan: free
