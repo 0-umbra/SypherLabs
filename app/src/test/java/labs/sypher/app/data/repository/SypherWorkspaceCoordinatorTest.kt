@@ -1203,7 +1203,7 @@ class SypherWorkspaceCoordinatorTest {
         installedFlow.value = listOf(installed)
         localStore.upsert(
             ProviderConnectionProfile(
-                id = ModelDescriptor.LOCAL_INFERENCE_CONNECTION_ID,
+                id = "conn-local-p14",
                 displayName = "On-Device Local AI",
                 kind = ProviderKind.LOCAL_INFERENCE,
                 baseUrl = "local://litert-lm",
@@ -1220,7 +1220,7 @@ class SypherWorkspaceCoordinatorTest {
                     ModelDescriptor(
                         id = installed.id,
                         displayName = installed.displayName,
-                        sourceConnectionId = ModelDescriptor.LOCAL_INFERENCE_CONNECTION_ID,
+                        sourceConnectionId = "conn-local-p14",
                         sourceConnectionName = "On-Device Local AI",
                         category = DiscoveryCategory.ON_DEVICE,
                         billingTier = BillingTier.FREE,
@@ -1229,7 +1229,7 @@ class SypherWorkspaceCoordinatorTest {
                 ),
             ),
         )
-        prefsRepo.setActiveSelection(ModelDescriptor.LOCAL_INFERENCE_CONNECTION_ID, installed.id)
+        prefsRepo.setActiveSelection("conn-local-p14", installed.id)
         engineStatusFlow.value = LocalEngineStatus(
             lifecycleState = LocalEngineLifecycleState.INITIALIZING,
             modelId = installed.id,
@@ -1248,7 +1248,7 @@ class SypherWorkspaceCoordinatorTest {
             availableRamMb = 800L,
         )
         installedFlow.value = emptyList()
-        localStore.delete(ModelDescriptor.LOCAL_INFERENCE_CONNECTION_ID)
+        localStore.delete("conn-local-p14")
         val deviceBlockedSel = withTimeout(5_000) {
             coord.activeSelection.first {
                 it is ActiveChatSelection.Unavailable && it.reason == ChatUnavailableReason.LOCAL_DEVICE_UNAVAILABLE

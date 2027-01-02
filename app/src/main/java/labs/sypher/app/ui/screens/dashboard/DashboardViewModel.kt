@@ -21,6 +21,7 @@ import labs.sypher.app.domain.model.LocalModelTransferState
 import labs.sypher.app.domain.model.LocalRuntimeBackend
 import labs.sypher.app.domain.model.ModelDescriptor
 import labs.sypher.app.domain.model.OnboardingStepId
+import labs.sypher.app.domain.model.ProviderKind
 import labs.sypher.app.domain.model.RoadmapMilestone
 import labs.sypher.app.domain.model.UserPreferences
 import labs.sypher.app.domain.model.WorkspaceReadiness
@@ -161,9 +162,9 @@ class DashboardViewModel(
             corruptedModels = local.corrupted,
         )
 
+        val activeLocalConn = verified.firstOrNull { it.id == prefs.activeConnectionId && it.kind == ProviderKind.LOCAL_INFERENCE }
         val activeModelLabel = when {
-            prefs.activeConnectionId == ModelDescriptor.LOCAL_INFERENCE_CONNECTION_ID &&
-                local.installed.isNotEmpty() ->
+            activeLocalConn != null && local.installed.isNotEmpty() ->
                 (local.installed.firstOrNull { it.id == prefs.activeModelId } ?: local.installed.first()).displayName
             prefs.activeConnectionId == ModelDescriptor.SYPHER_CLOUD_CONNECTION_ID && cloudModels.isNotEmpty() ->
                 (cloudModels.firstOrNull { it.id == prefs.activeModelId } ?: cloudModels.first()).id

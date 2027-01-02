@@ -56,6 +56,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 class UnsupportedLocalRuntimeException(
     message: String,
@@ -375,7 +376,7 @@ class LiteRtLmLocalInferenceEngine(
                 var terminalReached = false
                 var deferCloseToCallbackThread = false
                 var streamStarted = false
-                @Volatile var terminalFinishReason: String? = null
+                val terminalFinishReason = AtomicReference<String?>(null)
 
                 val promptPreviewTokens = LocalPromptFormatter.approximateTokenCount(
                     buildString {
@@ -387,7 +388,7 @@ class LiteRtLmLocalInferenceEngine(
 
                 val callback = object : MessageCallback {
                     override fun onMessage(message: Message) {
-                        message.finishReason?.let { terminalFinishReason = it }
+                        message.finishReason?.let { terminalFinishReason.set(it) }
                         message.channels["thought"]?.let { thoughtChunk ->
                             if (thoughtChunk.isNotEmpty()) {
                                 thoughtBuffer.append(thoughtChunk)
@@ -403,7 +404,7 @@ class LiteRtLmLocalInferenceEngine(
                     override fun onDone() {
                         if (!callbackSettled.compareAndSet(false, true)) return
                         val finalClean = LocalPromptFormatter.cleanModelOutput(streamedBuffer.toString())
-                        val finishReason = terminalFinishReason ?: "stop"
+                        val finishReason = terminalFinishReason.get() ?: "stop"
                         if (finalClean.isBlank()) {
                             val failureMsg = if (thoughtBuffer.isNotBlank()) {
                                 "On-device model exhausted its output token limit during internal reasoning without producing a final reply. Shorten the prompt or retry."

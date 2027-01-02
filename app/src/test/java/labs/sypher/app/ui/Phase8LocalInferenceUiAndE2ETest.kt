@@ -1,6 +1,7 @@
 package labs.sypher.app.ui
 
 import android.app.Application
+import androidx.compose.runtime.collectAsState
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
@@ -594,7 +595,7 @@ class Phase8LocalInferenceUiAndE2ETest {
             installedAtEpochMs = 1L,
         )
         val localConn = ProviderConnectionProfile(
-            id = ModelDescriptor.LOCAL_INFERENCE_CONNECTION_ID,
+            id = "conn-local-p14",
             displayName = "On-Device Local AI",
             kind = ProviderKind.LOCAL_INFERENCE,
             baseUrl = "local://litert-lm",
@@ -626,7 +627,7 @@ class Phase8LocalInferenceUiAndE2ETest {
 
         composeRule.setContent {
             SypherTheme {
-                val state = androidx.compose.runtime.collectAsState(stateFlow).value
+                val state = stateFlow.collectAsState().value
                 ChatScreen(
                     uiState = state,
                     onComposerTextChange = {},
