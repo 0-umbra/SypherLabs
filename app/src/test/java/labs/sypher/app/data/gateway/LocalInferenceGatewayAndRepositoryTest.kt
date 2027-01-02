@@ -19,6 +19,7 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import labs.sypher.app.data.local.DataStoreLocalModelStore
 import labs.sypher.app.data.local.DefaultLocalModelRepository
 import labs.sypher.app.data.local.InMemoryLocalModelStore
@@ -1434,12 +1435,18 @@ class LocalInferenceGatewayAndRepositoryTest {
                 repo.installedModels.collect { emissions.add(it) }
             }
             try {
+                withTimeout(5_000) {
+                    while (emissions.isEmpty()) {
+                        delay(20)
+                    }
+                }
                 val baselineCount = emissions.size
                 assertTrue(baselineCount >= 1)
                 repo.refreshHardwareStatus()
-                val deadline = System.currentTimeMillis() + 5_000L
-                while (emissions.size <= baselineCount && System.currentTimeMillis() < deadline) {
-                    delay(20)
+                withTimeout(5_000) {
+                    while (emissions.size <= baselineCount) {
+                        delay(20)
+                    }
                 }
                 assertTrue("Expected refreshHardwareStatus() to trigger flow re-emission", emissions.size > baselineCount)
             } finally {
