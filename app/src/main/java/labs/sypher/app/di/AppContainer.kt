@@ -9,6 +9,7 @@ import androidx.lifecycle.ViewModelProvider
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import labs.sypher.app.data.cloud.CloudSessionVault
@@ -127,16 +128,31 @@ class DefaultAppContainer(context: Context) : AppContainer {
     init {
         containerScope.launch {
             runCatching { WorkspaceDataMigrator.migrateIfNeeded(dataStore) }
+            runCatching { localInferenceEngine.isNativeRuntimeReady() }
             runCatching { pollinationsOAuthCoordinator.resumePendingIfActive() }
         }
 
         containerScope.launch {
             var previousInstalledIds: Set<String>? = null
-            localModelRepository.installedModels.collect { installed ->
+            var previousCorruptedIds: Set<String>? = null
+            var previousBackend: labs.sypher.app.domain.model.LocalRuntimeBackend? = null
+            combine(
+                localModelRepository.installedModels,
+                localModelRepository.corruptedModels,
+                localModelRepository.runtimeBackend,
+            ) { installed, corrupted, backend ->
+                Triple(installed, corrupted, backend)
+            }.collect { (installed, corrupted, backend) ->
                 val currentIds = installed.map { it.id }.toSet()
-                val changed = previousInstalledIds != null && previousInstalledIds != currentIds
-                val firstLoadWithModels = previousInstalledIds == null && currentIds.isNotEmpty()
+                val corruptedIds = corrupted.map { it.model.id }.toSet()
+                val changed = (previousInstalledIds != null && previousInstalledIds != currentIds) ||
+                    (previousCorruptedIds != null && previousCorruptedIds != corruptedIds) ||
+                    (previousBackend != null && previousBackend != backend)
+                val firstLoadWithModels = previousInstalledIds == null &&
+                    (currentIds.isNotEmpty() || corruptedIds.isNotEmpty())
                 previousInstalledIds = currentIds
+                previousCorruptedIds = corruptedIds
+                previousBackend = backend
 
                 if (!changed && !firstLoadWithModels) return@collect
 
@@ -201,6 +217,7 @@ class DefaultAppContainer(context: Context) : AppContainer {
         preferencesRepository = preferencesRepository,
         connectionRepository = connectionRepository,
         byokChatRepository = byokChatRepository,
+        localModelRepository = localModelRepository,
         scope = containerScope,
     )
 

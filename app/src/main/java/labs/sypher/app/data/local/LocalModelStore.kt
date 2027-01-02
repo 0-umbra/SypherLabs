@@ -9,11 +9,14 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
+import labs.sypher.app.domain.model.CorruptedLocalModel
 import labs.sypher.app.domain.model.LocalInstalledModel
 import labs.sypher.app.domain.model.LocalModelSourceType
 import labs.sypher.app.domain.model.LocalModelTrustState
@@ -24,7 +27,10 @@ import java.io.IOException
 
 interface LocalModelStore {
     val installedModels: Flow<List<LocalInstalledModel>>
+    val corruptedModels: Flow<List<CorruptedLocalModel>>
+        get() = flowOf(emptyList())
     val runtimeBackend: Flow<LocalRuntimeBackend>
+    suspend fun getPersistedModels(): List<LocalInstalledModel> = installedModels.first()
     suspend fun upsertInstalledModel(model: LocalInstalledModel)
     suspend fun removeInstalledModel(modelId: String)
     suspend fun setRuntimeBackend(backend: LocalRuntimeBackend)
@@ -40,6 +46,8 @@ class InMemoryLocalModelStore(
 
     override val installedModels: Flow<List<LocalInstalledModel>> = modelsState.asStateFlow()
     override val runtimeBackend: Flow<LocalRuntimeBackend> = backendState.asStateFlow()
+
+    override suspend fun getPersistedModels(): List<LocalInstalledModel> = modelsState.value
 
     override suspend fun upsertInstalledModel(model: LocalInstalledModel) {
         modelsState.update { existing ->
@@ -106,6 +114,29 @@ class DataStoreLocalModelStore(
             }
         }
 
+    override val corruptedModels: Flow<List<CorruptedLocalModel>> = dataStore.data
+        .catch { error ->
+            if (error is IOException) emit(emptyPreferences()) else throw error
+        }
+        .map { prefs ->
+            if (!verifyFilesExistOnDisk) return@map emptyList()
+            readModels(prefs).mapNotNull { model ->
+                val check = LocalModelIntegrity.verifyInstalledModelOnDisk(
+                    model = model,
+                    verifySha256 = verifySha256OnLoad,
+                )
+                if (check.isFailure) {
+                    CorruptedLocalModel(
+                        model = model,
+                        reason = check.exceptionOrNull()?.message
+                            ?: "Model bundle \"${model.displayName}\" failed on-disk integrity checks.",
+                    )
+                } else {
+                    null
+                }
+            }
+        }
+
     override val runtimeBackend: Flow<LocalRuntimeBackend> = dataStore.data
         .catch { error ->
             if (error is IOException) emit(emptyPreferences()) else throw error
@@ -113,6 +144,13 @@ class DataStoreLocalModelStore(
         .map { prefs ->
             LocalRuntimeBackend.fromWire(prefs[KEY_RUNTIME_BACKEND])
         }
+
+    override suspend fun getPersistedModels(): List<LocalInstalledModel> {
+        val prefs = dataStore.data
+            .catch { error -> if (error is IOException) emit(emptyPreferences()) else throw error }
+            .first()
+        return readModels(prefs)
+    }
 
     override suspend fun upsertInstalledModel(model: LocalInstalledModel) {
         dataStore.edit { prefs ->

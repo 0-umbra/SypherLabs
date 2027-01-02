@@ -47,6 +47,7 @@ import androidx.compose.ui.unit.dp
 import labs.sypher.app.BuildConfig
 import labs.sypher.app.domain.model.CloudAuthState
 import labs.sypher.app.domain.model.CloudCatalogState
+import labs.sypher.app.domain.model.LocalModelAvailability
 import labs.sypher.app.domain.model.OnboardingStepId
 import labs.sypher.app.ui.components.OutlinedMonoButton
 import labs.sypher.app.ui.components.PrimaryMonoButton
@@ -291,17 +292,21 @@ private fun WorkspaceOverviewCard(
         Text(
             text = when {
                 hasCloudModels && data.activeModelLabel != null ->
-                    "${data.cloudModelCount} Sypher Cloud model${if (data.cloudModelCount == 1) "" else "s"} ready alongside $verifiedConnections verified BYOK connection${if (verifiedConnections == 1) "" else "s"}. Active model: ${data.activeModelLabel}."
+                    "${data.cloudModelCount} Sypher Cloud model${if (data.cloudModelCount == 1) "" else "s"} ready alongside $verifiedConnections verified connection${if (verifiedConnections == 1) "" else "s"}. Active model: ${data.activeModelLabel}."
+                data.localModelCount > 0 && data.activeModelLabel != null ->
+                    "${data.localModelCount} verified on-device .litertlm model${if (data.localModelCount == 1) "" else "s"} ready offline. Active model: ${data.activeModelLabel}."
+                data.localAvailability is LocalModelAvailability.Downloading ->
+                    "Downloading on-device model ${data.localAvailability.transfer.displayName} (${((data.localAvailability.transfer.progressFraction ?: 0f) * 100).toInt()}%)..."
                 verifiedConnections > 0 && data.activeModelLabel != null ->
                     "$verifiedConnections verified BYOK connection${if (verifiedConnections == 1) "" else "s"} ready with ${data.totalDiscoveredModels} discovered model${if (data.totalDiscoveredModels == 1) "" else "s"}. Active model: ${data.activeModelLabel}."
                 totalConnections == 0 && !data.cloudEndpointInfo.isConfigured ->
-                    "Configure a Sypher Cloud gateway URL in Account/Settings for key-free chat, or connect Anthropic Claude, Google Gemini, or OpenAI-compatible BYOK endpoints in Connections."
+                    "Download an offline .litertlm model in Connections, configure a Sypher Cloud gateway URL in Account/Settings, or connect Anthropic Claude, Google Gemini, or OpenAI-compatible BYOK endpoints."
                 data.cloudEndpointInfo.isConfigured && data.cloudCatalogState is CloudCatalogState.Error ->
                     "Sypher Cloud unreachable: ${data.cloudCatalogState.message}"
                 data.cloudEndpointInfo.isConfigured && data.cloudCatalogState is CloudCatalogState.Empty ->
                     data.cloudCatalogState.reason
                 else ->
-                    "Sypher Cloud or saved connections need verification to index enabled models before chatting."
+                    "Download a local .litertlm model or verify Sypher Cloud / BYOK connections before chatting."
             },
             style = MaterialTheme.typography.bodyMedium,
             color = tokens.secondaryText,
@@ -313,7 +318,7 @@ private fun WorkspaceOverviewCard(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            val chatFirst = hasCloudModels || verifiedConnections > 0
+            val chatFirst = hasCloudModels || verifiedConnections > 0 || data.localModelCount > 0
             PrimaryMonoButton(
                 text = if (!chatFirst) "Connections" else "Open Chat",
                 onClick = if (!chatFirst) onOpenConnections else onOpenChat,
@@ -361,7 +366,10 @@ private fun ReadinessMetricsRow(data: DashboardUiData) {
         MetricCell(
             label = "MODELS",
             value = readiness.catalogStatusLabel,
-            caption = "${readiness.activeVerifiedConnections} BYOK",
+            caption = when {
+                data.localModelCount > 0 -> "${readiness.activeVerifiedConnections} active · ${data.localModelCount} local"
+                else -> "${readiness.activeVerifiedConnections} BYOK"
+            },
             modifier = Modifier.weight(1f),
         )
         MetricCell(
@@ -588,8 +596,12 @@ private fun WorkspaceModulesSection(
         ModuleShortcut(
             destination = SypherDestination.Chat,
             title = "Chat",
-            subtitle = "Guest temporary chat, signed-in cross-device saved chats, and BYOK streaming.",
-            status = data.activeModelLabel ?: if (data.cloudModelCount > 0 || data.readiness.activeVerifiedConnections > 0) "Ready" else "No Provider",
+            subtitle = "On-device offline chat, Guest temporary chat, signed-in saved chats, and BYOK streaming.",
+            status = data.activeModelLabel ?: when {
+                data.localAvailability is LocalModelAvailability.Downloading -> "Downloading"
+                data.cloudModelCount > 0 || data.readiness.activeVerifiedConnections > 0 || data.localModelCount > 0 -> "Ready"
+                else -> "No Provider"
+            },
             icon = Icons.Outlined.ChatBubbleOutline,
         ),
         ModuleShortcut(

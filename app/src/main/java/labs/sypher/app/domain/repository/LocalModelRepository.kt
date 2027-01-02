@@ -5,10 +5,13 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.update
+import labs.sypher.app.domain.model.CorruptedLocalModel
 import labs.sypher.app.domain.model.CuratedLocalModelSpec
 import labs.sypher.app.domain.model.CuratedLocalModels
 import labs.sypher.app.domain.model.DeviceHardwareProfile
+import labs.sypher.app.domain.model.LocalEngineStatus
 import labs.sypher.app.domain.model.LocalInstalledModel
 import labs.sypher.app.domain.model.LocalModelTransferState
 import labs.sypher.app.domain.model.LocalPromptFormat
@@ -17,8 +20,12 @@ import labs.sypher.app.domain.model.LocalRuntimeBackend
 interface LocalModelRepository {
     val curatedCatalog: List<CuratedLocalModelSpec>
     val installedModels: Flow<List<LocalInstalledModel>>
+    val corruptedModels: Flow<List<CorruptedLocalModel>>
+        get() = flowOf(emptyList())
     val transferStates: StateFlow<Map<String, LocalModelTransferState>>
     val runtimeBackend: Flow<LocalRuntimeBackend>
+    val engineStatus: StateFlow<LocalEngineStatus>
+        get() = MutableStateFlow(LocalEngineStatus()).asStateFlow()
 
     fun hardwareProfile(): DeviceHardwareProfile
 
@@ -37,6 +44,10 @@ interface LocalModelRepository {
     suspend fun deleteInstalledModel(modelId: String)
 
     suspend fun setRuntimeBackend(backend: LocalRuntimeBackend)
+
+    suspend fun warmupModel(modelId: String? = null): Result<Unit> = Result.success(Unit)
+
+    suspend fun unloadActiveModel() = Unit
 
     suspend fun clearAll()
 }

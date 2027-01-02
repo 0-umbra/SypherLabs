@@ -48,7 +48,10 @@ import labs.sypher.app.domain.model.GatewayMessageRole
 import labs.sypher.app.domain.model.GatewayProbeResult
 import labs.sypher.app.domain.model.GatewayStreamEvent
 import labs.sypher.app.domain.model.LocalDownloadStatus
+import labs.sypher.app.domain.model.LocalEngineLifecycleState
+import labs.sypher.app.domain.model.LocalEngineStatus
 import labs.sypher.app.domain.model.LocalInstalledModel
+import labs.sypher.app.domain.model.LocalModelContainerMetadata
 import labs.sypher.app.domain.model.LocalModelSourceType
 import labs.sypher.app.domain.model.LocalModelTrustState
 import labs.sypher.app.domain.model.LocalPromptFormat
@@ -133,16 +136,38 @@ class LocalInferenceGatewayAndRepositoryTest {
         ),
         private val streamedDeltas: List<String> = listOf("Hello ", "world ", "from ", "local"),
         private val completedText: String = "Hello world from local 🚀",
+        private val nativeReady: Boolean = true,
+        private val containerInspectOverride: ((File) -> Result<LocalModelContainerMetadata>)? = null,
     ) : LocalInferenceEngine {
         var lastRequest: LocalInferenceRunRequest? = null
         override var loadedModelId: String? = null
+        private val _status = kotlinx.coroutines.flow.MutableStateFlow(LocalEngineStatus())
+        override val engineStatus: kotlinx.coroutines.flow.StateFlow<LocalEngineStatus> = _status
         override fun hardwareProfile(): DeviceHardwareProfile = hw
-        override suspend fun preloadModel(model: LocalInstalledModel, preferredBackend: LocalRuntimeBackend): Result<Unit> =
-            Result.success(Unit).also { loadedModelId = model.id }
+        override fun isNativeRuntimeReady(): Boolean = nativeReady
+        override suspend fun inspectContainer(modelFile: File): Result<LocalModelContainerMetadata> =
+            containerInspectOverride?.invoke(modelFile) ?: super.inspectContainer(modelFile)
+
+        override suspend fun preloadModel(model: LocalInstalledModel, preferredBackend: LocalRuntimeBackend): Result<Unit> {
+            loadedModelId = model.id
+            _status.value = LocalEngineStatus(
+                lifecycleState = LocalEngineLifecycleState.READY,
+                modelId = model.id,
+                modelDisplayName = model.displayName,
+                activeBackend = if (preferredBackend == LocalRuntimeBackend.AUTO) LocalRuntimeBackend.CPU else preferredBackend,
+            )
+            return Result.success(Unit)
+        }
 
         override fun streamChat(request: LocalInferenceRunRequest): Flow<LocalInferenceEngineEvent> = flow {
             lastRequest = request
             loadedModelId = request.model.id
+            _status.value = LocalEngineStatus(
+                lifecycleState = LocalEngineLifecycleState.READY,
+                modelId = request.model.id,
+                modelDisplayName = request.model.displayName,
+                activeBackend = if (request.preferredBackend == LocalRuntimeBackend.AUTO) LocalRuntimeBackend.CPU else request.preferredBackend,
+            )
             emit(LocalInferenceEngineEvent.Started)
             streamedDeltas.forEach { emit(LocalInferenceEngineEvent.TokenDelta(it)) }
             emit(LocalInferenceEngineEvent.Completed(fullText = completedText, inputTokens = 28, outputTokens = 6))
@@ -150,6 +175,7 @@ class LocalInferenceGatewayAndRepositoryTest {
 
         override suspend fun unloadModel() {
             loadedModelId = null
+            _status.value = LocalEngineStatus()
         }
     }
 
@@ -169,8 +195,8 @@ class LocalInferenceGatewayAndRepositoryTest {
 
     private fun writeValidLiteRtLm(file: File, size: Int = 4096): Pair<Long, String> {
         val bytes = ByteArray(size) { ((it * 5 + 3) % 251).toByte() }.also {
-            val magic = "LITERTLM".toByteArray(Charsets.US_ASCII)
-            System.arraycopy(magic, 0, it, 0, magic.size)
+            val prefix = LocalModelIntegrity.buildValidHeaderPrefix(fileSize = size.toLong())
+            System.arraycopy(prefix, 0, it, 0, minOf(prefix.size, it.size))
         }
         file.writeBytes(bytes)
         val sha = MessageDigest.getInstance("SHA-256").digest(bytes)
@@ -548,12 +574,16 @@ class LocalInferenceGatewayAndRepositoryTest {
         assertTrue(repo.installedModels.first().isEmpty())
 
         // Verify cancelDownloadAndAwait joins active job before deleting .part file
+        val slowBytes = ByteArray(4 * 1024 * 1024) { 1 }.also { buf ->
+            val prefix = LocalModelIntegrity.buildValidHeaderPrefix(fileSize = buf.size.toLong())
+            System.arraycopy(prefix, 0, buf, 0, prefix.size)
+        }
         val slowServer = MockWebServer().apply {
             start()
             enqueue(
                 MockResponse()
                     .setResponseCode(200)
-                    .setBody(Buffer().write(ByteArray(4 * 1024 * 1024) { 1 }))
+                    .setBody(Buffer().write(slowBytes))
                     .throttleBody(16 * 1024, 50, TimeUnit.MILLISECONDS),
             )
         }
@@ -693,5 +723,255 @@ class LocalInferenceGatewayAndRepositoryTest {
         } finally {
             dsScope.cancel()
         }
+    }
+
+    @Test
+    fun `Phase 14 repository cleans stale staging artifacts detects corrupted models rejects incompatible imports and guards rapid restart`() = runBlocking {
+        val modelsDir = File(tempFolder.root, "repo_hygiene_models").apply { mkdirs() }
+        // Create stale orphan .part/.bak files + one valid catalog resumable .part
+        val orphanImportPart = File(modelsDir, "custom-abandoned.litertlm.part").apply { writeBytes(ByteArray(128) { 1 }) }
+        val staleBak = File(modelsDir, "${CuratedLocalModels.QWEN3_0_6B_INT4.filename}.bak").apply { writeBytes(ByteArray(128) { 2 }) }
+        val invalidCatalogPart = File(modelsDir, "${CuratedLocalModels.QWEN3_0_6B_INT8.filename}.part").apply {
+            writeText("<html>invalid</html>")
+        }
+        val validCatalogPart = File(modelsDir, "${CuratedLocalModels.QWEN3_0_6B_INT4.filename}.part").apply {
+            val bytes = ByteArray(1024) { 7 }
+            val prefix = LocalModelIntegrity.buildValidHeaderPrefix(fileSize = CuratedLocalModels.QWEN3_0_6B_INT4.sizeBytes)
+            System.arraycopy(prefix, 0, bytes, 0, prefix.size)
+            writeBytes(bytes)
+        }
+
+        val store = InMemoryLocalModelStore()
+        // Pre-seed a broken persisted model record whose file disappeared
+        store.upsertInstalledModel(
+            LocalInstalledModel(
+                id = "missing-broken-id",
+                displayName = "Broken Persisted Model",
+                filename = "gone.litertlm",
+                filePath = File(modelsDir, "gone.litertlm").absolutePath,
+                sizeBytes = 4096L,
+                sha256 = "a".repeat(64),
+                contextLengthTokens = 4096,
+                estimatedRamMb = 2000,
+                supportsGpu = false,
+                promptFormat = LocalPromptFormat.CHAT_ML,
+                sourceType = LocalModelSourceType.CUSTOM_IMPORT,
+                installedAtEpochMs = 1L,
+            ),
+        )
+
+        val repo = DefaultLocalModelRepository(
+            context = appContext,
+            store = store,
+            downloader = LocalModelDownloader(),
+            inferenceEngine = FakeLocalInferenceEngine(),
+            modelsDir = modelsDir,
+            repositoryScope = repoScope,
+        )
+
+        // Wait briefly for init cleanup coroutine
+        delay(200)
+        assertFalse("Orphaned custom-*.part must be deleted on startup", orphanImportPart.exists())
+        assertFalse("Stale *.bak staging file must be deleted on startup", staleBak.exists())
+        assertFalse("Corrupted catalog .part must be deleted on startup", invalidCatalogPart.exists())
+        assertTrue("Valid catalog .part must be preserved as resumable", validCatalogPart.exists())
+        val restored = repo.transferStates.value[CuratedLocalModels.QWEN3_0_6B_INT4.id]
+        assertEquals(LocalDownloadStatus.CANCELLED, restored?.status)
+        assertTrue(restored?.canResume == true)
+
+        // Verify corrupted record is surfaced & deletable even without backing file
+        assertEquals(1, repo.corruptedModels.first().size)
+        repo.deleteInstalledModel("missing-broken-id")
+        assertTrue(repo.corruptedModels.first().isEmpty())
+
+        // Verify container metadata inspection blocks embedding models and newer minRuntimeVersion
+        val validFile = File(tempFolder.root, "embedding_model.litertlm")
+        writeValidLiteRtLm(validFile)
+        val embeddingEngine = FakeLocalInferenceEngine(
+            containerInspectOverride = {
+                Result.success(
+                    LocalModelContainerMetadata(
+                        modelTypeLabel = "Embedding",
+                        isSupportedLlm = false,
+                        maxContextTokens = 512,
+                        minRuntimeVersion = "0.18.0",
+                    ),
+                )
+            },
+        )
+        val embeddingRepo = DefaultLocalModelRepository(
+            context = appContext,
+            store = InMemoryLocalModelStore(),
+            downloader = LocalModelDownloader(),
+            inferenceEngine = embeddingEngine,
+            modelsDir = modelsDir,
+            repositoryScope = repoScope,
+        )
+        val embedImport = embeddingRepo.importLocalModelFile(Uri.fromFile(validFile))
+        assertTrue(embedImport.isFailure)
+        assertTrue(embedImport.exceptionOrNull()?.message?.contains("Embedding") == true)
+
+        val futureVersionEngine = FakeLocalInferenceEngine(
+            containerInspectOverride = {
+                Result.success(
+                    LocalModelContainerMetadata(
+                        modelTypeLabel = "Llm",
+                        isSupportedLlm = true,
+                        maxContextTokens = 4096,
+                        minRuntimeVersion = "0.99.0",
+                    ),
+                )
+            },
+        )
+        val futureRepo = DefaultLocalModelRepository(
+            context = appContext,
+            store = InMemoryLocalModelStore(),
+            downloader = LocalModelDownloader(),
+            inferenceEngine = futureVersionEngine,
+            modelsDir = modelsDir,
+            repositoryScope = repoScope,
+        )
+        val futureImport = futureRepo.importLocalModelFile(Uri.fromFile(validFile))
+        assertTrue(futureImport.isFailure)
+        assertTrue(futureImport.exceptionOrNull()?.message?.contains("0.99.0") == true)
+
+        // Rapid start -> cancel -> restart generation guard keeps restarted download intact
+        val fastBytes = ByteArray(1024 * 1024) { 3 }.also { buf ->
+            val prefix = LocalModelIntegrity.buildValidHeaderPrefix(fileSize = buf.size.toLong())
+            System.arraycopy(prefix, 0, buf, 0, prefix.size)
+        }
+        val restartSha = MessageDigest.getInstance("SHA-256").digest(fastBytes)
+            .joinToString("") { "%02x".format(Locale.ROOT, it) }
+        val restartServer = MockWebServer().apply {
+            start()
+            enqueue(
+                MockResponse()
+                    .setResponseCode(200)
+                    .setBody(Buffer().write(fastBytes))
+                    .throttleBody(32 * 1024, 50, TimeUnit.MILLISECONDS),
+            )
+            enqueue(
+                MockResponse()
+                    .setResponseCode(200)
+                    .setBody(Buffer().write(fastBytes)),
+            )
+        }
+        try {
+            val spec = CuratedLocalModels.QWEN3_0_6B_INT4.copy(
+                id = "restart-guard-test",
+                filename = "restart_guard.litertlm",
+                downloadUrl = restartServer.url("/restart.litertlm").toString(),
+                sizeBytes = fastBytes.size.toLong(),
+                sha256 = restartSha,
+            )
+            val dlStore = InMemoryLocalModelStore()
+            val dlRepo = DefaultLocalModelRepository(
+                context = appContext,
+                store = dlStore,
+                downloader = LocalModelDownloader(
+                    baseClient = OkHttpClient(),
+                    allowLoopbackHttpForTesting = true,
+                    diskSpaceProvider = { 8L * 1024L * 1024L * 1024L },
+                ),
+                inferenceEngine = FakeLocalInferenceEngine(),
+                modelsDir = modelsDir,
+                repositoryScope = repoScope,
+            )
+            dlRepo.startDownload(spec)
+            delay(60)
+            dlRepo.cancelDownloadAndAwait(spec.id, discardPartial = true)
+            dlRepo.startDownload(spec)
+            val done = kotlinx.coroutines.withTimeout(10_000) {
+                dlRepo.installedModels.first { list -> list.any { it.id == spec.id } }
+            }
+            assertEquals(1, done.size)
+            assertEquals(LocalDownloadStatus.COMPLETED, dlRepo.transferStates.value[spec.id]?.status)
+        } finally {
+            restartServer.shutdown()
+        }
+    }
+
+    @Test
+    fun `Phase 14 local gateway checks native readiness unknown RAM telemetry blank streaming output and path safety`() = runBlocking {
+        val modelFile = File(tempFolder.root, "native_gate.litertlm")
+        val (size, sha) = writeValidLiteRtLm(modelFile)
+        val installed = LocalInstalledModel(
+            id = "native-gate-model",
+            displayName = "Native Gate Model",
+            filename = modelFile.name,
+            filePath = modelFile.absolutePath,
+            sizeBytes = size,
+            sha256 = sha,
+            contextLengthTokens = 4096,
+            estimatedRamMb = 2123,
+            supportsGpu = true,
+            promptFormat = LocalPromptFormat.CHAT_ML,
+            sourceType = LocalModelSourceType.CUSTOM_IMPORT,
+            installedAtEpochMs = 1L,
+        )
+        val profile = ProviderConnectionProfile(
+            id = "local-gate",
+            displayName = "On-Device Local",
+            kind = ProviderKind.LOCAL_INFERENCE,
+            baseUrl = "local://on-device",
+            authScheme = AuthScheme.NONE_LOCAL,
+            credentialState = labs.sypher.app.domain.model.CredentialStorageState.NOT_REQUIRED,
+            status = labs.sypher.app.domain.model.ConnectionStatus.VERIFIED,
+            notes = "",
+            createdAtEpochMs = 1L,
+            billingMode = BillingMode.FREE_ONLY,
+            discoveredModels = listOf(
+                ModelDescriptor(
+                    id = installed.id,
+                    displayName = installed.displayName,
+                    sourceConnectionId = "local-gate",
+                    category = DiscoveryCategory.ON_DEVICE,
+                    billingTier = BillingTier.FREE,
+                    billingConfidence = BillingConfidence.OPERATOR_ASSERTED_FREE,
+                    localTrustState = LocalModelTrustState.UNVERIFIED_CUSTOM_IMPORT,
+                ),
+            ),
+        )
+
+        // Native runtime unavailable must fail probeConnection
+        val notReadyRepo = InMemoryLocalModelRepository(initialModels = listOf(installed))
+        val notReadyEngine = FakeLocalInferenceEngine(nativeReady = false)
+        val notReadyProbe = LocalInferenceGateway(localDescriptor, notReadyRepo, notReadyEngine).probeConnection(profile)
+        assertTrue(notReadyProbe is GatewayProbeResult.Failed)
+        assertTrue((notReadyProbe as GatewayProbeResult.Failed).failure is GatewayFailure.UnsupportedProvider)
+
+        // Unknown RAM telemetry must fail hardware eligibility cleanly
+        val unknownRamEngine = FakeLocalInferenceEngine(
+            hw = DeviceHardwareProfile(
+                supportedAbis = listOf("arm64-v8a"),
+                isAbiSupported = true,
+                totalRamMb = 0L,
+                availableRamMb = 0L,
+                memoryTelemetryKnown = false,
+            ),
+        )
+        val unknownRamProbe = LocalInferenceGateway(localDescriptor, notReadyRepo, unknownRamEngine).probeConnection(profile)
+        assertTrue(unknownRamProbe is GatewayProbeResult.Failed)
+
+        // Blank streaming response must fail closed in streamCompletion with MalformedResponse
+        val blankStreamEngine = FakeLocalInferenceEngine(
+            streamedDeltas = listOf("   ", "\n"),
+            completedText = "   ",
+        )
+        val blankEvents = LocalInferenceGateway(localDescriptor, notReadyRepo, blankStreamEngine)
+            .streamCompletion(
+                profile,
+                GatewayChatRequest("r-blank", installed.id, listOf(GatewayChatMessage(GatewayMessageRole.USER, "hi"))),
+            )
+            .toList()
+        assertTrue("Expected Failed event on blank stream, got $blankEvents", blankEvents.last() is GatewayStreamEvent.Failed)
+        assertTrue((blankEvents.last() as GatewayStreamEvent.Failed).failure is GatewayFailure.MalformedResponse)
+
+        // Path confinement helper blocks directory traversal
+        val managedDir = File(tempFolder.root, "safe_models").apply { mkdirs() }
+        val outsideFile = File(tempFolder.root, "outside.litertlm").apply { writeBytes(ByteArray(32)) }
+        val insideFile = File(managedDir, "inside.litertlm").apply { writeBytes(ByteArray(32)) }
+        assertFalse(LocalModelIntegrity.isSafeManagedFilePath(managedDir, outsideFile))
+        assertTrue(LocalModelIntegrity.isSafeManagedFilePath(managedDir, insideFile))
     }
 }

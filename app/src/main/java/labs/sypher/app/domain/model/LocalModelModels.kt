@@ -134,7 +134,68 @@ data class CuratedLocalModelSpec(
     val supportsGpu: Boolean,
     val promptFormat: LocalPromptFormat,
     val summary: String,
+    val upstreamRepo: String = "",
+    val baseModelRepo: String = "",
+    val pinnedRevision: String = "",
+    val minRuntimeVersion: String = "0.18.0",
+    val licenseNotice: String = "",
 )
+
+data class CorruptedLocalModel(
+    val model: LocalInstalledModel,
+    val reason: String,
+)
+
+data class LocalModelContainerMetadata(
+    val isLlm: Boolean,
+    val isEmbedding: Boolean = false,
+    val maxContextTokens: Int? = null,
+    val minRuntimeVersion: String? = null,
+    val supportedBackends: Set<LocalRuntimeBackend> = emptySet(),
+    val supportsThinking: Boolean = false,
+    val supportsFunctionCalling: Boolean = false,
+)
+
+enum class LocalEngineLifecycleState(val label: String) {
+    UNLOADED("Downloaded · Idle"),
+    INITIALIZING("Initializing Engine"),
+    READY("Engine Loaded"),
+    FAILED("Initialization Failed"),
+}
+
+data class LocalEngineStatus(
+    val lifecycleState: LocalEngineLifecycleState = LocalEngineLifecycleState.UNLOADED,
+    val modelId: String? = null,
+    val activeBackend: LocalRuntimeBackend? = null,
+    val fallbackNotice: String? = null,
+    val errorMessage: String? = null,
+)
+
+sealed interface LocalModelAvailability {
+    data class Ready(
+        val model: LocalInstalledModel,
+        val isEngineLoaded: Boolean,
+        val isInitializing: Boolean = false,
+        val activeBackend: LocalRuntimeBackend? = null,
+        val fallbackNotice: String? = null,
+    ) : LocalModelAvailability
+
+    data class InitializationFailed(
+        val model: LocalInstalledModel,
+        val errorMessage: String,
+    ) : LocalModelAvailability
+
+    data class Downloading(
+        val transfer: LocalModelTransferState,
+    ) : LocalModelAvailability
+
+    data class DeviceUnavailable(
+        val reason: String,
+        val hardwareProfile: DeviceHardwareProfile,
+    ) : LocalModelAvailability
+
+    data object NotInstalled : LocalModelAvailability
+}
 
 data class LocalInstalledModel(
     val id: String,
@@ -196,7 +257,36 @@ data class DeviceHardwareProfile(
     val availableRamMb: Long = 0L,
     val availableDiskBytes: Long = 0L,
     val isLowRamDevice: Boolean = false,
+    val supportsGpu: Boolean = true,
+    val isLowMemory: Boolean = false,
+    val memoryTelemetryKnown: Boolean = true,
+    val diskTelemetryKnown: Boolean = true,
+    val nativeRuntimeAvailable: Boolean = true,
+    val isEmulator: Boolean = false,
 ) {
+    val isHardwareCapable: Boolean
+        get() = nativeRuntimeAvailable &&
+            isAbiSupported &&
+            !isLowRamDevice &&
+            memoryTelemetryKnown &&
+            totalRamMb >= MIN_LOCAL_DEVICE_RAM_MB
+
+    fun hardwareBlockerSummary(): String? = when {
+        !nativeRuntimeAvailable ->
+            "On-device LiteRT-LM native runtime library is unavailable on this device or build."
+        !isAbiSupported ->
+            "LiteRT-LM requires a 64-bit CPU ABI (arm64-v8a or x86_64; detected: ${
+                supportedAbis.joinToString().ifEmpty { "unknown" }
+            })."
+        isLowRamDevice ->
+            "Android reported a low-memory (Android Go / memory-pressured) device profile; on-device inference is disabled."
+        !memoryTelemetryKnown ->
+            "Unable to verify physical device RAM via Android ActivityManager; on-device inference is blocked for safety."
+        totalRamMb < MIN_LOCAL_DEVICE_RAM_MB ->
+            "On-device LiteRT-LM models require at least 4 GB-class device RAM ($MIN_LOCAL_DEVICE_RAM_MB MB minimum; detected $totalRamMb MB)."
+        else -> null
+    }
+
     fun evaluateDownloadEligibility(
         modelDisplayName: String,
         estimatedRamMb: Int,
@@ -204,6 +294,9 @@ data class DeviceHardwareProfile(
         requiredStorageBytes: Long,
     ): ModelHardwareEligibility {
         val reasons = mutableListOf<String>()
+        if (!nativeRuntimeAvailable) {
+            reasons += "LiteRT-LM native runtime is unavailable on this build or device."
+        }
         if (!isAbiSupported) {
             reasons += "LiteRT-LM requires a 64-bit CPU ABI (arm64-v8a or x86_64; detected: ${
                 supportedAbis.joinToString().ifEmpty { "unknown" }
@@ -212,18 +305,41 @@ data class DeviceHardwareProfile(
         if (isLowRamDevice) {
             reasons += "Android reported a low-memory (Android Go / memory-pressured) device profile; $modelDisplayName is blocked to prevent out-of-memory termination."
         }
-        val requiredTotalMb = maxOf(recommendedMinDeviceRamMb, estimatedRamMb).toLong()
-        if (totalRamMb in 1L until requiredTotalMb) {
+        val requiredTotalMb = maxOf(recommendedMinDeviceRamMb, estimatedRamMb, MIN_LOCAL_DEVICE_RAM_MB.toInt()).toLong()
+        if (!memoryTelemetryKnown) {
+            reasons += "Device RAM capacity could not be verified for $modelDisplayName."
+        } else if (totalRamMb < requiredTotalMb) {
             reasons += "$modelDisplayName requires at least $requiredTotalMb MB device RAM (~$estimatedRamMb MB runtime footprint), exceeding this device's $totalRamMb MB RAM."
         }
-        if (requiredStorageBytes > 0L && availableDiskBytes > 0L && availableDiskBytes < requiredStorageBytes) {
-            reasons += "Need at least ${CuratedLocalModels.formatByteCount(requiredStorageBytes)} free storage (${
-                CuratedLocalModels.formatByteCount(availableDiskBytes)
-            } available)."
+        if (requiredStorageBytes > 0L) {
+            if (!diskTelemetryKnown || availableDiskBytes < 0L) {
+                reasons += "Available internal storage could not be verified for $modelDisplayName."
+            } else if (availableDiskBytes < requiredStorageBytes) {
+                reasons += "Need at least ${CuratedLocalModels.formatByteCount(requiredStorageBytes)} free storage (${
+                    CuratedLocalModels.formatByteCount(availableDiskBytes)
+                } available)."
+            }
         }
         return ModelHardwareEligibility(
             isEligible = reasons.isEmpty(),
             blockingReasons = reasons,
+        )
+    }
+
+    fun evaluateImportEligibility(
+        modelDisplayName: String,
+        reportedSizeBytes: Long,
+        recommendedMinDeviceRamMb: Int = LocalInstalledModel.DEFAULT_MIN_DEVICE_RAM_MB,
+    ): ModelHardwareEligibility {
+        val minRequiredStorageBytes = maxOf(
+            MINIMUM_IMPORT_SAFETY_DISK_BYTES,
+            reportedSizeBytes.coerceAtLeast(0L) + IMPORT_SAFETY_HEADROOM_BYTES,
+        )
+        return evaluateDownloadEligibility(
+            modelDisplayName = modelDisplayName,
+            estimatedRamMb = recommendedMinDeviceRamMb,
+            recommendedMinDeviceRamMb = recommendedMinDeviceRamMb,
+            requiredStorageBytes = minRequiredStorageBytes,
         )
     }
 
@@ -232,6 +348,7 @@ data class DeviceHardwareProfile(
         estimatedRamMb: Int,
         recommendedMinDeviceRamMb: Int,
         minAvailableRamMb: Int,
+        requestedBackend: LocalRuntimeBackend = LocalRuntimeBackend.AUTO,
     ): ModelHardwareEligibility {
         val base = evaluateDownloadEligibility(
             modelDisplayName = modelDisplayName,
@@ -240,8 +357,15 @@ data class DeviceHardwareProfile(
             requiredStorageBytes = 0L,
         )
         val reasons = base.blockingReasons.toMutableList()
-        if (minAvailableRamMb > 0 && availableRamMb in 1L until minAvailableRamMb.toLong()) {
-            reasons += "Only $availableRamMb MB RAM is currently available ($minAvailableRamMb MB minimum free headroom required for $modelDisplayName). Close background apps and retry."
+        if (isLowMemory) {
+            reasons += "Device is currently under OS low-memory pressure (`lowMemory`). Close background apps before loading $modelDisplayName."
+        }
+        val effectiveMinAvailMb = maxOf(
+            minAvailableRamMb,
+            ((estimatedRamMb * 0.50).toInt()).coerceAtLeast(MIN_RUNTIME_AVAILABLE_RAM_MB),
+        )
+        if (memoryTelemetryKnown && availableRamMb < effectiveMinAvailMb.toLong()) {
+            reasons += "Only $availableRamMb MB RAM is currently available ($effectiveMinAvailMb MB minimum free headroom required for $modelDisplayName on ${requestedBackend.name}). Close background apps and retry."
         }
         return ModelHardwareEligibility(
             isEligible = reasons.isEmpty(),
@@ -251,6 +375,10 @@ data class DeviceHardwareProfile(
 
     companion object {
         val LITERTLM_SUPPORTED_ABIS: Set<String> = setOf("arm64-v8a", "x86_64")
+        const val MIN_LOCAL_DEVICE_RAM_MB = 3584L
+        const val MIN_RUNTIME_AVAILABLE_RAM_MB = 512
+        const val IMPORT_SAFETY_HEADROOM_BYTES = 64L * 1024L * 1024L
+        const val MINIMUM_IMPORT_SAFETY_DISK_BYTES = 256L * 1024L * 1024L
     }
 }
 
@@ -279,7 +407,12 @@ object CuratedLocalModels {
         minAvailableRamMb = 1200,
         supportsGpu = true,
         promptFormat = LocalPromptFormat.CHAT_ML,
-        summary = "Recommended 0.6B LiteRT-LM model (~328 MiB). Requires 64-bit ABI and 4 GB+ RAM devices (~2.1 GiB peak CPU memory).",
+        summary = "Recommended 0.6B LiteRT-LM model (~328 MiB). Requires 64-bit ABI, LiteRT-LM >= 0.19.0 (GPU), and 4 GB+ RAM (~2.1 GiB peak CPU memory).",
+        upstreamRepo = "litert-community/Qwen3-0.6B",
+        baseModelRepo = "Qwen/Qwen3-0.6B",
+        pinnedRevision = QWEN3_0_6B_COMMIT,
+        minRuntimeVersion = "0.19.0",
+        licenseNotice = "Upstream Qwen/Qwen3-0.6B and Google LiteRT community .litertlm conversion are licensed under Apache-2.0 (ungated).",
     )
 
     val QWEN3_0_6B_INT8 = CuratedLocalModelSpec(
@@ -300,6 +433,11 @@ object CuratedLocalModels {
         supportsGpu = true,
         promptFormat = LocalPromptFormat.CHAT_ML,
         summary = "Higher-precision INT8 0.6B LiteRT-LM model (~585 MiB) for 4–6+ GB RAM 64-bit devices (~2.7 GiB peak CPU memory).",
+        upstreamRepo = "litert-community/Qwen3-0.6B",
+        baseModelRepo = "Qwen/Qwen3-0.6B",
+        pinnedRevision = QWEN3_0_6B_COMMIT,
+        minRuntimeVersion = "0.18.0",
+        licenseNotice = "Upstream Qwen/Qwen3-0.6B and Google LiteRT community .litertlm conversion are licensed under Apache-2.0 (ungated).",
     )
 
     val QWEN2_5_1_5B = CuratedLocalModelSpec(
@@ -319,7 +457,12 @@ object CuratedLocalModels {
         minAvailableRamMb = 1500,
         supportsGpu = true,
         promptFormat = LocalPromptFormat.CHAT_ML,
-        summary = "High-capability 1.5B offline LiteRT-LM bundle (~1.49 GiB) with 4k context for 4–6+ GB RAM 64-bit devices.",
+        summary = "High-capability 1.5B offline LiteRT-LM bundle (~1.49 GiB) with 4k context for 4–6+ GB RAM 64-bit devices (~2.2 GiB CPU / ~3.4 GiB GPU peak memory).",
+        upstreamRepo = "litert-community/Qwen2.5-1.5B-Instruct",
+        baseModelRepo = "Qwen/Qwen2.5-1.5B-Instruct",
+        pinnedRevision = QWEN2_5_1_5B_COMMIT,
+        minRuntimeVersion = "0.18.0",
+        licenseNotice = "Upstream Qwen/Qwen2.5-1.5B-Instruct and Google LiteRT community .litertlm conversion are licensed under Apache-2.0 (ungated).",
     )
 
     val ALL: List<CuratedLocalModelSpec> = listOf(
@@ -330,6 +473,88 @@ object CuratedLocalModels {
 
     fun findById(id: String?): CuratedLocalModelSpec? =
         ALL.firstOrNull { it.id == id?.trim() }
+
+    fun findBySha256(sha256: String?): CuratedLocalModelSpec? {
+        val clean = sha256?.trim()?.lowercase(Locale.ROOT) ?: return null
+        return ALL.firstOrNull { it.sha256.equals(clean, ignoreCase = true) }
+    }
+
+    fun resolveAvailability(
+        hardware: DeviceHardwareProfile,
+        installedModels: List<LocalInstalledModel>,
+        selectedModelId: String?,
+        preferredBackend: LocalRuntimeBackend,
+        transferStates: Map<String, LocalModelTransferState>,
+        engineStatus: LocalEngineStatus,
+        corruptedModels: List<CorruptedLocalModel> = emptyList(),
+    ): LocalModelAvailability {
+        val activeTransfer = transferStates.values.firstOrNull {
+            it.status == LocalDownloadStatus.DOWNLOADING || it.status == LocalDownloadStatus.VERIFYING
+        }
+        val selectedModel = selectedModelId?.let { id -> installedModels.firstOrNull { it.id == id } }
+            ?: installedModels.firstOrNull()
+
+        hardware.hardwareBlockerSummary()?.let { blocker ->
+            return LocalModelAvailability.DeviceUnavailable(
+                reason = blocker,
+                hardwareProfile = hardware,
+            )
+        }
+
+        if (activeTransfer != null && selectedModel == null) {
+            return LocalModelAvailability.Downloading(activeTransfer)
+        }
+
+        if (selectedModel != null) {
+            val runtimeCheck = hardware.evaluateRuntimeEligibility(
+                modelDisplayName = selectedModel.displayName,
+                estimatedRamMb = selectedModel.estimatedRamMb,
+                recommendedMinDeviceRamMb = selectedModel.recommendedMinDeviceRamMb,
+                minAvailableRamMb = selectedModel.minAvailableRamMb,
+                requestedBackend = preferredBackend,
+            )
+            if (!runtimeCheck.isEligible) {
+                return LocalModelAvailability.DeviceUnavailable(
+                    reason = runtimeCheck.primaryReason
+                        ?: "Device memory cannot safely run ${selectedModel.displayName}.",
+                    hardwareProfile = hardware,
+                )
+            }
+            if (engineStatus.lifecycleState == LocalEngineLifecycleState.FAILED &&
+                (engineStatus.modelId == null || engineStatus.modelId == selectedModel.id)
+            ) {
+                return LocalModelAvailability.InitializationFailed(
+                    model = selectedModel,
+                    errorMessage = engineStatus.errorMessage
+                        ?: "LiteRT-LM failed to initialize ${selectedModel.displayName}.",
+                )
+            }
+            val isInitializing = engineStatus.lifecycleState == LocalEngineLifecycleState.INITIALIZING &&
+                engineStatus.modelId == selectedModel.id
+            val isLoaded = engineStatus.lifecycleState == LocalEngineLifecycleState.READY &&
+                engineStatus.modelId == selectedModel.id
+            return LocalModelAvailability.Ready(
+                model = selectedModel,
+                isEngineLoaded = isLoaded,
+                isInitializing = isInitializing,
+                activeBackend = if (isLoaded) engineStatus.activeBackend else null,
+                fallbackNotice = if (isLoaded) engineStatus.fallbackNotice else null,
+            )
+        }
+
+        if (activeTransfer != null) {
+            return LocalModelAvailability.Downloading(activeTransfer)
+        }
+
+        corruptedModels.firstOrNull()?.let { broken ->
+            return LocalModelAvailability.InitializationFailed(
+                model = broken.model,
+                errorMessage = broken.reason,
+            )
+        }
+
+        return LocalModelAvailability.NotInstalled
+    }
 
     fun formatByteCount(bytes: Long): String {
         if (bytes <= 0L) return "0 B"

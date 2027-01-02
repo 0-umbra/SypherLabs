@@ -78,6 +78,7 @@ import labs.sypher.app.domain.model.BillingConfidence
 import labs.sypher.app.domain.model.BillingMode
 import labs.sypher.app.domain.model.BillingTier
 import labs.sypher.app.domain.model.ConnectionStatus
+import labs.sypher.app.domain.model.CorruptedLocalModel
 import labs.sypher.app.domain.model.CredentialStorageState
 import labs.sypher.app.domain.model.CuratedLocalModelSpec
 import labs.sypher.app.domain.model.CuratedLocalModels
@@ -85,6 +86,8 @@ import labs.sypher.app.domain.model.DeviceHardwareProfile
 import labs.sypher.app.domain.model.FreeProviderPreset
 import labs.sypher.app.domain.model.GatewayProbeResult
 import labs.sypher.app.domain.model.LocalDownloadStatus
+import labs.sypher.app.domain.model.LocalEngineLifecycleState
+import labs.sypher.app.domain.model.LocalEngineStatus
 import labs.sypher.app.domain.model.LocalInstalledModel
 import labs.sypher.app.domain.model.LocalModelSourceType
 import labs.sypher.app.domain.model.LocalModelTransferState
@@ -134,6 +137,8 @@ fun ConnectionsScreen(
     onDeleteLocalModel: (String) -> Unit = {},
     onSelectLocalRuntimeBackend: (LocalRuntimeBackend) -> Unit = {},
     onUseLocalModelInChat: (String) -> Unit = {},
+    onWarmupLocalModel: (String?) -> Unit = {},
+    onUnloadLocalModel: () -> Unit = {},
 ) {
     val tokens = LocalSypherTokens.current
     val spacing = LocalSypherSpacing.current
@@ -384,6 +389,8 @@ fun ConnectionsScreen(
                 onDeleteModel = onDeleteLocalModel,
                 onSelectBackend = onSelectLocalRuntimeBackend,
                 onUseInChat = onUseLocalModelInChat,
+                onWarmupModel = onWarmupLocalModel,
+                onUnloadModel = onUnloadLocalModel,
             )
         }
 
@@ -728,6 +735,8 @@ private fun LazyListScope.onDeviceModelsItems(
     onDeleteModel: (String) -> Unit,
     onSelectBackend: (LocalRuntimeBackend) -> Unit,
     onUseInChat: (String) -> Unit,
+    onWarmupModel: (String?) -> Unit = {},
+    onUnloadModel: () -> Unit = {},
 ) {
     val hw = state.hardwareProfile
     val installedById = state.installedModels.associateBy { it.id }
@@ -755,7 +764,8 @@ private fun LazyListScope.onDeviceModelsItems(
 
     item(key = "local-runtime-hardware") {
         val tokens = LocalSypherTokens.current
-        val runtimeSupported = hw.isAbiSupported && !hw.isLowRamDevice
+        val runtimeSupported = hw.isHardwareCapable
+        val hwBlocker = hw.hardwareBlockerSummary()
         SypherCard {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -780,8 +790,18 @@ private fun LazyListScope.onDeviceModelsItems(
                     )
                 }
                 StatusPill(
-                    text = if (runtimeSupported) "Offline Ready" else "Unsupported Device",
-                    leadingDot = false,
+                    text = when {
+                        !runtimeSupported -> "Unsupported Device"
+                        state.engineStatus.lifecycleState == LocalEngineLifecycleState.READY ->
+                            "Loaded (${state.engineStatus.activeBackend?.name ?: "CPU"})"
+                        state.engineStatus.lifecycleState == LocalEngineLifecycleState.INITIALIZING ->
+                            "Initializing"
+                        state.engineStatus.lifecycleState == LocalEngineLifecycleState.FAILED ->
+                            "Init Failed"
+                        else -> "Offline Ready"
+                    },
+                    inverted = state.engineStatus.lifecycleState == LocalEngineLifecycleState.READY,
+                    leadingDot = state.engineStatus.lifecycleState == LocalEngineLifecycleState.READY,
                 )
             }
 
@@ -789,16 +809,20 @@ private fun LazyListScope.onDeviceModelsItems(
             val hwSummary = buildString {
                 append("ABI: ")
                 append(hw.supportedAbis.firstOrNull() ?: "unknown")
-                if (hw.totalRamMb > 0L) {
+                if (hw.memoryTelemetryKnown && hw.totalRamMb > 0L) {
                     append(" · ")
                     append(hw.totalRamMb)
-                    append(" MB RAM")
+                    append(" MB RAM (")
+                    append(hw.availableRamMb)
+                    append(" MB free)")
                 }
-                if (hw.availableDiskBytes > 0L) {
+                if (hw.diskTelemetryKnown && hw.availableDiskBytes >= 0L) {
                     append(" · ")
                     append(CuratedLocalModels.formatByteCount(hw.availableDiskBytes))
                     append(" free")
                 }
+                append(" · ")
+                append(if (hw.supportsGpu) "OpenCL GPU" else "CPU only")
             }
             Text(
                 text = hwSummary,
@@ -806,20 +830,43 @@ private fun LazyListScope.onDeviceModelsItems(
                 color = tokens.secondaryText,
             )
 
-            if (!hw.isAbiSupported) {
+            if (hwBlocker != null) {
                 Spacer(modifier = Modifier.height(6.dp))
                 Text(
-                    text = "LiteRT-LM requires a 64-bit CPU ABI (arm64-v8a or x86_64).",
+                    text = hwBlocker,
                     style = MaterialTheme.typography.bodySmall,
                     color = tokens.primaryText,
                 )
-            } else if (hw.isLowRamDevice) {
+            } else if (hw.isLowMemory) {
                 Spacer(modifier = Modifier.height(6.dp))
                 Text(
-                    text = "Android reported a low-memory device profile; on-device inference is blocked to prevent out-of-memory termination.",
+                    text = "OS reported low memory right now (`lowMemory`); close background apps before loading large models.",
                     style = MaterialTheme.typography.bodySmall,
                     color = tokens.primaryText,
                 )
+            }
+
+            val engineStatus = state.engineStatus
+            if (engineStatus.lifecycleState == LocalEngineLifecycleState.FAILED &&
+                !engineStatus.errorMessage.isNullOrBlank()
+            ) {
+                Spacer(modifier = Modifier.height(8.dp))
+                SypherInsetPanel {
+                    Text(
+                        text = engineStatus.errorMessage,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = tokens.primaryText,
+                    )
+                }
+            } else if (!engineStatus.fallbackNotice.isNullOrBlank()) {
+                Spacer(modifier = Modifier.height(8.dp))
+                SypherInsetPanel {
+                    Text(
+                        text = engineStatus.fallbackNotice,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = tokens.secondaryText,
+                    )
+                }
             }
 
             Spacer(modifier = Modifier.height(8.dp))
@@ -828,6 +875,7 @@ private fun LazyListScope.onDeviceModelsItems(
                     .fillMaxWidth()
                     .horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
                 LocalRuntimeBackend.entries.forEach { backend ->
                     val selected = state.runtimeBackend == backend
@@ -845,7 +893,25 @@ private fun LazyListScope.onDeviceModelsItems(
                         ),
                     )
                 }
+                if (engineStatus.lifecycleState == LocalEngineLifecycleState.READY) {
+                    OutlinedMonoButton(
+                        text = "Unload Engine",
+                        onClick = onUnloadModel,
+                    )
+                }
             }
+        }
+    }
+
+    if (state.corruptedModels.isNotEmpty()) {
+        items(
+            items = state.corruptedModels,
+            key = { "local-corrupt-${it.model.id}" },
+        ) { broken ->
+            CorruptedLocalModelCard(
+                corrupted = broken,
+                onDelete = { onDeleteModel(broken.model.id) },
+            )
         }
     }
 
@@ -858,11 +924,14 @@ private fun LazyListScope.onDeviceModelsItems(
             installed = installedById[spec.id],
             transfer = state.transferStates[spec.id],
             hardware = hw,
+            preferredBackend = state.runtimeBackend,
+            engineStatus = state.engineStatus,
             onDownload = { onDownloadModel(spec) },
             onPause = { onCancelDownload(spec.id, false) },
             onDiscardPartial = { onCancelDownload(spec.id, true) },
             onDelete = { onDeleteModel(spec.id) },
             onUseInChat = { onUseInChat(spec.id) },
+            onWarmup = { onWarmupModel(spec.id) },
         )
     }
 
@@ -872,8 +941,59 @@ private fun LazyListScope.onDeviceModelsItems(
     ) { custom ->
         CustomLocalModelCard(
             model = custom,
+            hardware = hw,
+            preferredBackend = state.runtimeBackend,
+            engineStatus = state.engineStatus,
             onDelete = { onDeleteModel(custom.id) },
             onUseInChat = { onUseInChat(custom.id) },
+            onWarmup = { onWarmupModel(custom.id) },
+        )
+    }
+}
+
+@Composable
+private fun CorruptedLocalModelCard(
+    corrupted: CorruptedLocalModel,
+    onDelete: () -> Unit,
+) {
+    val tokens = LocalSypherTokens.current
+    SypherCard {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.Top,
+        ) {
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Text(
+                    text = corrupted.model.displayName,
+                    style = MaterialTheme.typography.titleMedium,
+                    color = tokens.primaryText,
+                )
+                Text(
+                    text = corrupted.model.filename,
+                    style = MonoCodeStyle,
+                    color = tokens.secondaryText,
+                )
+            }
+            StatusPill(text = "Corrupted / Missing", leadingDot = false)
+        }
+        Spacer(modifier = Modifier.height(6.dp))
+        SypherInsetPanel {
+            Text(
+                text = corrupted.reason,
+                style = MaterialTheme.typography.bodySmall,
+                color = tokens.primaryText,
+            )
+        }
+        Spacer(modifier = Modifier.height(10.dp))
+        OutlinedMonoButton(
+            text = "Remove Damaged Bundle",
+            onClick = onDelete,
+            icon = Icons.Outlined.DeleteOutline,
+            modifier = Modifier.fillMaxWidth(),
         )
     }
 }
@@ -884,11 +1004,14 @@ private fun CuratedLocalModelCard(
     installed: LocalInstalledModel?,
     transfer: LocalModelTransferState?,
     hardware: DeviceHardwareProfile,
+    preferredBackend: LocalRuntimeBackend,
+    engineStatus: LocalEngineStatus,
     onDownload: () -> Unit,
     onPause: () -> Unit,
     onDiscardPartial: () -> Unit,
     onDelete: () -> Unit,
     onUseInChat: () -> Unit,
+    onWarmup: () -> Unit,
 ) {
     val tokens = LocalSypherTokens.current
     val downloadEligibility = hardware.evaluateDownloadEligibility(
@@ -897,6 +1020,24 @@ private fun CuratedLocalModelCard(
         recommendedMinDeviceRamMb = spec.recommendedMinDeviceRamMb,
         requiredStorageBytes = spec.sizeBytes + LocalModelDownloader.DISK_SAFETY_MARGIN_BYTES,
     )
+    val runtimeEligibility = installed?.let {
+        hardware.evaluateRuntimeEligibility(
+            modelDisplayName = it.displayName,
+            estimatedRamMb = it.estimatedRamMb,
+            recommendedMinDeviceRamMb = it.recommendedMinDeviceRamMb,
+            minAvailableRamMb = it.minAvailableRamMb,
+            requestedBackend = preferredBackend,
+        )
+    }
+    val isThisLoaded = installed != null &&
+        engineStatus.lifecycleState == LocalEngineLifecycleState.READY &&
+        engineStatus.modelId == installed.id
+    val isThisInitializing = installed != null &&
+        engineStatus.lifecycleState == LocalEngineLifecycleState.INITIALIZING &&
+        engineStatus.modelId == installed.id
+    val isThisFailed = installed != null &&
+        engineStatus.lifecycleState == LocalEngineLifecycleState.FAILED &&
+        engineStatus.modelId == installed.id
 
     SypherCard {
         Row(
@@ -921,6 +1062,10 @@ private fun CuratedLocalModelCard(
             }
             StatusPill(
                 text = when {
+                    installed != null && runtimeEligibility?.isEligible == false -> "Blocked (RAM)"
+                    isThisFailed -> "Init Failed"
+                    isThisInitializing -> "Initializing"
+                    isThisLoaded -> "Loaded (${engineStatus.activeBackend?.name ?: "CPU"})"
                     installed != null -> "Ready offline"
                     transfer?.status == LocalDownloadStatus.VERIFYING -> "Verifying"
                     transfer?.status == LocalDownloadStatus.DOWNLOADING -> "Downloading"
@@ -928,8 +1073,8 @@ private fun CuratedLocalModelCard(
                     transfer?.status == LocalDownloadStatus.FAILED -> "Blocked / Retry"
                     else -> CuratedLocalModels.formatByteCount(spec.sizeBytes)
                 },
-                inverted = installed != null,
-                leadingDot = installed != null,
+                inverted = installed != null && runtimeEligibility?.isEligible != false && !isThisFailed,
+                leadingDot = installed != null && !isThisFailed,
             )
         }
 
@@ -939,6 +1084,14 @@ private fun CuratedLocalModelCard(
             style = MaterialTheme.typography.bodySmall,
             color = tokens.secondaryText,
         )
+        if (spec.upstreamRepo.isNotBlank() && spec.pinnedRevision.isNotBlank()) {
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = "Source: ${spec.upstreamRepo} @ ${spec.pinnedRevision.take(10)} (${spec.baseModelRepo.ifBlank { spec.licenseLabel }})",
+                style = MonoCodeStyle,
+                color = tokens.subtleText,
+            )
+        }
 
         Spacer(modifier = Modifier.height(8.dp))
         Row(
@@ -954,7 +1107,25 @@ private fun CuratedLocalModelCard(
             StatusPill(text = if (spec.supportsGpu) "CPU / GPU" else "CPU", leadingDot = false)
         }
 
-        if (installed == null && !downloadEligibility.isEligible) {
+        if (installed != null && runtimeEligibility != null && !runtimeEligibility.isEligible) {
+            Spacer(modifier = Modifier.height(8.dp))
+            SypherInsetPanel {
+                Text(
+                    text = runtimeEligibility.primaryReason ?: "Insufficient device memory to run ${spec.displayName}.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = tokens.primaryText,
+                )
+            }
+        } else if (isThisFailed && !engineStatus.errorMessage.isNullOrBlank()) {
+            Spacer(modifier = Modifier.height(8.dp))
+            SypherInsetPanel {
+                Text(
+                    text = engineStatus.errorMessage,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = tokens.primaryText,
+                )
+            }
+        } else if (installed == null && !downloadEligibility.isEligible) {
             Spacer(modifier = Modifier.height(8.dp))
             SypherInsetPanel {
                 Row(
@@ -1045,9 +1216,16 @@ private fun CuratedLocalModelCard(
                     PrimaryMonoButton(
                         text = "Use in Chat",
                         onClick = onUseInChat,
+                        enabled = runtimeEligibility?.isEligible != false,
                         icon = Icons.Outlined.ChatBubbleOutline,
                         modifier = Modifier.weight(1f),
                     )
+                    if (runtimeEligibility?.isEligible != false && !isThisLoaded && !isThisInitializing) {
+                        OutlinedMonoButton(
+                            text = if (isThisFailed) "Retry Init" else "Preload",
+                            onClick = onWarmup,
+                        )
+                    }
                     OutlinedMonoButton(
                         text = "Remove",
                         onClick = onDelete,
@@ -1099,10 +1277,25 @@ private fun CuratedLocalModelCard(
 @Composable
 private fun CustomLocalModelCard(
     model: LocalInstalledModel,
+    hardware: DeviceHardwareProfile,
+    preferredBackend: LocalRuntimeBackend,
+    engineStatus: LocalEngineStatus,
     onDelete: () -> Unit,
     onUseInChat: () -> Unit,
+    onWarmup: () -> Unit,
 ) {
     val tokens = LocalSypherTokens.current
+    val runtimeEligibility = hardware.evaluateRuntimeEligibility(
+        modelDisplayName = model.displayName,
+        estimatedRamMb = model.estimatedRamMb,
+        recommendedMinDeviceRamMb = model.recommendedMinDeviceRamMb,
+        minAvailableRamMb = model.minAvailableRamMb,
+        requestedBackend = preferredBackend,
+    )
+    val isThisLoaded = engineStatus.lifecycleState == LocalEngineLifecycleState.READY &&
+        engineStatus.modelId == model.id
+    val isThisFailed = engineStatus.lifecycleState == LocalEngineLifecycleState.FAILED &&
+        engineStatus.modelId == model.id
     SypherCard {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -1124,7 +1317,16 @@ private fun CustomLocalModelCard(
                     color = tokens.secondaryText,
                 )
             }
-            StatusPill(text = "Ready offline", inverted = true, leadingDot = true)
+            StatusPill(
+                text = when {
+                    !runtimeEligibility.isEligible -> "Blocked (RAM)"
+                    isThisFailed -> "Init Failed"
+                    isThisLoaded -> "Loaded (${engineStatus.activeBackend?.name ?: "CPU"})"
+                    else -> "Ready offline"
+                },
+                inverted = runtimeEligibility.isEligible && !isThisFailed,
+                leadingDot = !isThisFailed,
+            )
         }
         Spacer(modifier = Modifier.height(6.dp))
         Row(
@@ -1135,6 +1337,26 @@ private fun CustomLocalModelCard(
         ) {
             StatusPill(text = model.trustState.label, leadingDot = false)
             StatusPill(text = "SHA-256 Checked", leadingDot = false)
+            StatusPill(text = "${model.contextLengthTokens} ctx", leadingDot = false)
+        }
+        if (!runtimeEligibility.isEligible) {
+            Spacer(modifier = Modifier.height(8.dp))
+            SypherInsetPanel {
+                Text(
+                    text = runtimeEligibility.primaryReason ?: "Device memory cannot run ${model.displayName}.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = tokens.primaryText,
+                )
+            }
+        } else if (isThisFailed && !engineStatus.errorMessage.isNullOrBlank()) {
+            Spacer(modifier = Modifier.height(8.dp))
+            SypherInsetPanel {
+                Text(
+                    text = engineStatus.errorMessage,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = tokens.primaryText,
+                )
+            }
         }
         Spacer(modifier = Modifier.height(10.dp))
         Row(
@@ -1144,9 +1366,16 @@ private fun CustomLocalModelCard(
             PrimaryMonoButton(
                 text = "Use in Chat",
                 onClick = onUseInChat,
+                enabled = runtimeEligibility.isEligible,
                 icon = Icons.Outlined.ChatBubbleOutline,
                 modifier = Modifier.weight(1f),
             )
+            if (runtimeEligibility.isEligible && !isThisLoaded) {
+                OutlinedMonoButton(
+                    text = if (isThisFailed) "Retry Init" else "Preload",
+                    onClick = onWarmup,
+                )
+            }
             OutlinedMonoButton(
                 text = "Remove",
                 onClick = onDelete,

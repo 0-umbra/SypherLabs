@@ -9,6 +9,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -20,10 +22,12 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import labs.sypher.app.domain.local.LocalInferenceEngine
+import labs.sypher.app.domain.model.CorruptedLocalModel
 import labs.sypher.app.domain.model.CuratedLocalModelSpec
 import labs.sypher.app.domain.model.CuratedLocalModels
 import labs.sypher.app.domain.model.DeviceHardwareProfile
 import labs.sypher.app.domain.model.LocalDownloadStatus
+import labs.sypher.app.domain.model.LocalEngineStatus
 import labs.sypher.app.domain.model.LocalInstalledModel
 import labs.sypher.app.domain.model.LocalModelSourceType
 import labs.sypher.app.domain.model.LocalModelTransferState
@@ -32,9 +36,11 @@ import labs.sypher.app.domain.model.LocalPromptFormat
 import labs.sypher.app.domain.model.LocalRuntimeBackend
 import labs.sypher.app.domain.repository.LocalModelRepository
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.security.MessageDigest
 import java.util.Locale
+import java.util.UUID
 
 class DefaultLocalModelRepository(
     context: Context? = null,
@@ -50,24 +56,29 @@ class DefaultLocalModelRepository(
     private val repositoryScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val clock: () -> Long = { System.currentTimeMillis() },
+    private val diskSpaceProvider: (File) -> Long = LocalModelDownloader::defaultAvailableDiskBytes,
 ) : LocalModelRepository {
 
     private val appContext = context?.applicationContext
     override val curatedCatalog: List<CuratedLocalModelSpec> = CuratedLocalModels.ALL
 
     override val installedModels: Flow<List<LocalInstalledModel>> = store.installedModels
+    override val corruptedModels: Flow<List<CorruptedLocalModel>> = store.corruptedModels
     override val runtimeBackend: Flow<LocalRuntimeBackend> = store.runtimeBackend
+    override val engineStatus: StateFlow<LocalEngineStatus> = inferenceEngine.engineStatus
 
     private val transfersFlow = MutableStateFlow<Map<String, LocalModelTransferState>>(emptyMap())
     override val transferStates: StateFlow<Map<String, LocalModelTransferState>> = transfersFlow.asStateFlow()
 
     private val stateLock = Any()
     private val activeDownloadJobs = mutableMapOf<String, Job>()
+    private val downloadGenerations = mutableMapOf<String, Long>()
     private val perModelMutexes = mutableMapOf<String, Mutex>()
     private val discardPartialOnCancel = mutableSetOf<String>()
 
     init {
         modelsDir.mkdirs()
+        cleanStaleImportOrBackupFiles()
         restoreResumableTransferStates()
     }
 
@@ -77,17 +88,51 @@ class DefaultLocalModelRepository(
         perModelMutexes.getOrPut(modelId) { Mutex() }
     }
 
+    private fun cleanStaleImportOrBackupFiles() {
+        runCatching {
+            modelsDir.listFiles()?.forEach { child ->
+                val name = child.name
+                if (child.isFile && (
+                        (name.startsWith("custom-") && name.endsWith(".part")) ||
+                            name.endsWith(".bak")
+                        )
+                ) {
+                    child.delete()
+                }
+            }
+        }
+    }
+
     private fun restoreResumableTransferStates() {
         val paused = mutableMapOf<String, LocalModelTransferState>()
         CuratedLocalModels.ALL.forEach { spec ->
             val finalFile = File(modelsDir, spec.filename)
             val partFile = File(modelsDir, "${spec.filename}.part")
-            if (!finalFile.isFile && partFile.isFile && partFile.length() > 0L) {
+            if (finalFile.isFile) {
+                if (partFile.isFile) partFile.delete()
+                return@forEach
+            }
+            if (partFile.isFile) {
+                val len = partFile.length()
+                if (len <= 0L || len > spec.sizeBytes) {
+                    partFile.delete()
+                    return@forEach
+                }
+                if (len >= LocalModelIntegrity.LITERTLM_HEADER_PREAMBLE_BYTES.toLong()) {
+                    val hdr = ByteArray(64)
+                    val read = runCatching {
+                        FileInputStream(partFile).use { it.read(hdr) }
+                    }.getOrDefault(0)
+                    if (LocalModelIntegrity.verifyHeaderBytes(hdr, read) is LocalModelFormatCheck.Invalid) {
+                        partFile.delete()
+                        return@forEach
+                    }
+                }
                 paused[spec.id] = LocalModelTransferState(
                     modelId = spec.id,
                     displayName = spec.displayName,
                     status = LocalDownloadStatus.CANCELLED,
-                    bytesDownloaded = partFile.length(),
+                    bytesDownloaded = len,
                     totalBytes = spec.sizeBytes,
                     canResume = true,
                 )
@@ -129,6 +174,8 @@ class DefaultLocalModelRepository(
             val existing = activeDownloadJobs[spec.id]
             if (existing != null && existing.isActive) return
             discardPartialOnCancel.remove(spec.id)
+            val generation = (downloadGenerations[spec.id] ?: 0L) + 1L
+            downloadGenerations[spec.id] = generation
 
             val job = repositoryScope.launch {
                 runDownloadJob(spec)
@@ -154,6 +201,7 @@ class DefaultLocalModelRepository(
                 val existingCheck = LocalModelIntegrity.verifyInstalledModelOnDisk(
                     model = buildCatalogInstalledModel(spec, destination, spec.sha256, spec.sizeBytes),
                     verifySha256 = true,
+                    managedDirectory = modelsDir,
                 )
                 if (existingCheck.isSuccess) {
                     val existingRecord = buildCatalogInstalledModel(
@@ -317,34 +365,46 @@ class DefaultLocalModelRepository(
     )
 
     override fun cancelDownload(modelId: String, discardPartial: Boolean) {
-        val jobToCancel = synchronized(stateLock) {
+        val (jobToCancel, capturedGeneration) = synchronized(stateLock) {
             if (discardPartial) {
                 discardPartialOnCancel += modelId
             }
-            activeDownloadJobs[modelId]?.also { it.cancel() }
+            val job = activeDownloadJobs[modelId]?.also { it.cancel() }
+            job to (downloadGenerations[modelId] ?: 0L)
         }
         repositoryScope.launch {
-            finalizeCancelledDownload(modelId, discardPartial, jobToCancel)
+            finalizeCancelledDownload(modelId, discardPartial, jobToCancel, capturedGeneration)
         }
     }
 
     override suspend fun cancelDownloadAndAwait(modelId: String, discardPartial: Boolean) {
-        val jobToCancel = synchronized(stateLock) {
+        val (jobToCancel, capturedGeneration) = synchronized(stateLock) {
             if (discardPartial) {
                 discardPartialOnCancel += modelId
             }
-            activeDownloadJobs[modelId]?.also { it.cancel() }
+            val job = activeDownloadJobs[modelId]?.also { it.cancel() }
+            job to (downloadGenerations[modelId] ?: 0L)
         }
-        finalizeCancelledDownload(modelId, discardPartial, jobToCancel)
+        finalizeCancelledDownload(modelId, discardPartial, jobToCancel, capturedGeneration)
     }
 
     private suspend fun finalizeCancelledDownload(
         modelId: String,
         discardPartial: Boolean,
         jobToCancel: Job?,
+        capturedGeneration: Long,
     ) {
         jobToCancel?.join()
         mutexFor(modelId).withLock {
+            val supersededByNewerDownload = synchronized(stateLock) {
+                val active = activeDownloadJobs[modelId]
+                val currentGen = downloadGenerations[modelId] ?: 0L
+                (active != null && active.isActive) || currentGen != capturedGeneration
+            }
+            if (supersededByNewerDownload) {
+                return@withLock
+            }
+
             val spec = CuratedLocalModels.findById(modelId)
             val partFile = spec?.let { File(modelsDir, "${it.filename}.part") }
             val forceDiscard = synchronized(stateLock) {
@@ -386,7 +446,8 @@ class DefaultLocalModelRepository(
         val rawName = queryDisplayName(resolver, uri)
             ?: uri.lastPathSegment?.substringAfterLast('/')
             ?: "custom-model.litertlm"
-        val sanitizedBase = rawName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+        val sanitizedBase = rawName.replace(Regex("[^a-zA-Z0-9._-]"), "_").trim('.')
+            .ifBlank { "custom_model.litertlm" }
         if (!sanitizedBase.lowercase(Locale.ROOT).endsWith(".litertlm")) {
             return@withContext Result.failure(
                 IllegalArgumentException(
@@ -397,11 +458,11 @@ class DefaultLocalModelRepository(
 
         val hardware = hardwareProfile()
         val reportedSize = queryFileSize(resolver, uri) ?: 0L
-        val eligibility = hardware.evaluateDownloadEligibility(
-            modelDisplayName = displayNameOverride?.trim()?.takeIf { it.isNotEmpty() } ?: rawName,
-            estimatedRamMb = DEFAULT_CUSTOM_MODEL_ESTIMATED_RAM_MB,
+        val resolvedNameCandidate = displayNameOverride?.trim()?.takeIf { it.isNotEmpty() } ?: rawName
+        val eligibility = hardware.evaluateImportEligibility(
+            modelDisplayName = resolvedNameCandidate,
+            reportedSizeBytes = reportedSize,
             recommendedMinDeviceRamMb = LocalInstalledModel.DEFAULT_MIN_DEVICE_RAM_MB,
-            requiredStorageBytes = reportedSize + LocalModelDownloader.DISK_SAFETY_MARGIN_BYTES,
         )
         if (!eligibility.isEligible) {
             return@withContext Result.failure(
@@ -411,24 +472,30 @@ class DefaultLocalModelRepository(
             )
         }
 
-        val customId = "custom-${System.currentTimeMillis().toString(36)}"
-        val targetFilename = "${customId}_${sanitizedBase}"
+        val customId = "custom-${clock().toString(36)}-${UUID.randomUUID().toString().take(8)}"
+        val targetFilename = "${customId}_$sanitizedBase"
         modelsDir.mkdirs()
         val tempFile = File(modelsDir, "$targetFilename.part")
         val finalFile = File(modelsDir, targetFilename)
+        if (!LocalModelIntegrity.isSafeManagedFilePath(finalFile, modelsDir)) {
+            return@withContext Result.failure(IllegalArgumentException("Unsafe target filename for local model import."))
+        }
 
         try {
             val input = resolver.openInputStream(uri)
                 ?: return@withContext Result.failure(IllegalStateException("Unable to open selected .litertlm file."))
             val digest = MessageDigest.getInstance("SHA-256")
             var totalBytes = 0L
+            var lastDiskCheckBytes = 0L
             val headerBytes = ByteArray(64)
             var headerCaptured = 0
+            var headerPrevalidated = false
 
             input.use { stream ->
                 FileOutputStream(tempFile).use { output ->
                     val buffer = ByteArray(64 * 1024)
                     while (true) {
+                        currentCoroutineContext().ensureActive()
                         val read = stream.read(buffer)
                         if (read < 0) break
                         if (read == 0) continue
@@ -436,23 +503,109 @@ class DefaultLocalModelRepository(
                             val toCopy = minOf(read, headerBytes.size - headerCaptured)
                             System.arraycopy(buffer, 0, headerBytes, headerCaptured, toCopy)
                             headerCaptured += toCopy
+                            if (!headerPrevalidated &&
+                                headerCaptured >= LocalModelIntegrity.LITERTLM_HEADER_PREAMBLE_BYTES
+                            ) {
+                                val earlyFormat = LocalModelIntegrity.verifyHeaderBytes(headerBytes, headerCaptured)
+                                if (earlyFormat is LocalModelFormatCheck.Invalid) {
+                                    output.flush()
+                                    output.close()
+                                    tempFile.delete()
+                                    return@withContext Result.failure(IllegalArgumentException(earlyFormat.userMessage))
+                                }
+                                headerPrevalidated = true
+                            }
                         }
                         output.write(buffer, 0, read)
                         digest.update(buffer, 0, read)
                         totalBytes += read
+                        if (totalBytes - lastDiskCheckBytes >= IMPORT_DISK_CHECK_STEP_BYTES) {
+                            lastDiskCheckBytes = totalBytes
+                            val avail = diskSpaceProvider(modelsDir)
+                            if (avail in 0L until LocalModelDownloader.DISK_SAFETY_MARGIN_BYTES) {
+                                output.flush()
+                                output.close()
+                                tempFile.delete()
+                                return@withContext Result.failure(
+                                    IllegalStateException(
+                                        "Import aborted because free storage dropped below safety threshold (${CuratedLocalModels.formatByteCount(avail)} free).",
+                                    ),
+                                )
+                            }
+                        }
                     }
+                    output.fd.sync()
                 }
             }
 
-            if (totalBytes <= 8L) {
+            if (totalBytes <= LocalModelIntegrity.LITERTLM_HEADER_PREAMBLE_BYTES.toLong()) {
                 tempFile.delete()
-                return@withContext Result.failure(IllegalStateException("Selected .litertlm file is empty."))
+                return@withContext Result.failure(IllegalStateException("Selected .litertlm file is empty or truncated."))
             }
 
-            val formatCheck = LocalModelIntegrity.verifyHeaderBytes(headerBytes, headerCaptured)
+            val formatCheck = LocalModelIntegrity.verifyFileFormat(tempFile)
             if (formatCheck is LocalModelFormatCheck.Invalid) {
                 tempFile.delete()
                 return@withContext Result.failure(IllegalArgumentException(formatCheck.userMessage))
+            }
+
+            val sha256Hex = digest.digest().joinToString("") { "%02x".format(Locale.ROOT, it) }
+            val duplicate = store.getPersistedModels().firstOrNull { existing ->
+                existing.sha256.equals(sha256Hex, ignoreCase = true) && File(existing.filePath).isFile
+            }
+            if (duplicate != null) {
+                tempFile.delete()
+                return@withContext Result.failure(
+                    IllegalStateException(
+                        "\"${duplicate.displayName}\" is already installed with the same SHA-256 digest.",
+                    ),
+                )
+            }
+
+            var resolvedContextTokens = DEFAULT_CUSTOM_MODEL_CONTEXT_TOKENS
+            var resolvedSupportsGpu = false
+            val containerInspection = inferenceEngine.inspectContainer(tempFile)
+            if (containerInspection.isSuccess) {
+                val meta = containerInspection.getOrThrow()
+                if (meta.isEmbedding) {
+                    tempFile.delete()
+                    return@withContext Result.failure(
+                        IllegalArgumentException(
+                            "Selected .litertlm container is an embedding model and cannot be used for chat inference.",
+                        ),
+                    )
+                }
+                if (!meta.isLlm) {
+                    tempFile.delete()
+                    return@withContext Result.failure(
+                        IllegalArgumentException(
+                            "Selected .litertlm container does not advertise a supported LLM chat model.",
+                        ),
+                    )
+                }
+                val minRuntime = meta.minRuntimeVersion
+                if (minRuntime != null &&
+                    LocalModelIntegrity.compareSemver(BUNDLED_LITERTLM_VERSION, minRuntime) < 0
+                ) {
+                    tempFile.delete()
+                    return@withContext Result.failure(
+                        IllegalArgumentException(
+                            "Imported model requires LiteRT-LM >= $minRuntime (app bundles $BUNDLED_LITERTLM_VERSION).",
+                        ),
+                    )
+                }
+                meta.maxContextTokens?.takeIf { it >= 256 }?.let {
+                    resolvedContextTokens = it.coerceAtMost(MAX_CUSTOM_MODEL_CONTEXT_TOKENS)
+                }
+                resolvedSupportsGpu = LocalRuntimeBackend.GPU in meta.supportedBackends
+            } else {
+                val inspectionErr = containerInspection.exceptionOrNull()
+                if (inspectionErr is LocalModelIntegrityException ||
+                    inspectionErr is IllegalArgumentException
+                ) {
+                    tempFile.delete()
+                    return@withContext Result.failure(inspectionErr)
+                }
             }
 
             if (finalFile.exists()) finalFile.delete()
@@ -461,10 +614,19 @@ class DefaultLocalModelRepository(
                 return@withContext Result.failure(IllegalStateException("Unable to finalize imported model file."))
             }
 
-            val sha256Hex = digest.digest().joinToString("") { "%02x".format(it) }
             val resolvedDisplayName = displayNameOverride?.trim()?.takeIf { it.isNotEmpty() }
                 ?: rawName.removeSuffix(".litertlm").removeSuffix(".LITERTLM")
             val resolvedFormat = promptFormat ?: LocalPromptFormat.inferFromName(rawName)
+            val fileSizeMb = (totalBytes / (1024L * 1024L)).toInt()
+            val estimatedRamMb = maxOf(DEFAULT_CUSTOM_MODEL_ESTIMATED_RAM_MB, (fileSizeMb * 1.4).toInt())
+            val recommendedMinDeviceRamMb = maxOf(
+                LocalInstalledModel.DEFAULT_MIN_DEVICE_RAM_MB,
+                ((estimatedRamMb * 1.35).toInt()),
+            )
+            val minAvailRamMb = maxOf(
+                LocalInstalledModel.DEFAULT_MIN_AVAILABLE_RAM_MB,
+                (estimatedRamMb * 0.55).toInt(),
+            )
 
             val installed = LocalInstalledModel(
                 id = customId,
@@ -473,15 +635,15 @@ class DefaultLocalModelRepository(
                 filePath = finalFile.absolutePath,
                 sizeBytes = totalBytes,
                 sha256 = sha256Hex,
-                contextLengthTokens = DEFAULT_CUSTOM_MODEL_CONTEXT_TOKENS,
-                estimatedRamMb = DEFAULT_CUSTOM_MODEL_ESTIMATED_RAM_MB,
-                supportsGpu = false,
+                contextLengthTokens = resolvedContextTokens,
+                estimatedRamMb = estimatedRamMb,
+                supportsGpu = resolvedSupportsGpu,
                 promptFormat = resolvedFormat,
                 sourceType = LocalModelSourceType.CUSTOM_IMPORT,
                 licenseLabel = "Custom .litertlm (Unverified)",
                 installedAtEpochMs = clock(),
-                recommendedMinDeviceRamMb = LocalInstalledModel.DEFAULT_MIN_DEVICE_RAM_MB,
-                minAvailableRamMb = LocalInstalledModel.DEFAULT_MIN_AVAILABLE_RAM_MB,
+                recommendedMinDeviceRamMb = recommendedMinDeviceRamMb,
+                minAvailableRamMb = minAvailRamMb,
                 trustState = LocalModelTrustState.UNVERIFIED_CUSTOM_IMPORT,
             )
             store.upsertInstalledModel(installed)
@@ -502,13 +664,21 @@ class DefaultLocalModelRepository(
                 if (inferenceEngine.loadedModelId == modelId) {
                     inferenceEngine.unloadModel()
                 }
-                val current = store.installedModels.first().firstOrNull { it.id == modelId }
-                if (current != null) {
-                    runCatching { File(current.filePath).delete() }
+                val persisted = store.getPersistedModels().firstOrNull { it.id == modelId }
+                if (persisted != null) {
+                    val file = File(persisted.filePath)
+                    if (LocalModelIntegrity.isSafeManagedFilePath(file, modelsDir) ||
+                        file.parentFile == null ||
+                        file.exists()
+                    ) {
+                        runCatching { file.delete() }
+                    }
+                    runCatching { File("${file.absolutePath}.part").delete() }
                 }
                 CuratedLocalModels.findById(modelId)?.let { spec ->
                     runCatching { File(modelsDir, spec.filename).delete() }
                     runCatching { File(modelsDir, "${spec.filename}.part").delete() }
+                    runCatching { File(modelsDir, "${spec.filename}.bak").delete() }
                 }
                 runCatching {
                     File(
@@ -524,6 +694,23 @@ class DefaultLocalModelRepository(
 
     override suspend fun setRuntimeBackend(backend: LocalRuntimeBackend) {
         store.setRuntimeBackend(backend)
+    }
+
+    override suspend fun warmupModel(modelId: String?): Result<Unit> = withContext(ioDispatcher) {
+        val installed = store.installedModels.first()
+        val target = if (modelId != null) {
+            installed.firstOrNull { it.id == modelId }
+        } else {
+            installed.firstOrNull()
+        } ?: return@withContext Result.failure(
+            IllegalStateException("No verified local .litertlm model is available to initialize."),
+        )
+        val backend = store.runtimeBackend.first()
+        inferenceEngine.preloadModel(target, backend)
+    }
+
+    override suspend fun unloadActiveModel() {
+        inferenceEngine.unloadModel()
     }
 
     override suspend fun clearAll() {
@@ -562,7 +749,10 @@ class DefaultLocalModelRepository(
         }.getOrNull()
 
     private companion object {
+        const val BUNDLED_LITERTLM_VERSION = "0.21.0"
         const val DEFAULT_CUSTOM_MODEL_CONTEXT_TOKENS = 2048
+        const val MAX_CUSTOM_MODEL_CONTEXT_TOKENS = 16384
         const val DEFAULT_CUSTOM_MODEL_ESTIMATED_RAM_MB = 2200
+        const val IMPORT_DISK_CHECK_STEP_BYTES = 4L * 1024L * 1024L
     }
 }

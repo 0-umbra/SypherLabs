@@ -24,6 +24,7 @@ import labs.sypher.app.data.gateway.AndroidKeystoreCredentialVault
 import labs.sypher.app.data.gateway.InMemoryEncryptedCredentialStore
 import labs.sypher.app.data.gateway.KeyMaterialProvider
 import labs.sypher.app.data.gateway.Phase2ProviderGatewayRegistry
+import labs.sypher.app.data.local.LocalModelIntegrity
 import labs.sypher.app.data.repository.FoundationConnectionRepository
 import labs.sypher.app.data.repository.InMemoryChatHistoryStore
 import labs.sypher.app.data.repository.InMemoryConnectionProfileStore
@@ -33,18 +34,27 @@ import labs.sypher.app.domain.gateway.CredentialVaultPosture
 import labs.sypher.app.domain.local.LocalInferenceEngine
 import labs.sypher.app.domain.local.LocalInferenceEngineEvent
 import labs.sypher.app.domain.local.LocalInferenceRunRequest
+import labs.sypher.app.domain.model.ActiveChatSelection
+import labs.sypher.app.domain.model.AuthScheme
 import labs.sypher.app.domain.model.AvailabilityState
 import labs.sypher.app.domain.model.BillingConfidence
 import labs.sypher.app.domain.model.BillingMode
 import labs.sypher.app.domain.model.BillingTier
 import labs.sypher.app.domain.model.ChatMessageStatus
 import labs.sypher.app.domain.model.ChatRole
+import labs.sypher.app.domain.model.ChatUnavailableReason
+import labs.sypher.app.domain.model.ConnectionStatus
+import labs.sypher.app.domain.model.CorruptedLocalModel
+import labs.sypher.app.domain.model.CredentialStorageState
 import labs.sypher.app.domain.model.CuratedLocalModelSpec
 import labs.sypher.app.domain.model.CuratedLocalModels
 import labs.sypher.app.domain.model.DeviceHardwareProfile
 import labs.sypher.app.domain.model.DiscoveryCategory
 import labs.sypher.app.domain.model.LocalDownloadStatus
+import labs.sypher.app.domain.model.LocalEngineLifecycleState
+import labs.sypher.app.domain.model.LocalEngineStatus
 import labs.sypher.app.domain.model.LocalInstalledModel
+import labs.sypher.app.domain.model.LocalModelAvailability
 import labs.sypher.app.domain.model.LocalModelSourceType
 import labs.sypher.app.domain.model.LocalModelTransferState
 import labs.sypher.app.domain.model.LocalModelTrustState
@@ -53,10 +63,14 @@ import labs.sypher.app.domain.model.LocalRuntimeBackend
 import labs.sypher.app.domain.model.ModelCatalogState
 import labs.sypher.app.domain.model.ModelDescriptor
 import labs.sypher.app.domain.model.OnboardingStepId
+import labs.sypher.app.domain.model.ProviderConnectionProfile
+import labs.sypher.app.domain.model.ProviderKind
 import labs.sypher.app.domain.model.ThemeMode
 import labs.sypher.app.domain.model.UserPreferences
 import labs.sypher.app.domain.repository.InMemoryLocalModelRepository
 import labs.sypher.app.domain.repository.PreferencesRepository
+import labs.sypher.app.ui.screens.chat.ChatScreen
+import labs.sypher.app.ui.screens.chat.ChatUiState
 import labs.sypher.app.ui.screens.chat.ChatViewModel
 import labs.sypher.app.ui.screens.connections.ConnectionsScreen
 import labs.sypher.app.ui.screens.connections.ConnectionsUiState
@@ -376,7 +390,8 @@ class Phase8LocalInferenceUiAndE2ETest {
     @Test
     fun endToEndLocalModelInstallActivatesDiscoverAndStreamsChatResponse() = runBlocking {
         val bytes = ByteArray(4096) { 5 }.also {
-            System.arraycopy("LITERTLM".toByteArray(Charsets.US_ASCII), 0, it, 0, 8)
+            val prefix = LocalModelIntegrity.buildValidHeaderPrefix(fileSize = it.size.toLong())
+            System.arraycopy(prefix, 0, it, 0, prefix.size)
         }
         val sha = MessageDigest.getInstance("SHA-256").digest(bytes)
             .joinToString("") { "%02x".format(Locale.ROOT, it) }
@@ -479,5 +494,215 @@ class Phase8LocalInferenceUiAndE2ETest {
         } finally {
             collectJob.cancel()
         }
+    }
+
+    @Test
+    fun phase14_connectionsShowsCorruptedBundleRecoveryAndEngineUnload() {
+        var deletedBrokenId: String? = null
+        var unloaded = false
+
+        val broken = LocalInstalledModel(
+            id = "broken-model-1",
+            displayName = "Damaged Qwen3",
+            filename = "damaged.litertlm",
+            filePath = "/tmp/damaged.litertlm",
+            sizeBytes = 1024L,
+            sha256 = "0".repeat(64),
+            contextLengthTokens = 4096,
+            estimatedRamMb = 2123,
+            supportsGpu = false,
+            promptFormat = LocalPromptFormat.CHAT_ML,
+            sourceType = LocalModelSourceType.CUSTOM_IMPORT,
+            installedAtEpochMs = 1L,
+        )
+
+        val localState = LocalModelsUiState(
+            isAvailable = true,
+            curatedCatalog = emptyList(),
+            installedModels = emptyList(),
+            corruptedModels = listOf(CorruptedLocalModel(broken, "Missing on disk")),
+            hardwareProfile = DeviceHardwareProfile(
+                supportedAbis = listOf("arm64-v8a"),
+                isAbiSupported = true,
+                totalRamMb = 6144L,
+                availableRamMb = 3072L,
+                availableDiskBytes = 8L * 1024L * 1024L * 1024L,
+            ),
+            engineStatus = LocalEngineStatus(
+                lifecycleState = LocalEngineLifecycleState.READY,
+                modelId = "other",
+                modelDisplayName = "Other",
+                activeBackend = LocalRuntimeBackend.CPU,
+            ),
+        )
+
+        composeRule.setContent {
+            SypherTheme {
+                ConnectionsScreen(
+                    uiState = ConnectionsUiState(
+                        connections = emptyList(),
+                        descriptors = emptyList(),
+                        vaultPosture = testPosture,
+                        localModels = localState,
+                    ),
+                    onNewConnection = {},
+                    onEditConnection = {},
+                    onDismissEditor = {},
+                    onUpdateEditor = {},
+                    onSelectKind = {},
+                    onFillExampleUrl = {},
+                    onSaveEditor = {},
+                    onProbeConnection = {},
+                    onSetActiveConnection = {},
+                    onClearStoredCredential = {},
+                    onRequestDelete = {},
+                    onDismissDelete = {},
+                    onConfirmDelete = {},
+                    onDismissNotice = {},
+                    onDeleteLocalModel = { deletedBrokenId = it },
+                    onUnloadLocalModel = { unloaded = true },
+                )
+            }
+        }
+
+        composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("Unload Engine"))
+        composeRule.onNodeWithText("Unload Engine").performClick()
+        assertTrue(unloaded)
+
+        composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("Remove Damaged Bundle"))
+        composeRule.onNodeWithText("Missing on disk").assertIsDisplayed()
+        composeRule.onNodeWithText("Remove Damaged Bundle").performClick()
+        assertEquals("broken-model-1", deletedBrokenId)
+    }
+
+    @Test
+    fun phase14_chatScreenShowsLocalDownloadingInitFailedAndLoadedUnloadControls() {
+        var warmupClicked = false
+        var unloadClicked = false
+        val installed = LocalInstalledModel(
+            id = CuratedLocalModels.QWEN3_0_6B_INT4.id,
+            displayName = CuratedLocalModels.QWEN3_0_6B_INT4.displayName,
+            filename = CuratedLocalModels.QWEN3_0_6B_INT4.filename,
+            filePath = "/tmp/qwen3.litertlm",
+            sizeBytes = CuratedLocalModels.QWEN3_0_6B_INT4.sizeBytes,
+            sha256 = CuratedLocalModels.QWEN3_0_6B_INT4.sha256,
+            contextLengthTokens = 4096,
+            estimatedRamMb = 2123,
+            supportsGpu = true,
+            promptFormat = LocalPromptFormat.CHAT_ML,
+            sourceType = LocalModelSourceType.CURATED_DOWNLOAD,
+            installedAtEpochMs = 1L,
+        )
+        val localConn = ProviderConnectionProfile(
+            id = ModelDescriptor.LOCAL_INFERENCE_CONNECTION_ID,
+            displayName = "On-Device Local AI",
+            kind = ProviderKind.LOCAL_INFERENCE,
+            baseUrl = "local://litert-lm",
+            authScheme = AuthScheme.NONE_LOCAL,
+            credentialState = CredentialStorageState.NOT_REQUIRED,
+            status = ConnectionStatus.VERIFIED,
+            notes = "",
+            createdAtEpochMs = 1L,
+        )
+        val localDesc = ModelDescriptor(
+            id = installed.id,
+            displayName = installed.displayName,
+            sourceConnectionId = localConn.id,
+            sourceConnectionName = localConn.displayName,
+            category = DiscoveryCategory.ON_DEVICE,
+        )
+
+        val stateFlow = MutableStateFlow(
+            ChatUiState(
+                activeSelection = ActiveChatSelection.Unavailable(
+                    headline = "Local Engine Init Failed",
+                    explanation = "Could not open native LiteRT-LM model.",
+                    configuredDraftCount = 1,
+                    verifiedCount = 0,
+                    reason = ChatUnavailableReason.LOCAL_INIT_FAILED,
+                ),
+            ),
+        )
+
+        composeRule.setContent {
+            SypherTheme {
+                val state = androidx.compose.runtime.collectAsState(stateFlow).value
+                ChatScreen(
+                    uiState = state,
+                    onComposerTextChange = {},
+                    onApplyStarter = {},
+                    onSendPrompt = {},
+                    onCancelResponse = {},
+                    onRetryLastTurn = {},
+                    onClearSession = {},
+                    onOpenModelPicker = {},
+                    onDismissModelPicker = {},
+                    onSelectConnectionAndModel = { _, _ -> },
+                    onNavigateToConnections = {},
+                    onWarmupLocalModel = { warmupClicked = true },
+                    onUnloadLocalModel = { unloadClicked = true },
+                )
+            }
+        }
+
+        composeRule.onNodeWithText("Retry Local Engine").performClick()
+        assertTrue(warmupClicked)
+
+        stateFlow.value = ChatUiState(
+            activeSelection = ActiveChatSelection.Ready(localConn, localDesc),
+            verifiedConnections = listOf(localConn.copy(discoveredModels = listOf(localDesc))),
+            localAvailability = LocalModelAvailability.Ready(
+                model = installed,
+                isEngineLoaded = true,
+                isInitializing = false,
+                activeBackend = LocalRuntimeBackend.CPU,
+            ),
+        )
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("On-Device Ready · Engine Loaded (CPU)").assertIsDisplayed()
+        composeRule.onNodeWithText("Unload").performClick()
+        assertTrue(unloadClicked)
+    }
+
+    @Test
+    fun phase14_settingsScreenExposesEngineLifecycleAndUnloadButton() {
+        var unloaded = false
+        composeRule.setContent {
+            SypherTheme {
+                SettingsScreen(
+                    uiState = SettingsUiState(
+                        vaultPosture = testPosture,
+                        localModelCount = 1,
+                        localCorruptedCount = 1,
+                        localModelsDiskBytes = CuratedLocalModels.QWEN3_0_6B_INT4.sizeBytes,
+                        localRuntimeBackend = LocalRuntimeBackend.CPU,
+                        localEngineStatus = LocalEngineStatus(
+                            lifecycleState = LocalEngineLifecycleState.READY,
+                            modelId = CuratedLocalModels.QWEN3_0_6B_INT4.id,
+                            modelDisplayName = CuratedLocalModels.QWEN3_0_6B_INT4.displayName,
+                            activeBackend = LocalRuntimeBackend.CPU,
+                        ),
+                        hasLocalModelRuntime = true,
+                    ),
+                    onSelectTheme = {},
+                    onToggleCompactDensity = {},
+                    onToggleTechnicalDetails = {},
+                    onOpenSecurityDialog = {},
+                    onDismissSecurityDialog = {},
+                    onOpenReleaseScopeDialog = {},
+                    onDismissReleaseScopeDialog = {},
+                    onOpenResetConfirmDialog = {},
+                    onDismissResetConfirmDialog = {},
+                    onConfirmResetWorkspace = {},
+                    onDismissStatusNotice = {},
+                    onUnloadLocalModel = { unloaded = true },
+                )
+            }
+        }
+
+        composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("Unload Engine"))
+        composeRule.onNodeWithText("Loaded (CPU)").assertIsDisplayed()
+        composeRule.onNodeWithText("Unload Engine").performClick()
+        assertTrue(unloaded)
     }
 }

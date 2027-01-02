@@ -51,22 +51,20 @@ class LocalInferenceGateway(
             return GatewayProbeResult.ValidationFailed(validation.errors)
         }
 
-        val hw = localInferenceEngine.hardwareProfile()
-        if (!hw.isAbiSupported) {
+        val preferredBackend = localModelRepository.runtimeBackend.first()
+        if (!localInferenceEngine.isNativeRuntimeReady()) {
             return GatewayProbeResult.Failed(
                 failure = GatewayFailure.UnsupportedProvider(
-                    "LiteRT-LM requires a 64-bit CPU ABI (arm64-v8a or x86_64; detected: ${
-                        hw.supportedAbis.joinToString().ifEmpty { "none" }
-                    }).",
+                    "LiteRT-LM native runtime library (`liblitertlm_jni.so`) failed to load on this device.",
                 ),
                 latencyMs = (clock() - startedMs).coerceAtLeast(0L),
             )
         }
-        if (hw.isLowRamDevice) {
+
+        val hw = localInferenceEngine.hardwareProfile()
+        hw.hardwareBlockerSummary()?.let { blocker ->
             return GatewayProbeResult.Failed(
-                failure = GatewayFailure.UnsupportedProvider(
-                    "Android reported a low-memory device profile; on-device inference is disabled to protect app stability.",
-                ),
+                failure = GatewayFailure.UnsupportedProvider(blocker),
                 latencyMs = (clock() - startedMs).coerceAtLeast(0L),
             )
         }
@@ -87,11 +85,12 @@ class LocalInferenceGateway(
                     model = model,
                     verifySha256 = false,
                 ).isSuccess
-            val hardwareOk = hw.evaluateDownloadEligibility(
+            val hardwareOk = hw.evaluateRuntimeEligibility(
                 modelDisplayName = model.displayName,
                 estimatedRamMb = model.estimatedRamMb,
                 recommendedMinDeviceRamMb = model.recommendedMinDeviceRamMb,
-                requiredStorageBytes = 0L,
+                minAvailableRamMb = model.minAvailableRamMb,
+                requestedBackend = preferredBackend,
             ).isEligible
             integrityOk && hardwareOk
         }
@@ -104,11 +103,12 @@ class LocalInferenceGateway(
                 } else {
                     null
                 }
-                integrityMsg ?: hw.evaluateDownloadEligibility(
+                integrityMsg ?: hw.evaluateRuntimeEligibility(
                     modelDisplayName = model.displayName,
                     estimatedRamMb = model.estimatedRamMb,
                     recommendedMinDeviceRamMb = model.recommendedMinDeviceRamMb,
-                    requiredStorageBytes = 0L,
+                    minAvailableRamMb = model.minAvailableRamMb,
+                    requestedBackend = preferredBackend,
                 ).primaryReason
             }
             return GatewayProbeResult.Failed(
@@ -216,33 +216,43 @@ class LocalInferenceGateway(
                         emit(GatewayStreamEvent.Delta(event.text))
 
                     is LocalInferenceEngineEvent.Completed -> {
-                        val usage = if (event.inputTokens != null || event.outputTokens != null) {
-                            GatewayUsage(
-                                inputTokens = event.inputTokens,
-                                outputTokens = event.outputTokens,
-                                totalTokens = if (event.inputTokens != null && event.outputTokens != null) {
-                                    event.inputTokens + event.outputTokens
-                                } else {
-                                    null
-                                },
+                        if (event.fullText.isBlank()) {
+                            emit(
+                                GatewayStreamEvent.Failed(
+                                    GatewayFailure.MalformedResponse(
+                                        "On-device model completed without returning any response text.",
+                                    ),
+                                ),
                             )
                         } else {
-                            null
+                            val usage = if (event.inputTokens != null || event.outputTokens != null) {
+                                GatewayUsage(
+                                    inputTokens = event.inputTokens,
+                                    outputTokens = event.outputTokens,
+                                    totalTokens = if (event.inputTokens != null && event.outputTokens != null) {
+                                        event.inputTokens + event.outputTokens
+                                    } else {
+                                        null
+                                    },
+                                )
+                            } else {
+                                null
+                            }
+                            if (usage != null) {
+                                emit(GatewayStreamEvent.Usage(usage))
+                            }
+                            emit(
+                                GatewayStreamEvent.Completed(
+                                    finishReason = event.finishReason,
+                                    usage = usage,
+                                    sourceId = "local",
+                                    billingTier = BillingTier.FREE,
+                                    upstreamModelId = installedModel.id,
+                                    fallbackUsed = false,
+                                    finalText = event.fullText,
+                                ),
+                            )
                         }
-                        if (usage != null) {
-                            emit(GatewayStreamEvent.Usage(usage))
-                        }
-                        emit(
-                            GatewayStreamEvent.Completed(
-                                finishReason = "stop",
-                                usage = usage,
-                                sourceId = "local",
-                                billingTier = BillingTier.FREE,
-                                upstreamModelId = installedModel.id,
-                                fallbackUsed = false,
-                                finalText = event.fullText,
-                            ),
-                        )
                     }
 
                     is LocalInferenceEngineEvent.Failed ->

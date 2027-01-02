@@ -52,13 +52,13 @@ sealed interface ModelDownloadResult {
 /**
  * Credential-free, HTTPS-only, SSRF-hardened resumable model downloader.
  *
- * Security invariants:
+ * Security & reliability invariants:
  * - Never attaches API keys, cookies, or Sypher Cloud credentials on any request or redirect hop.
  * - Manually follows redirects up to [MAX_REDIRECTS] hops while validating every target URL against
  *   HTTPS-only scheme rules, disallowed special hosts, and [SsrfGuardedDns] per hop.
- * - Verifies available disk space via [StatFs] before writing, writes to `<filename>.part`,
- *   supports `Range` resumption (`206 Partial Content`), verifies exact byte length + SHA-256
- *   digest, and deletes corrupt `.part` payloads on mismatch.
+ * - Verifies available disk space via [StatFs] before and during streaming writes to `<filename>.part`.
+ * - Fails fast on non-LiteRT-LM binary preambles, invalid `Content-Range`, or mismatched `Content-Length`.
+ * - Validates full 32-byte `.litertlm` preamble + SHA-256 digest and promotes atomically with backup rollback.
  */
 class LocalModelDownloader(
     private val baseClient: OkHttpClient = defaultDownloadClient(),
@@ -88,8 +88,18 @@ class LocalModelDownloader(
         }
 
         try {
-            if (partFile.isFile && expectedSizeBytes > 0L && partFile.length() > expectedSizeBytes) {
-                partFile.delete()
+            if (partFile.isFile) {
+                if (expectedSizeBytes > 0L && partFile.length() > expectedSizeBytes) {
+                    partFile.delete()
+                } else if (partFile.length() >= LocalModelIntegrity.LITERTLM_HEADER_PREAMBLE_BYTES.toLong()) {
+                    val existingHeader = ByteArray(64)
+                    val headerLen = runCatching {
+                        FileInputStream(partFile).use { it.read(existingHeader) }
+                    }.getOrDefault(0)
+                    if (LocalModelIntegrity.verifyHeaderBytes(existingHeader, headerLen) is LocalModelFormatCheck.Invalid) {
+                        partFile.delete()
+                    }
+                }
             }
 
             if (partFile.isFile && expectedSizeBytes > 0L && partFile.length() == expectedSizeBytes) {
@@ -167,14 +177,27 @@ class LocalModelDownloader(
                     val appendMode = res.code == 206 && isExpectedContentRange(
                         header = res.header("Content-Range"),
                         expectedStart = currentOffset,
+                        expectedTotalBytes = expectedSizeBytes,
                     )
                     if (!appendMode && currentOffset > 0L) {
+                        partFile.delete()
                         currentOffset = 0L
                     }
 
                     val body = res.body
                         ?: return@withContext ModelDownloadResult.Failed("Model download returned an empty response body.")
                     val contentLength = body.contentLength()
+                    if (res.code == 200 &&
+                        expectedSizeBytes > 0L &&
+                        contentLength > 0L &&
+                        contentLength != expectedSizeBytes
+                    ) {
+                        return@withContext ModelDownloadResult.Failed(
+                            message = "Remote model size ($contentLength bytes) does not match verified catalog size ($expectedSizeBytes bytes).",
+                            partialRetained = false,
+                        )
+                    }
+
                     val resolvedTotalBytes = when {
                         expectedSizeBytes > 0L -> expectedSizeBytes
                         contentLength > 0L -> currentOffset + contentLength
@@ -195,6 +218,10 @@ class LocalModelDownloader(
                     var writtenTotal = currentOffset
                     var lastReportTimeMs = 0L
                     var lastReportedBytes = writtenTotal
+                    var lastDiskCheckBytes = writtenTotal
+                    val freshHeaderBuffer = ByteArray(64)
+                    var freshHeaderCaptured = 0
+                    var freshHeaderVerified = appendMode
                     onProgress(ModelDownloadProgress(writtenTotal, resolvedTotalBytes))
 
                     val buffer = ByteArray(IO_BUFFER_BYTES)
@@ -205,15 +232,52 @@ class LocalModelDownloader(
                                 val read = input.read(buffer)
                                 if (read < 0) break
                                 if (read == 0) continue
+
+                                if (!freshHeaderVerified && freshHeaderCaptured < freshHeaderBuffer.size) {
+                                    val toCopy = minOf(read, freshHeaderBuffer.size - freshHeaderCaptured)
+                                    System.arraycopy(buffer, 0, freshHeaderBuffer, freshHeaderCaptured, toCopy)
+                                    freshHeaderCaptured += toCopy
+                                    if (freshHeaderCaptured >= LocalModelIntegrity.LITERTLM_HEADER_PREAMBLE_BYTES) {
+                                        val earlyCheck = LocalModelIntegrity.verifyHeaderBytes(
+                                            freshHeaderBuffer,
+                                            freshHeaderCaptured,
+                                        )
+                                        if (earlyCheck is LocalModelFormatCheck.Invalid) {
+                                            output.flush()
+                                            output.close()
+                                            partFile.delete()
+                                            return@withContext ModelDownloadResult.Failed(
+                                                message = earlyCheck.userMessage,
+                                                partialRetained = false,
+                                            )
+                                        }
+                                        freshHeaderVerified = true
+                                    }
+                                }
+
                                 output.write(buffer, 0, read)
                                 writtenTotal += read
                                 if (expectedSizeBytes > 0L && writtenTotal > expectedSizeBytes) {
                                     output.flush()
+                                    output.close()
                                     partFile.delete()
                                     return@withContext ModelDownloadResult.Failed(
                                         message = "Downloaded payload exceeded expected model size ($expectedSizeBytes bytes); corrupt file deleted.",
                                     )
                                 }
+
+                                if (writtenTotal - lastDiskCheckBytes >= PERIODIC_DISK_CHECK_BYTES) {
+                                    lastDiskCheckBytes = writtenTotal
+                                    val availableBytes = diskSpaceProvider(parentDir)
+                                    if (availableBytes in 0L until DISK_SAFETY_MARGIN_BYTES) {
+                                        output.flush()
+                                        return@withContext ModelDownloadResult.Failed(
+                                            message = "Stopped download because internal free space dropped below safety margin (${CuratedLocalModels.formatByteCount(availableBytes)} free). Tap Resume after freeing storage.",
+                                            partialRetained = true,
+                                        )
+                                    }
+                                }
+
                                 val nowMs = System.currentTimeMillis()
                                 if (writtenTotal - lastReportedBytes >= PROGRESS_STEP_BYTES ||
                                     nowMs - lastReportTimeMs >= PROGRESS_STEP_MS
@@ -224,6 +288,17 @@ class LocalModelDownloader(
                                 }
                             }
                             output.fd.sync()
+                        }
+                    }
+
+                    if (!freshHeaderVerified && freshHeaderCaptured > 0) {
+                        val check = LocalModelIntegrity.verifyHeaderBytes(freshHeaderBuffer, freshHeaderCaptured)
+                        if (check is LocalModelFormatCheck.Invalid) {
+                            partFile.delete()
+                            return@withContext ModelDownloadResult.Failed(
+                                message = check.userMessage,
+                                partialRetained = false,
+                            )
                         }
                     }
 
@@ -383,25 +458,58 @@ class LocalModelDownloader(
         return parsed
     }
 
-    private fun isExpectedContentRange(header: String?, expectedStart: Long): Boolean {
+    private fun isExpectedContentRange(
+        header: String?,
+        expectedStart: Long,
+        expectedTotalBytes: Long,
+    ): Boolean {
         if (header.isNullOrBlank() || expectedStart <= 0L) return false
-        return header.trim().lowercase(Locale.ROOT).startsWith("bytes $expectedStart-")
+        val match = CONTENT_RANGE_REGEX.matchEntire(header.trim()) ?: return false
+        val start = match.groupValues[1].toLongOrNull() ?: return false
+        val end = match.groupValues[2].toLongOrNull() ?: return false
+        val totalRaw = match.groupValues[3]
+        if (start != expectedStart || end < start) return false
+        val total = if (totalRaw == "*") null else totalRaw.toLongOrNull() ?: return false
+        if (total != null) {
+            if (end >= total) return false
+            if (expectedTotalBytes > 0L && total != expectedTotalBytes) return false
+        }
+        if (expectedTotalBytes > 0L && end >= expectedTotalBytes) return false
+        return true
     }
 
     private fun promotePartFile(partFile: File, destinationFile: File) {
-        if (destinationFile.exists() && !destinationFile.delete()) {
-            throw IOException("Unable to overwrite existing model file.")
+        val backupFile = File(destinationFile.parentFile, "${destinationFile.name}.bak")
+        if (backupFile.exists()) {
+            backupFile.delete()
         }
-        if (partFile.renameTo(destinationFile)) {
-            return
-        }
-        FileInputStream(partFile).use { input ->
-            FileOutputStream(destinationFile, false).use { output ->
-                input.copyTo(output, IO_BUFFER_BYTES)
-                output.fd.sync()
+        var movedExistingToBackup = false
+        if (destinationFile.exists()) {
+            movedExistingToBackup = destinationFile.renameTo(backupFile)
+            if (!movedExistingToBackup) {
+                throw IOException("Unable to stage existing model file for atomic replacement.")
             }
         }
-        partFile.delete()
+        try {
+            if (partFile.renameTo(destinationFile)) {
+                if (movedExistingToBackup) backupFile.delete()
+                return
+            }
+            FileInputStream(partFile).use { input ->
+                FileOutputStream(destinationFile, false).use { output ->
+                    input.copyTo(output, IO_BUFFER_BYTES)
+                    output.fd.sync()
+                }
+            }
+            partFile.delete()
+            if (movedExistingToBackup) backupFile.delete()
+        } catch (err: Throwable) {
+            runCatching { destinationFile.delete() }
+            if (movedExistingToBackup && backupFile.exists()) {
+                runCatching { backupFile.renameTo(destinationFile) }
+            }
+            throw err
+        }
     }
 
     companion object {
@@ -409,9 +517,14 @@ class LocalModelDownloader(
         private const val IO_BUFFER_BYTES = 64 * 1024
         private const val PROGRESS_STEP_BYTES = 256L * 1024L
         private const val PROGRESS_STEP_MS = 150L
+        private const val PERIODIC_DISK_CHECK_BYTES = 8L * 1024L * 1024L
         const val DISK_SAFETY_MARGIN_BYTES = 64L * 1024L * 1024L
         private val REDIRECT_STATUS_CODES = setOf(301, 302, 303, 307, 308)
         private val SHA256_REGEX = Regex("^[0-9a-f]{64}$")
+        private val CONTENT_RANGE_REGEX = Regex(
+            "^bytes\\s+(\\d+)-(\\d+)/(\\*|\\d+)$",
+            RegexOption.IGNORE_CASE,
+        )
 
         fun defaultDownloadClient(): OkHttpClient = OkHttpClient.Builder()
             .connectTimeout(25, TimeUnit.SECONDS)

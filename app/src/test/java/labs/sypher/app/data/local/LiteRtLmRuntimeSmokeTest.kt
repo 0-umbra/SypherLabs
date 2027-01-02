@@ -13,6 +13,7 @@ import labs.sypher.app.domain.model.DeviceHardwareProfile
 import labs.sypher.app.domain.model.GatewayChatMessage
 import labs.sypher.app.domain.model.GatewayFailure
 import labs.sypher.app.domain.model.GatewayMessageRole
+import labs.sypher.app.domain.model.LocalEngineLifecycleState
 import labs.sypher.app.domain.model.LocalInstalledModel
 import labs.sypher.app.domain.model.LocalModelSourceType
 import labs.sypher.app.domain.model.LocalModelTrustState
@@ -104,9 +105,17 @@ class LiteRtLmRuntimeSmokeTest {
         val engine = buildSmokeEngine()
 
         try {
+            assertTrue("Expected native LiteRT-LM runtime ready", engine.isNativeRuntimeReady())
+            val meta = engine.inspectContainer(fixture)
+            assertTrue("Expected ModelInfo inspection success, got ${meta.exceptionOrNull()}", meta.isSuccess)
+            val inspected = meta.getOrThrow()
+            assertTrue("Expected positive maxContextTokens in fixture, got $inspected", inspected.maxContextTokens > 0)
+
             val preload = engine.preloadModel(model, LocalRuntimeBackend.CPU)
             assertTrue("Native LiteRT-LM preload failed: ${preload.exceptionOrNull()}", preload.isSuccess)
             assertEquals(model.id, engine.loadedModelId)
+            assertEquals(LocalEngineLifecycleState.READY, engine.engineStatus.value.lifecycleState)
+            assertEquals(LocalRuntimeBackend.CPU, engine.engineStatus.value.activeBackend)
 
             val events = withTimeout(60_000) {
                 engine.streamChat(
@@ -146,6 +155,7 @@ class LiteRtLmRuntimeSmokeTest {
         }
 
         assertNull(engine.loadedModelId)
+        assertEquals(LocalEngineLifecycleState.UNLOADED, engine.engineStatus.value.lifecycleState)
     }
 
     @Test

@@ -42,6 +42,7 @@ import labs.sypher.app.domain.model.BillingMode
 import labs.sypher.app.domain.model.CloudAuthState
 import labs.sypher.app.domain.model.CloudCatalogState
 import labs.sypher.app.domain.model.CuratedLocalModels
+import labs.sypher.app.domain.model.LocalEngineLifecycleState
 import labs.sypher.app.domain.model.LocalRuntimeBackend
 import labs.sypher.app.domain.model.ThemeMode
 import labs.sypher.app.ui.components.NoticeBanner
@@ -71,6 +72,7 @@ fun SettingsScreen(
     onOpenAccountAccess: () -> Unit = {},
     onSelectDefaultBillingMode: (BillingMode) -> Unit = {},
     onSelectLocalRuntimeBackend: (LocalRuntimeBackend) -> Unit = {},
+    onUnloadLocalModel: () -> Unit = {},
 ) {
     val tokens = LocalSypherTokens.current
     val spacing = LocalSypherSpacing.current
@@ -187,6 +189,35 @@ fun SettingsScreen(
                             value = "${uiState.localModelCount} (${CuratedLocalModels.formatByteCount(uiState.localModelsDiskBytes)})",
                             mono = true,
                         )
+                        if (uiState.localCorruptedCount > 0) {
+                            Spacer(modifier = Modifier.height(6.dp))
+                            InfoRow(
+                                label = "Corrupted / Missing",
+                                value = "${uiState.localCorruptedCount} (remove in Connections)",
+                                mono = true,
+                            )
+                        }
+                        Spacer(modifier = Modifier.height(6.dp))
+                        val lifecycleLabel = when (uiState.localEngineStatus.lifecycleState) {
+                            LocalEngineLifecycleState.UNLOADED -> "Unloaded"
+                            LocalEngineLifecycleState.INITIALIZING -> "Initializing..."
+                            LocalEngineLifecycleState.READY ->
+                                "Loaded (${uiState.localEngineStatus.activeBackend?.name ?: "CPU"})"
+                            LocalEngineLifecycleState.FAILED -> "Init Failed"
+                        }
+                        InfoRow(
+                            label = "Engine Lifecycle",
+                            value = lifecycleLabel,
+                            mono = true,
+                        )
+                        if (uiState.localEngineStatus.lifecycleState == LocalEngineLifecycleState.READY) {
+                            Spacer(modifier = Modifier.height(10.dp))
+                            OutlinedMonoButton(
+                                text = "Unload Engine",
+                                onClick = onUnloadLocalModel,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
                         HorizontalDivider(
                             modifier = Modifier.padding(vertical = 10.dp),
                             thickness = 1.dp,
@@ -489,14 +520,22 @@ fun SettingsScreen(
             containerColor = tokens.cardSurface,
             titleContentColor = tokens.primaryText,
             textContentColor = tokens.secondaryText,
-            title = { Text("Sypher Labs v${uiState.appVersionName} · Phase 8") },
+            title = { Text("Sypher Labs v${uiState.appVersionName} · On-Device & Cloud") },
             text = {
-                Text(
-                    "Sypher Labs provides private on-device local AI execution via LiteRT-LM " +
-                        "(.litertlm catalog downloads with SHA-256 verification and custom .litertlm bundle import), " +
-                        "Sypher Cloud managed sessions (Guest and Signed-In cross-device sync), and native BYOK " +
-                        "Claude, Gemini, and OpenAI-compatible gateways with Keystore AES-256 sealing.",
-                )
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "Sypher Labs provides private on-device local AI execution via Google LiteRT-LM " +
+                            "(.litertlm catalog downloads with SHA-256 verification, 32-byte container checks, and custom .litertlm import), " +
+                            "Sypher Cloud managed sessions (Guest and Signed-In cross-device sync), and native BYOK " +
+                            "Claude, Gemini, and OpenAI-compatible gateways with Keystore AES-256 sealing.",
+                    )
+                    Text(
+                        "Curated On-Device Models & Upstream Attributions: Qwen3-0.6B (litert-community/Qwen3-0.6B, base Qwen/Qwen3-0.6B, Apache-2.0) " +
+                            "and Qwen2.5-1.5B-Instruct (litert-community/Qwen2.5-1.5B-Instruct, base Qwen/Qwen2.5-1.5B-Instruct, Apache-2.0), " +
+                            "powered by Google LiteRT-LM (Apache-2.0).",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
             },
             confirmButton = {
                 TextButton(onClick = onDismissReleaseScopeDialog) {

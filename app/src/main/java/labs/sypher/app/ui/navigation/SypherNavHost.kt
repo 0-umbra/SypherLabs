@@ -341,6 +341,7 @@ private fun SypherNavHost(
                         connectionRepository = container.connectionRepository,
                         agentRepository = container.agentRepository,
                         sypherCloudRepository = container.sypherCloudRepository,
+                        localModelRepository = container.localModelRepository,
                     )
                 },
             )
@@ -387,6 +388,7 @@ private fun SypherNavHost(
                         connectionRepository = container.connectionRepository,
                         preferencesRepository = container.preferencesRepository,
                         sypherCloudRepository = container.sypherCloudRepository,
+                        localModelRepository = container.localModelRepository,
                     )
                 },
             )
@@ -417,6 +419,8 @@ private fun SypherNavHost(
                 onDismissAuthNotice = viewModel::dismissAuthNotice,
                 onDismissConversationError = viewModel::dismissConversationError,
                 onRetryCloudCatalog = viewModel::retryCloudCatalog,
+                onWarmupLocalModel = viewModel::warmupLocalModel,
+                onUnloadLocalModel = viewModel::unloadLocalModel,
             )
         }
 
@@ -505,6 +509,8 @@ private fun SypherNavHost(
                         onNavigate(SypherDestination.Chat)
                     }
                 },
+                onWarmupLocalModel = viewModel::warmupLocalModel,
+                onUnloadLocalModel = viewModel::unloadLocalModel,
             )
         }
 
@@ -539,6 +545,7 @@ private fun SypherNavHost(
                 onOpenAccountAccess = { onOpenAccountModal(false) },
                 onSelectDefaultBillingMode = viewModel::setDefaultBillingMode,
                 onSelectLocalRuntimeBackend = viewModel::setLocalRuntimeBackend,
+                onUnloadLocalModel = viewModel::unloadLocalModel,
             )
         }
     }

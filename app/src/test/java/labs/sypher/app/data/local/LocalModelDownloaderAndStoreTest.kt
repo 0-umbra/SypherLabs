@@ -52,8 +52,8 @@ class LocalModelDownloaderAndStoreTest {
 
     private fun createLiteRtLmPayload(size: Int, fillSeed: Int = 1): ByteArray =
         ByteArray(size) { idx -> ((idx * fillSeed + 7) % 251).toByte() }.also { bytes ->
-            val magic = "LITERTLM".toByteArray(Charsets.US_ASCII)
-            System.arraycopy(magic, 0, bytes, 0, magic.size)
+            val prefix = LocalModelIntegrity.buildValidHeaderPrefix(fileSize = size.toLong())
+            System.arraycopy(prefix, 0, bytes, 0, minOf(prefix.size, bytes.size))
         }
 
     private fun sha256(bytes: ByteArray): String =
@@ -382,11 +382,99 @@ class LocalModelDownloaderAndStoreTest {
 
             assertTrue(customFile.delete())
             assertTrue(store.installedModels.first().isEmpty())
+            val corrupted = store.corruptedModels.first()
+            assertEquals(1, corrupted.size)
+            assertEquals("custom-1", corrupted.single().model.id)
+            assertEquals(1, store.getPersistedModels().size)
 
             store.clear()
             assertEquals(LocalRuntimeBackend.AUTO, store.runtimeBackend.first())
+            assertTrue(store.corruptedModels.first().isEmpty())
         } finally {
             dsScope.cancel()
         }
+    }
+
+    @Test
+    fun `LocalModelIntegrity validates 32 byte LiteRT LM container preamble bounds and semver comparison`() {
+        val valid = createLiteRtLmPayload(4096)
+        assertTrue(LocalModelIntegrity.validateLiteRtLmHeader(valid, fileLength = valid.size.toLong()).isSuccess)
+
+        val badVersion = valid.copyOf().apply {
+            this[8] = 2 // major_version = 2
+        }
+        val badVerResult = LocalModelIntegrity.validateLiteRtLmHeader(badVersion, fileLength = badVersion.size.toLong())
+        assertTrue(badVerResult.isFailure)
+        assertTrue(badVerResult.exceptionOrNull()?.message?.contains("major version") == true)
+
+        val badHeaderEnd = LocalModelIntegrity.buildValidHeaderPrefix(
+            fileSize = 4096L,
+            headerEndOffset = 20_000L, // > 16384 max bound
+        ) + ByteArray(4096 - LocalModelIntegrity.LITERTLM_HEADER_PREAMBLE_BYTES)
+        assertTrue(LocalModelIntegrity.validateLiteRtLmHeader(badHeaderEnd, fileLength = 4096L).isFailure)
+
+        val truncatedHeader = LocalModelIntegrity.buildValidHeaderPrefix(
+            fileSize = 4096L,
+            headerEndOffset = 512L,
+        ) + ByteArray(200) // file length < headerEndOffset
+        assertTrue(LocalModelIntegrity.validateLiteRtLmHeader(truncatedHeader, fileLength = truncatedHeader.size.toLong()).isFailure)
+
+        assertTrue(LocalModelIntegrity.compareSemver("0.21.0", "0.19.0") > 0)
+        assertEquals(0, LocalModelIntegrity.compareSemver("v0.21.0", "0.21.0"))
+        assertTrue(LocalModelIntegrity.compareSemver("0.21.0", "0.22.0") < 0)
+    }
+
+    @Test
+    fun `downloader discards corrupted part before resuming and rejects mismatched HTTP 206 Content Range`() = runTest {
+        val validPayload = createLiteRtLmPayload(4096, fillSeed = 11)
+        val expectedHash = sha256(validPayload)
+
+        val modelsDir = File(tempFolder.root, "models_corrupt_part").apply { mkdirs() }
+        val dest = File(modelsDir, "recover.litertlm")
+        // Write bogus HTML .part file -> downloader must delete stale .part and restart from byte 0
+        File(modelsDir, "recover.litertlm.part").writeText("<html>corrupted partial</html>")
+
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Length", validPayload.size.toString())
+                .setBody(Buffer().write(validPayload)),
+        )
+
+        val downloader = LocalModelDownloader(
+            baseClient = OkHttpClient(),
+            allowLoopbackHttpForTesting = true,
+            diskSpaceProvider = { 500L * 1024L * 1024L },
+        )
+        val recoverResult = downloader.download(
+            url = server.url("/recover.litertlm").toString(),
+            destinationFile = dest,
+            expectedSizeBytes = validPayload.size.toLong(),
+            expectedSha256 = expectedHash,
+            onProgress = {},
+        )
+        assertTrue("Expected recovery download success, got $recoverResult", recoverResult is ModelDownloadResult.Success)
+        val req1 = server.takeRequest()
+        assertNull("Corrupted .part should trigger clean GET without Range header", req1.getHeader("Range"))
+
+        // Now test mismatched HTTP 206 Content-Range start offset rejection
+        val modelsDir2 = File(tempFolder.root, "models_bad_range").apply { mkdirs() }
+        val dest2 = File(modelsDir2, "bad_range.litertlm")
+        File(modelsDir2, "bad_range.litertlm.part").writeBytes(validPayload.copyOfRange(0, 1024))
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(206)
+                .setHeader("Content-Range", "bytes 0-${validPayload.size - 1}/${validPayload.size}")
+                .setBody(Buffer().write(validPayload)),
+        )
+        val badRangeResult = downloader.download(
+            url = server.url("/bad-range.litertlm").toString(),
+            destinationFile = dest2,
+            expectedSizeBytes = validPayload.size.toLong(),
+            expectedSha256 = expectedHash,
+            onProgress = {},
+        )
+        assertTrue(badRangeResult is ModelDownloadResult.Failed)
+        assertTrue((badRangeResult as ModelDownloadResult.Failed).message.contains("Content-Range"))
     }
 }
