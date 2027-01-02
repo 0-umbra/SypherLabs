@@ -80,7 +80,7 @@ adb install -r app-debug.apk
 
 > **Target Device:** Motorola Moto E13 (Android 13 Go edition, `arm64-v8a`, 2 GB or 4 GB RAM).
 >
-> **Ground Rules:** Do **not** sign up for any paid service, enter payment details, uninstall existing data on a package conflict, or change Android developer memory overrides.
+> **Ground Rules:** Do **not** create external accounts, enter API keys or credentials, configure billing, send external AI requests, uninstall existing data on a package conflict, or change Android developer memory overrides.
 
 ### Step 1: Download & Unzip on Phone
 1. Open Chrome (or your phone browser) and sign in to GitHub to access `0-umbra/SypherLabs` -> **Actions** -> workflow run **`53287419146`** (`develop` at `f0754604`).
@@ -123,7 +123,9 @@ adb install -r app-debug.apk
 3. Open **Settings -> Workspace** and confirm **`Free-Only Billing Guard`** is **ON** by default.
 4. Go back to **Connections**, scroll to **Free & OAuth Presets**, and tap **`Pollinations OAuth`**:
    - Confirm it opens the connection dialog with an inline error notice (`"Free-Only Billing Guard is active. Pollinations BYOP can spend paid Pollen and is excluded from FREE_ONLY mode."`) and does **not** launch a browser OAuth flow while Free-Only Guard is active. Tap **Cancel**.
-5. *(Optional, only if you already own a free-tier BYOK key such as OpenRouter Free — never buy or open a paid account)*: tap **OpenRouter Free**, paste your key, tap **Save**, run **Test Connection**, and send one prompt in **Chat** to verify streaming works on the same device even when Local AI is disabled.
+5. Still on **Connections** (while local inference remains disabled above), verify **Cloud & BYOK connection UI availability without entering credentials or sending requests**:
+   - Confirm **`Add Endpoint`** (and **`Add Connection`** + **`Quick-Start Templates`**: `Anthropic Claude`, `Google Gemini`, `OpenAI-Compatible`, `Self-Hosted Loopback`, `Custom Base URL` when no saved endpoints exist, or **`Add`** when saved endpoints exist) and **`Free & OAuth Presets`** (`OpenRouter Free`, `Groq Free`, `Gemini Free`) remain enabled and accessible.
+   - Tap **`OpenRouter Free`** (or **`Add Endpoint`**) to verify the **`New Provider Connection`** form opens cleanly with `Billing Policy` defaulting to **`Free Only`**, then tap **`Cancel`** without creating an account, entering any key/credential, configuring billing, or sending any test/chat request.
 
 ### Step 6: Verify Backgrounding, Real Memory Pressure & Data Preservation
 1. Note the `MB free` RAM value in **Connections -> LiteRT-LM Runtime**.
@@ -169,7 +171,7 @@ Copy and fill out the template below once physical Moto E13 testing is performed
 | **Startup** | Cold launch without crash/ANR; Settings -> Application shows `labs.sypher.app`, `0.5.0 (build 5)` | | |
 | **Navigation** | All 5 tabs (`Dashboard`, `Discover`, `Chat`, `Agents`, `Connections`), Settings back arrow, Light/Dark theme readability, no clipped buttons | | |
 | **Hardware Gating** | Connections -> `LiteRT-LM Runtime` readout (`ABI`, RAM total/free, disk); `Unsupported Device` pill; `Import .litertlm`, `Download`, `AUTO`/`CPU`/`GPU` chips disabled; Cloud/BYOK notice visible | | |
-| **Chat** | Chat shows honest unavailable panel (`Local AI Unavailable on This Device` / `Open Connections` / `Sypher Cloud Setup`); Guest chip shows `Gateway Not Configured`; `Free-Only Billing Guard` blocks Pollinations OAuth; optional free BYOK prompt test (if run) | | |
+| **Chat** | Chat shows honest unavailable panel (`Local AI Unavailable on This Device` / `Open Connections` / `Sypher Cloud Setup`); Guest chip shows `Gateway Not Configured`; `Free-Only Billing Guard` blocks Pollinations OAuth; **Connections** still exposes Cloud/BYOK options (`Add Endpoint` / `Quick-Start Templates` / `Free & OAuth Presets`, opening and cancelling `OpenRouter Free` with `Free Only` default without entering credentials or sending requests) | | |
 | **Memory Handling** | Home -> open heavy apps -> return to Sypher Labs updates RAM/storage readout; multi-app switching survives without crash; *(if ADB used)* `send-trim-memory` + `logcat` clean | | |
 | **Data Preservation** | Swipe-close & reopen (or in-place update) preserves theme, settings toggles, agent blueprints, BYOK drafts, and any existing files/models | | |
 
