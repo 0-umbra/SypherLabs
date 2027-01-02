@@ -1247,7 +1247,7 @@ class SypherWorkspaceCoordinatorTest {
             availableRamMb = 800L,
         )
         installedFlow.value = emptyList()
-        localStore.delete("conn-local-p14")
+        localStore.remove("conn-local-p14")
         val deviceBlockedSel = withTimeout(5_000) {
             coord.activeSelection.first {
                 it is ActiveChatSelection.Unavailable && it.reason == ChatUnavailableReason.LOCAL_DEVICE_UNAVAILABLE
