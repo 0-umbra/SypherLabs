@@ -17,6 +17,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
+import labs.sypher.app.data.local.DataStoreLocalModelStore
 import labs.sypher.app.data.local.DefaultLocalModelRepository
 import labs.sypher.app.data.local.InMemoryLocalModelStore
 import labs.sypher.app.data.local.LiteRtLmLocalInferenceEngine
@@ -740,7 +741,12 @@ class LocalInferenceGatewayAndRepositoryTest {
             writeBytes(bytes)
         }
 
-        val store = InMemoryLocalModelStore()
+        val dsScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val ds: DataStore<Preferences> = PreferenceDataStoreFactory.create(
+            scope = dsScope,
+            produceFile = { tempFolder.newFile("phase14_repo_hygiene.preferences_pb") },
+        )
+        val store = DataStoreLocalModelStore(ds, verifyFilesExistOnDisk = true)
         // Pre-seed a broken persisted model record whose file disappeared
         store.upsertInstalledModel(
             LocalInstalledModel(
@@ -768,20 +774,24 @@ class LocalInferenceGatewayAndRepositoryTest {
             repositoryScope = repoScope,
         )
 
-        // Wait briefly for init cleanup coroutine
-        delay(200)
-        assertFalse("Orphaned custom-*.part must be deleted on startup", orphanImportPart.exists())
-        assertFalse("Stale *.bak staging file must be deleted on startup", staleBak.exists())
-        assertFalse("Corrupted catalog .part must be deleted on startup", invalidCatalogPart.exists())
-        assertTrue("Valid catalog .part must be preserved as resumable", validCatalogPart.exists())
-        val restored = repo.transferStates.value[CuratedLocalModels.QWEN3_0_6B_INT4.id]
-        assertEquals(LocalDownloadStatus.CANCELLED, restored?.status)
-        assertTrue(restored?.canResume == true)
+        try {
+            // Wait briefly for init cleanup coroutine
+            delay(200)
+            assertFalse("Orphaned custom-*.part must be deleted on startup", orphanImportPart.exists())
+            assertFalse("Stale *.bak staging file must be deleted on startup", staleBak.exists())
+            assertFalse("Corrupted catalog .part must be deleted on startup", invalidCatalogPart.exists())
+            assertTrue("Valid catalog .part must be preserved as resumable", validCatalogPart.exists())
+            val restored = repo.transferStates.value[CuratedLocalModels.QWEN3_0_6B_INT4.id]
+            assertEquals(LocalDownloadStatus.CANCELLED, restored?.status)
+            assertTrue(restored?.canResume == true)
 
-        // Verify corrupted record is surfaced & deletable even without backing file
-        assertEquals(1, repo.corruptedModels.first().size)
-        repo.deleteInstalledModel("missing-broken-id")
-        assertTrue(repo.corruptedModels.first().isEmpty())
+            // Verify corrupted record is surfaced & deletable even without backing file
+            assertEquals(1, repo.corruptedModels.first().size)
+            repo.deleteInstalledModel("missing-broken-id")
+            assertTrue(repo.corruptedModels.first().isEmpty())
+        } finally {
+            dsScope.cancel()
+        }
 
         // Verify container metadata inspection blocks embedding models and newer minRuntimeVersion
         val validFile = File(tempFolder.root, "embedding_model.litertlm")

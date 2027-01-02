@@ -177,11 +177,24 @@ class LocalModelDownloader(
                         )
                     }
 
-                    val appendMode = res.code == 206 && isExpectedContentRange(
-                        header = res.header("Content-Range"),
-                        expectedStart = currentOffset,
-                        expectedTotalBytes = expectedSizeBytes,
-                    )
+                    val appendMode = if (res.code == 206) {
+                        val contentRange = res.header("Content-Range")
+                        if (!isExpectedContentRange(
+                                header = contentRange,
+                                expectedStart = currentOffset,
+                                expectedTotalBytes = expectedSizeBytes,
+                            )
+                        ) {
+                            partFile.delete()
+                            return@withContext ModelDownloadResult.Failed(
+                                message = "Server returned mismatched HTTP 206 Content-Range (${contentRange ?: "missing"}) for resume offset $currentOffset.",
+                                partialRetained = false,
+                            )
+                        }
+                        true
+                    } else {
+                        false
+                    }
                     if (!appendMode && currentOffset > 0L) {
                         partFile.delete()
                         currentOffset = 0L
