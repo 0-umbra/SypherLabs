@@ -10,6 +10,7 @@ import kotlinx.coroutines.withContext
 import labs.sypher.app.data.network.SsrfGuardedDns
 import labs.sypher.app.domain.gateway.EndpointValidator
 import labs.sypher.app.domain.model.CuratedLocalModels
+import labs.sypher.app.domain.model.LocalInstalledModel
 import okhttp3.Call
 import okhttp3.ConnectionSpec
 import okhttp3.Dns
@@ -73,6 +74,7 @@ class LocalModelDownloader(
         destinationFile: File,
         expectedSizeBytes: Long,
         expectedSha256: String,
+        previousModel: LocalInstalledModel? = null,
         onProgress: (ModelDownloadProgress) -> Unit,
     ): ModelDownloadResult = withContext(ioDispatcher) {
         val parentDir = destinationFile.parentFile
@@ -112,7 +114,13 @@ class LocalModelDownloader(
                 if (actualHash.equals(normalizedExpectedHash, ignoreCase = true) &&
                     formatCheck is LocalModelFormatCheck.ValidLiteRtLm
                 ) {
-                    promotePartFile(partFile, destinationFile)
+                    promotePartFile(
+                        partFile = partFile,
+                        destinationFile = destinationFile,
+                        expectedSizeBytes = expectedSizeBytes,
+                        expectedSha256 = normalizedExpectedHash,
+                        previousModel = previousModel,
+                    )
                     return@withContext ModelDownloadResult.Success(destinationFile, expectedSizeBytes, actualHash)
                 } else {
                     partFile.delete()
@@ -149,7 +157,13 @@ class LocalModelDownloader(
                             if (actualHash.equals(normalizedExpectedHash, ignoreCase = true) &&
                                 formatCheck is LocalModelFormatCheck.ValidLiteRtLm
                             ) {
-                                promotePartFile(partFile, destinationFile)
+                                promotePartFile(
+                                    partFile = partFile,
+                                    destinationFile = destinationFile,
+                                    expectedSizeBytes = expectedSizeBytes,
+                                    expectedSha256 = normalizedExpectedHash,
+                                    previousModel = previousModel,
+                                )
                                 return@withContext ModelDownloadResult.Success(destinationFile, expectedSizeBytes, actualHash)
                             }
                         }
@@ -345,7 +359,13 @@ class LocalModelDownloader(
                     }
 
                     val finalSize = partFile.length()
-                    promotePartFile(partFile, destinationFile)
+                    promotePartFile(
+                        partFile = partFile,
+                        destinationFile = destinationFile,
+                        expectedSizeBytes = expectedSizeBytes,
+                        expectedSha256 = normalizedExpectedHash,
+                        previousModel = previousModel,
+                    )
                     return@withContext ModelDownloadResult.Success(
                         file = destinationFile,
                         sizeBytes = finalSize,
@@ -362,6 +382,8 @@ class LocalModelDownloader(
                 message = io.message ?: "Model download failed due to network or storage error.",
                 partialRetained = partFile.isFile && partFile.length() > 0L,
             )
+        } catch (term: SimulatedProcessTerminationError) {
+            throw term
         } catch (t: Throwable) {
             return@withContext ModelDownloadResult.Failed(
                 message = t.message ?: "Unexpected download error.",
@@ -494,35 +516,175 @@ class LocalModelDownloader(
         return true
     }
 
-    private fun promotePartFile(partFile: File, destinationFile: File) {
-        val backupFile = File(destinationFile.parentFile, "${destinationFile.name}.bak")
+    internal fun promotePartFile(
+        partFile: File,
+        destinationFile: File,
+        expectedSizeBytes: Long = -1L,
+        expectedSha256: String? = null,
+        previousModel: LocalInstalledModel? = null,
+        onStage: (PromotionStage) -> Unit = {},
+    ) {
+        val parentDir = destinationFile.parentFile
+            ?: throw IOException("Invalid model destination directory.")
+        val backupFile = File(parentDir, "${destinationFile.name}.bak")
+        val stagingFile = File(parentDir, "${destinationFile.name}.promoting")
+        val corruptTmp = File(parentDir, "${destinationFile.name}.corrupt-tmp")
+
+        val verifyHash = !expectedSha256.isNullOrBlank()
+        val partCheck = LocalModelRecovery.validateCandidateFile(
+            candidate = partFile,
+            managedDirectory = parentDir,
+            expectedSizeBytes = expectedSizeBytes,
+            expectedSha256 = expectedSha256,
+            verifySha256 = verifyHash,
+        )
+        if (partCheck.isFailure) {
+            throw IOException(
+                "Refused to promote invalid partial model \"${partFile.name}\": ${partCheck.exceptionOrNull()?.message}",
+                partCheck.exceptionOrNull(),
+            )
+        }
+
+        val isPreviousValid: (File) -> Boolean = { candidate ->
+            if (previousModel != null) {
+                LocalModelRecovery.validateCandidateFile(
+                    candidate = candidate,
+                    managedDirectory = parentDir,
+                    expectedModel = previousModel,
+                    verifySha256 = true,
+                ).isSuccess
+            } else {
+                candidate.isFile &&
+                    LocalModelIntegrity.verifyFileFormat(candidate) is LocalModelFormatCheck.ValidLiteRtLm
+            }
+        }
+
+        var hasValidBackup = false
         if (backupFile.exists()) {
-            backupFile.delete()
-        }
-        var movedExistingToBackup = false
-        if (destinationFile.exists()) {
-            movedExistingToBackup = destinationFile.renameTo(backupFile)
-            if (!movedExistingToBackup) {
-                throw IOException("Unable to stage existing model file for atomic replacement.")
+            val backupValid = isPreviousValid(backupFile)
+            if (destinationFile.exists()) {
+                val destValid = isPreviousValid(destinationFile)
+                if (destValid) {
+                    onStage(PromotionStage.BEFORE_BACKUP_RENAME)
+                    if (!destinationFile.renameTo(backupFile)) {
+                        backupFile.delete()
+                        if (!destinationFile.renameTo(backupFile)) {
+                            throw IOException("Unable to stage existing model file for atomic replacement.")
+                        }
+                    }
+                    hasValidBackup = true
+                    onStage(PromotionStage.AFTER_BACKUP_RENAME)
+                } else if (backupValid) {
+                    // Existing destination is corrupt while backup is valid: preserve verified backup.
+                    hasValidBackup = true
+                    if (corruptTmp.exists()) corruptTmp.delete()
+                    if (!destinationFile.renameTo(corruptTmp)) {
+                        destinationFile.delete()
+                    }
+                } else {
+                    // Neither destination nor backup validates: quarantine corrupt destination,
+                    // retain corrupt backup until new destination verifies so diagnostics survive crash.
+                    if (corruptTmp.exists()) corruptTmp.delete()
+                    if (!destinationFile.renameTo(corruptTmp)) {
+                        destinationFile.delete()
+                    }
+                }
+            } else {
+                hasValidBackup = backupValid
             }
-        }
-        try {
-            if (partFile.renameTo(destinationFile)) {
-                if (movedExistingToBackup) backupFile.delete()
-                return
-            }
-            FileInputStream(partFile).use { input ->
-                FileOutputStream(destinationFile, false).use { output ->
-                    input.copyTo(output, IO_BUFFER_BYTES)
-                    output.fd.sync()
+        } else if (destinationFile.exists()) {
+            if (isPreviousValid(destinationFile)) {
+                onStage(PromotionStage.BEFORE_BACKUP_RENAME)
+                if (!destinationFile.renameTo(backupFile)) {
+                    throw IOException("Unable to stage existing model file for atomic replacement.")
+                }
+                hasValidBackup = true
+                onStage(PromotionStage.AFTER_BACKUP_RENAME)
+            } else {
+                if (corruptTmp.exists()) corruptTmp.delete()
+                if (!destinationFile.renameTo(corruptTmp)) {
+                    destinationFile.delete()
                 }
             }
-            partFile.delete()
-            if (movedExistingToBackup) backupFile.delete()
+        }
+
+        try {
+            if (!partFile.renameTo(destinationFile)) {
+                if (stagingFile.exists()) stagingFile.delete()
+                FileInputStream(partFile).use { input ->
+                    FileOutputStream(stagingFile, false).use { output ->
+                        input.copyTo(output, IO_BUFFER_BYTES)
+                        output.fd.sync()
+                    }
+                }
+                if (!stagingFile.renameTo(destinationFile)) {
+                    stagingFile.delete()
+                    throw IOException("Unable to stage promoted model file at \"${destinationFile.name}\".")
+                }
+                runCatching { partFile.delete() }
+            }
+
+            onStage(PromotionStage.AFTER_DESTINATION_PROMOTION)
+
+            val postCheck = LocalModelRecovery.validateCandidateFile(
+                candidate = destinationFile,
+                managedDirectory = parentDir,
+                expectedSizeBytes = expectedSizeBytes,
+                expectedSha256 = expectedSha256,
+                verifySha256 = verifyHash,
+            )
+            if (postCheck.isFailure) {
+                throw IOException(
+                    "Promoted model \"${destinationFile.name}\" failed integrity verification: ${postCheck.exceptionOrNull()?.message}",
+                    postCheck.exceptionOrNull(),
+                )
+            }
+
+            if (backupFile.exists()) {
+                runCatching { backupFile.delete() }
+            }
+            if (corruptTmp.exists()) {
+                runCatching { corruptTmp.delete() }
+            }
         } catch (err: Throwable) {
-            runCatching { destinationFile.delete() }
-            if (movedExistingToBackup && backupFile.exists()) {
-                runCatching { backupFile.renameTo(destinationFile) }
+            if (err is SimulatedProcessTerminationError) throw err
+
+            runCatching { if (stagingFile.exists()) stagingFile.delete() }
+
+            val destinationVerified = destinationFile.isFile &&
+                LocalModelRecovery.validateCandidateFile(
+                    candidate = destinationFile,
+                    managedDirectory = parentDir,
+                    expectedSizeBytes = expectedSizeBytes,
+                    expectedSha256 = expectedSha256,
+                    verifySha256 = verifyHash,
+                ).isSuccess
+
+            if (!destinationVerified) {
+                if (destinationFile.exists()) {
+                    runCatching { destinationFile.delete() }
+                }
+                onStage(PromotionStage.DURING_ROLLBACK_BEFORE_RESTORE)
+                if (hasValidBackup && backupFile.isFile && isPreviousValid(backupFile)) {
+                    val restoreResult = runCatching {
+                        LocalModelRecovery.restoreBackupFileAtomically(
+                            backupFile = backupFile,
+                            destinationFile = destinationFile,
+                            replaceCorruptDestination = false,
+                        )
+                    }
+                    if (restoreResult.isFailure) {
+                        throw IOException(
+                            "Model promotion failed (${err.message}) and backup rollback also failed (${restoreResult.exceptionOrNull()?.message}).",
+                            err,
+                        )
+                    }
+                    runCatching { if (corruptTmp.exists()) corruptTmp.delete() }
+                } else if (!hasValidBackup && !destinationFile.exists() && corruptTmp.exists()) {
+                    runCatching { corruptTmp.renameTo(destinationFile) }
+                }
+            } else {
+                runCatching { if (corruptTmp.exists()) corruptTmp.delete() }
             }
             throw err
         }

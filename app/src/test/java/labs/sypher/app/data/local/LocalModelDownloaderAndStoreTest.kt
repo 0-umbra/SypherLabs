@@ -497,4 +497,81 @@ class LocalModelDownloaderAndStoreTest {
         assertTrue(badRangeResult is ModelDownloadResult.Failed)
         assertTrue((badRangeResult as ModelDownloadResult.Failed).message.contains("Content-Range"))
     }
+
+    @Test
+    fun `promotePartFile preserves valid pre-existing backup rolls back on error and surfaces dual corruption`() {
+        val downloader = LocalModelDownloader()
+
+        // 1a. Pre-existing valid .bak with missing destination must NEVER be deleted when promotion rejects invalid part
+        val dir1 = File(tempFolder.root, "promote_preserve_bak").apply { mkdirs() }
+        val v1Bytes = createLiteRtLmPayload(2048, fillSeed = 5)
+        val v2Bytes = createLiteRtLmPayload(4096, fillSeed = 9)
+        val dest1 = File(dir1, "model.litertlm")
+        val bak1 = File(dir1, "model.litertlm.bak").apply { writeBytes(v1Bytes) }
+        val badPart1 = File(dir1, "model.litertlm.part").apply { writeBytes(v2Bytes) }
+
+        val rejectedBadHash = runCatching {
+            downloader.promotePartFile(
+                partFile = badPart1,
+                destinationFile = dest1,
+                expectedSizeBytes = v2Bytes.size.toLong(),
+                expectedSha256 = "f".repeat(64), // mismatch -> must refuse before touching .bak
+            )
+        }
+        assertTrue(rejectedBadHash.isFailure)
+        assertTrue("Pre-existing valid .bak must survive rejected promotion", bak1.readBytes().contentEquals(v1Bytes))
+        assertFalse(dest1.exists())
+
+        // 1b. Pre-existing valid .bak with missing destination succeeds cleanly once verified part promotes
+        val okPromote = runCatching {
+            downloader.promotePartFile(
+                partFile = badPart1,
+                destinationFile = dest1,
+                expectedSizeBytes = v2Bytes.size.toLong(),
+                expectedSha256 = sha256(v2Bytes),
+            )
+        }
+        assertTrue(okPromote.isSuccess)
+        assertTrue(dest1.readBytes().contentEquals(v2Bytes))
+        assertFalse(bak1.exists())
+
+        // 2. Synchronous in-process rollback restores backup when promotion throws after backup rename
+        val dir2 = File(tempFolder.root, "promote_sync_rollback").apply { mkdirs() }
+        val dest2 = File(dir2, "model.litertlm").apply { writeBytes(v1Bytes) }
+        val bak2 = File(dir2, "model.litertlm.bak")
+        val part2 = File(dir2, "model.litertlm.part").apply { writeBytes(v2Bytes) }
+
+        val failedPromote = runCatching {
+            downloader.promotePartFile(
+                partFile = part2,
+                destinationFile = dest2,
+                expectedSizeBytes = v2Bytes.size.toLong(),
+                expectedSha256 = sha256(v2Bytes),
+            ) { stage ->
+                if (stage == PromotionStage.AFTER_BACKUP_RENAME) {
+                    throw java.io.IOException("Simulated promotion write error")
+                }
+            }
+        }
+        assertTrue(failedPromote.isFailure)
+        assertTrue("Rollback must restore original v1 destination", dest2.readBytes().contentEquals(v1Bytes))
+        assertFalse(bak2.exists())
+
+        // 3. Corrupt destination + corrupt backup -> recoverBackupForDestination fails with diagnostics and never overwrites
+        val dir3 = File(tempFolder.root, "recover_both_corrupt").apply { mkdirs() }
+        val dest3 = File(dir3, "model.litertlm").apply { writeBytes(ByteArray(256) { 0x01 }) }
+        val bak3 = File(dir3, "model.litertlm.bak").apply { writeBytes(ByteArray(256) { 0x02 }) }
+        val outcome = LocalModelRecovery.recoverBackupForDestination(
+            destinationFile = dest3,
+            managedDirectory = dir3,
+            expectedSizeBytes = v1Bytes.size.toLong(),
+            expectedSha256 = sha256(v1Bytes),
+            verifySha256 = true,
+        )
+        assertTrue(outcome is BackupRecoveryOutcome.Failed)
+        val failure = outcome as BackupRecoveryOutcome.Failed
+        assertTrue(failure.summary.contains("corrupted", ignoreCase = true))
+        assertTrue(dest3.readBytes().contentEquals(ByteArray(256) { 0x01 }))
+        assertTrue(bak3.readBytes().contentEquals(ByteArray(256) { 0x02 }))
+    }
 }

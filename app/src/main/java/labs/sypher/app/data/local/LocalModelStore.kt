@@ -9,6 +9,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
@@ -35,6 +36,7 @@ interface LocalModelStore {
     suspend fun removeInstalledModel(modelId: String)
     suspend fun setRuntimeBackend(backend: LocalRuntimeBackend)
     suspend fun clear()
+    fun notifyDiskStateChanged() = Unit
 }
 
 class InMemoryLocalModelStore(
@@ -100,42 +102,50 @@ class DataStoreLocalModelStore(
         explicitNulls = false
     }
 
-    override val installedModels: Flow<List<LocalInstalledModel>> = dataStore.data
-        .catch { error ->
-            if (error is IOException) emit(emptyPreferences()) else throw error
-        }
-        .map { prefs ->
-            readModels(prefs).filter { model ->
-                !verifyFilesExistOnDisk ||
-                    LocalModelIntegrity.verifyInstalledModelOnDisk(
-                        model = model,
-                        verifySha256 = verifySha256OnLoad,
-                    ).isSuccess
-            }
-        }
+    private val diskRevalidationTick = MutableStateFlow(0L)
 
-    override val corruptedModels: Flow<List<CorruptedLocalModel>> = dataStore.data
-        .catch { error ->
+    override fun notifyDiskStateChanged() {
+        diskRevalidationTick.update { it + 1L }
+    }
+
+    override val installedModels: Flow<List<LocalInstalledModel>> = combine(
+        dataStore.data.catch { error ->
             if (error is IOException) emit(emptyPreferences()) else throw error
-        }
-        .map { prefs ->
-            if (!verifyFilesExistOnDisk) return@map emptyList()
-            readModels(prefs).mapNotNull { model ->
-                val check = LocalModelIntegrity.verifyInstalledModelOnDisk(
+        },
+        diskRevalidationTick,
+    ) { prefs, _ ->
+        readModels(prefs).filter { model ->
+            !verifyFilesExistOnDisk ||
+                LocalModelIntegrity.verifyInstalledModelOnDisk(
                     model = model,
                     verifySha256 = verifySha256OnLoad,
+                ).isSuccess
+        }
+    }
+
+    override val corruptedModels: Flow<List<CorruptedLocalModel>> = combine(
+        dataStore.data.catch { error ->
+            if (error is IOException) emit(emptyPreferences()) else throw error
+        },
+        diskRevalidationTick,
+    ) { prefs, _ ->
+        if (!verifyFilesExistOnDisk) return@combine emptyList()
+        readModels(prefs).mapNotNull { model ->
+            val check = LocalModelIntegrity.verifyInstalledModelOnDisk(
+                model = model,
+                verifySha256 = verifySha256OnLoad,
+            )
+            if (check.isFailure) {
+                CorruptedLocalModel(
+                    model = model,
+                    reason = check.exceptionOrNull()?.message
+                        ?: "Model bundle \"${model.displayName}\" failed on-disk integrity checks.",
                 )
-                if (check.isFailure) {
-                    CorruptedLocalModel(
-                        model = model,
-                        reason = check.exceptionOrNull()?.message
-                            ?: "Model bundle \"${model.displayName}\" failed on-disk integrity checks.",
-                    )
-                } else {
-                    null
-                }
+            } else {
+                null
             }
         }
+    }
 
     override val runtimeBackend: Flow<LocalRuntimeBackend> = dataStore.data
         .catch { error ->

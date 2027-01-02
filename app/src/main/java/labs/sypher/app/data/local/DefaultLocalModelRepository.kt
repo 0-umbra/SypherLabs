@@ -15,6 +15,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -62,8 +63,31 @@ class DefaultLocalModelRepository(
     private val appContext = context?.applicationContext
     override val curatedCatalog: List<CuratedLocalModelSpec> = CuratedLocalModels.ALL
 
-    override val installedModels: Flow<List<LocalInstalledModel>> = store.installedModels
-    override val corruptedModels: Flow<List<CorruptedLocalModel>> = store.corruptedModels
+    private val recoveryCorruptedFlow = MutableStateFlow<Map<String, CorruptedLocalModel>>(emptyMap())
+    private val recoveryDiagnosticsListFlow = MutableStateFlow<List<LocalModelRecoveryDiagnostic>>(emptyList())
+    val recoveryDiagnostics: StateFlow<List<LocalModelRecoveryDiagnostic>> = recoveryDiagnosticsListFlow.asStateFlow()
+
+    override val installedModels: Flow<List<LocalInstalledModel>> = combine(
+        store.installedModels,
+        recoveryCorruptedFlow,
+    ) { installed, diagnostics ->
+        if (diagnostics.isEmpty()) installed else installed.filterNot { it.id in diagnostics }
+    }
+
+    override val corruptedModels: Flow<List<CorruptedLocalModel>> = combine(
+        store.corruptedModels,
+        recoveryCorruptedFlow,
+    ) { storeCorrupted, diagnostics ->
+        if (diagnostics.isEmpty()) {
+            storeCorrupted
+        } else {
+            val byId = linkedMapOf<String, CorruptedLocalModel>()
+            storeCorrupted.forEach { byId[it.model.id] = it }
+            diagnostics.forEach { (id, diag) -> byId[id] = diag }
+            byId.values.toList()
+        }
+    }
+
     override val runtimeBackend: Flow<LocalRuntimeBackend> = store.runtimeBackend
     override val engineStatus: StateFlow<LocalEngineStatus> = inferenceEngine.engineStatus
 
@@ -76,10 +100,15 @@ class DefaultLocalModelRepository(
     private val perModelMutexes = mutableMapOf<String, Mutex>()
     private val discardPartialOnCancel = mutableSetOf<String>()
 
-    init {
+    private val startupRecoveryJob: Job = run {
         modelsDir.mkdirs()
-        cleanStaleImportOrBackupFiles()
-        restoreResumableTransferStates()
+        repositoryScope.launch(ioDispatcher) {
+            runStartupRecovery()
+        }
+    }
+
+    suspend fun awaitStartupRecovery() {
+        startupRecoveryJob.join()
     }
 
     override fun hardwareProfile(): DeviceHardwareProfile = inferenceEngine.hardwareProfile()
@@ -88,27 +117,157 @@ class DefaultLocalModelRepository(
         perModelMutexes.getOrPut(modelId) { Mutex() }
     }
 
-    private fun cleanStaleImportOrBackupFiles() {
+    private data class ManagedRecoveryTarget(
+        val modelId: String,
+        val displayName: String,
+        val destinationFile: File,
+        val persistedModel: LocalInstalledModel?,
+        val catalogSpec: CuratedLocalModelSpec?,
+    )
+
+    private suspend fun runStartupRecovery() {
+        val persisted = runCatching { store.getPersistedModels() }.getOrDefault(emptyList())
+        val managedTargets = linkedMapOf<String, ManagedRecoveryTarget>()
+
+        persisted.forEach { model ->
+            val destFile = File(model.filePath)
+            if (LocalModelIntegrity.isSafeManagedFilePath(destFile, modelsDir)) {
+                val spec = if (model.sourceType == LocalModelSourceType.CURATED_DOWNLOAD) {
+                    curatedCatalog.firstOrNull { it.id == model.id }
+                } else {
+                    null
+                }
+                val key = runCatching { destFile.canonicalPath }.getOrDefault(destFile.absolutePath)
+                managedTargets[key] = ManagedRecoveryTarget(
+                    modelId = model.id,
+                    displayName = model.displayName,
+                    destinationFile = destFile,
+                    persistedModel = model,
+                    catalogSpec = spec,
+                )
+            }
+        }
+
+        curatedCatalog.forEach { spec ->
+            val destFile = File(modelsDir, spec.filename)
+            val key = runCatching { destFile.canonicalPath }.getOrDefault(destFile.absolutePath)
+            if (key !in managedTargets) {
+                val matchingPersisted = persisted.firstOrNull { it.id == spec.id }
+                managedTargets[key] = ManagedRecoveryTarget(
+                    modelId = spec.id,
+                    displayName = spec.displayName,
+                    destinationFile = destFile,
+                    persistedModel = matchingPersisted,
+                    catalogSpec = spec,
+                )
+            }
+        }
+
+        val newDiagnosticsMap = linkedMapOf<String, CorruptedLocalModel>()
+        val newDiagnosticsList = mutableListOf<LocalModelRecoveryDiagnostic>()
+
+        managedTargets.values.forEach { target ->
+            val outcome = LocalModelRecovery.recoverBackupForDestination(
+                destinationFile = target.destinationFile,
+                managedDirectory = modelsDir,
+                expectedModel = target.persistedModel,
+                catalogSpec = target.catalogSpec,
+                verifySha256 = true,
+            )
+            when (outcome) {
+                BackupRecoveryOutcome.NoBackupPresent -> Unit
+                BackupRecoveryOutcome.HealthyDestinationDeletedStaleBackup,
+                BackupRecoveryOutcome.RestoredFromMissingDestination,
+                BackupRecoveryOutcome.RestoredOverCorruptDestination -> {
+                    val spec = target.catalogSpec
+                    if (spec != null &&
+                        (target.persistedModel == null ||
+                            !target.persistedModel.sha256.equals(spec.sha256, ignoreCase = true) ||
+                            target.persistedModel.sizeBytes != spec.sizeBytes)
+                    ) {
+                        val candidate = buildCatalogInstalledModel(
+                            spec = spec,
+                            destination = target.destinationFile,
+                            sha256 = spec.sha256,
+                            sizeBytes = target.destinationFile.length(),
+                        )
+                        if (LocalModelIntegrity.verifyInstalledModelOnDisk(
+                                model = candidate,
+                                verifySha256 = true,
+                                managedDirectory = modelsDir,
+                            ).isSuccess
+                        ) {
+                            store.upsertInstalledModel(candidate)
+                        }
+                    }
+                }
+
+                is BackupRecoveryOutcome.Failed -> {
+                    val diagModel = target.persistedModel ?: target.catalogSpec?.let { spec ->
+                        buildCatalogInstalledModel(
+                            spec = spec,
+                            destination = target.destinationFile,
+                            sha256 = spec.sha256,
+                            sizeBytes = spec.sizeBytes,
+                        )
+                    }
+                    if (diagModel != null) {
+                        newDiagnosticsMap[diagModel.id] = CorruptedLocalModel(
+                            model = diagModel,
+                            reason = outcome.summary,
+                        )
+                    }
+                    val backupFile = File(target.destinationFile.parentFile, "${target.destinationFile.name}.bak")
+                    newDiagnosticsList += LocalModelRecoveryDiagnostic(
+                        modelId = target.modelId,
+                        modelDisplayName = target.displayName,
+                        destinationPath = target.destinationFile.absolutePath,
+                        backupPath = backupFile.absolutePath,
+                        destinationStatus = outcome.destinationReason,
+                        backupError = outcome.backupReason,
+                        summary = outcome.summary,
+                        detectedAtEpochMs = clock(),
+                    )
+                }
+            }
+        }
+
+        recoveryCorruptedFlow.value = newDiagnosticsMap
+        recoveryDiagnosticsListFlow.value = newDiagnosticsList
+        cleanStaleImportTempFiles(persisted)
+        restoreResumableTransferStates(newDiagnosticsMap)
+        store.notifyDiskStateChanged()
+    }
+
+    private fun cleanStaleImportTempFiles(persisted: List<LocalInstalledModel>) {
+        val activePersistedNames = persisted.map { File(it.filePath).name }.toSet()
         runCatching {
             modelsDir.listFiles()?.forEach { child ->
+                if (!child.isFile || !LocalModelIntegrity.isSafeManagedFilePath(child, modelsDir)) {
+                    return@forEach
+                }
                 val name = child.name
-                if (child.isFile && (
-                        (name.startsWith("custom-") && name.endsWith(".part")) ||
-                            name.endsWith(".bak")
-                        )
-                ) {
-                    child.delete()
+                val lower = name.lowercase(Locale.ROOT)
+                if (name.startsWith("custom-") && lower.endsWith(".litertlm.part")) {
+                    val finalizedName = name.removeSuffix(".part")
+                    if (finalizedName !in activePersistedNames) {
+                        child.delete()
+                    }
                 }
             }
         }
     }
 
-    private fun restoreResumableTransferStates() {
+    private fun restoreResumableTransferStates(diagnostics: Map<String, CorruptedLocalModel>) {
         val paused = mutableMapOf<String, LocalModelTransferState>()
-        CuratedLocalModels.ALL.forEach { spec ->
+        curatedCatalog.forEach { spec ->
             val finalFile = File(modelsDir, spec.filename)
             val partFile = File(modelsDir, "${spec.filename}.part")
-            if (finalFile.isFile) {
+            val finalHealthy = finalFile.isFile &&
+                spec.id !in diagnostics &&
+                finalFile.length() == spec.sizeBytes &&
+                LocalModelIntegrity.hasValidLiteRtLmHeader(finalFile)
+            if (finalHealthy) {
                 if (partFile.isFile) partFile.delete()
                 return@forEach
             }
@@ -137,7 +296,9 @@ class DefaultLocalModelRepository(
             }
         }
         if (paused.isNotEmpty()) {
-            transfersFlow.value = paused
+            transfersFlow.update { current ->
+                paused + current
+            }
         }
     }
 
@@ -190,6 +351,7 @@ class DefaultLocalModelRepository(
     }
 
     private suspend fun runDownloadJob(spec: CuratedLocalModelSpec) {
+        startupRecoveryJob.join()
         mutexFor(spec.id).withLock {
             modelsDir.mkdirs()
             val destination = File(modelsDir, spec.filename)
@@ -209,6 +371,8 @@ class DefaultLocalModelRepository(
                         sizeBytes = destination.length(),
                     )
                     store.upsertInstalledModel(existingRecord)
+                    recoveryCorruptedFlow.update { it - spec.id }
+                    recoveryDiagnosticsListFlow.update { list -> list.filterNot { it.modelId == spec.id } }
                     transfersFlow.update { current ->
                         current + (
                             spec.id to LocalModelTransferState(
@@ -222,7 +386,8 @@ class DefaultLocalModelRepository(
                     }
                     return@withLock
                 }
-                destination.delete()
+                // Do not delete corrupt destination eagerly here; promotePartFile keeps any valid
+                // .bak intact during download and atomically replaces destination only after SHA-256 succeeds.
             }
 
             transfersFlow.update { current ->
@@ -238,12 +403,18 @@ class DefaultLocalModelRepository(
                     )
             }
 
+            val persistedPrevious = runCatching { store.getPersistedModels() }
+                .getOrDefault(emptyList())
+                .firstOrNull { it.id == spec.id }
+                ?: buildCatalogInstalledModel(spec, destination, spec.sha256, spec.sizeBytes)
+
             when (
                 val result = downloader.download(
                     url = spec.downloadUrl,
                     destinationFile = destination,
                     expectedSizeBytes = spec.sizeBytes,
                     expectedSha256 = spec.sha256,
+                    previousModel = persistedPrevious,
                     onProgress = { progress ->
                         transfersFlow.update { current ->
                             current + (
@@ -270,7 +441,10 @@ class DefaultLocalModelRepository(
                         sha256 = result.sha256,
                         sizeBytes = result.sizeBytes,
                     )
+                    recoveryCorruptedFlow.update { it - spec.id }
+                    recoveryDiagnosticsListFlow.update { list -> list.filterNot { it.modelId == spec.id } }
                     store.upsertInstalledModel(installed)
+                    store.notifyDiskStateChanged()
                     transfersFlow.update { current ->
                         current + (
                             spec.id to LocalModelTransferState(
@@ -437,6 +611,7 @@ class DefaultLocalModelRepository(
         displayNameOverride: String?,
         promptFormat: LocalPromptFormat?,
     ): Result<LocalInstalledModel> = withContext(ioDispatcher) {
+        startupRecoveryJob.join()
         val context = appContext
             ?: return@withContext Result.failure(IllegalStateException("Android Context is required to import URI files."))
         val resolver = context.contentResolver
@@ -606,11 +781,12 @@ class DefaultLocalModelRepository(
                 }
             }
 
-            if (finalFile.exists()) finalFile.delete()
-            if (!tempFile.renameTo(finalFile)) {
-                tempFile.delete()
-                return@withContext Result.failure(IllegalStateException("Unable to finalize imported model file."))
-            }
+            downloader.promotePartFile(
+                partFile = tempFile,
+                destinationFile = finalFile,
+                expectedSizeBytes = totalBytes,
+                expectedSha256 = sha256Hex,
+            )
 
             val resolvedDisplayName = displayNameOverride?.trim()?.takeIf { it.isNotEmpty() }
                 ?: rawName.removeSuffix(".litertlm").removeSuffix(".LITERTLM")
@@ -657,6 +833,7 @@ class DefaultLocalModelRepository(
 
     override suspend fun deleteInstalledModel(modelId: String) {
         withContext(ioDispatcher) {
+            startupRecoveryJob.join()
             cancelDownloadAndAwait(modelId, discardPartial = true)
             mutexFor(modelId).withLock {
                 if (inferenceEngine.loadedModelId == modelId) {
@@ -665,18 +842,21 @@ class DefaultLocalModelRepository(
                 val persisted = store.getPersistedModels().firstOrNull { it.id == modelId }
                 if (persisted != null) {
                     val file = File(persisted.filePath)
-                    if (LocalModelIntegrity.isSafeManagedFilePath(file, modelsDir) ||
-                        file.parentFile == null ||
-                        file.exists()
-                    ) {
+                    if (LocalModelIntegrity.isSafeManagedFilePath(file, modelsDir)) {
                         runCatching { file.delete() }
+                        runCatching { File("${file.absolutePath}.part").delete() }
+                        runCatching { File("${file.absolutePath}.bak").delete() }
+                        LocalModelRecovery.cleanTransientStagingFiles(file, modelsDir)
                     }
-                    runCatching { File("${file.absolutePath}.part").delete() }
                 }
                 CuratedLocalModels.findById(modelId)?.let { spec ->
-                    runCatching { File(modelsDir, spec.filename).delete() }
-                    runCatching { File(modelsDir, "${spec.filename}.part").delete() }
-                    runCatching { File(modelsDir, "${spec.filename}.bak").delete() }
+                    val specFile = File(modelsDir, spec.filename)
+                    if (LocalModelIntegrity.isSafeManagedFilePath(specFile, modelsDir)) {
+                        runCatching { specFile.delete() }
+                        runCatching { File(modelsDir, "${spec.filename}.part").delete() }
+                        runCatching { File(modelsDir, "${spec.filename}.bak").delete() }
+                        LocalModelRecovery.cleanTransientStagingFiles(specFile, modelsDir)
+                    }
                 }
                 runCatching {
                     File(
@@ -684,7 +864,10 @@ class DefaultLocalModelRepository(
                         ".litertlm_cache_${modelId.replace(Regex("[^a-zA-Z0-9_-]"), "_")}",
                     ).deleteRecursively()
                 }
+                recoveryCorruptedFlow.update { it - modelId }
+                recoveryDiagnosticsListFlow.update { list -> list.filterNot { it.modelId == modelId } }
                 store.removeInstalledModel(modelId)
+                store.notifyDiskStateChanged()
                 transfersFlow.update { it - modelId }
             }
         }
@@ -695,7 +878,8 @@ class DefaultLocalModelRepository(
     }
 
     override suspend fun warmupModel(modelId: String?): Result<Unit> = withContext(ioDispatcher) {
-        val installed = store.installedModels.first()
+        startupRecoveryJob.join()
+        val installed = installedModels.first()
         val target = if (modelId != null) {
             installed.firstOrNull { it.id == modelId }
         } else {
@@ -713,6 +897,7 @@ class DefaultLocalModelRepository(
 
     override suspend fun clearAll() {
         withContext(ioDispatcher) {
+            startupRecoveryJob.join()
             val activeIds = synchronized(stateLock) {
                 activeDownloadJobs.keys.toList()
             }
@@ -720,7 +905,10 @@ class DefaultLocalModelRepository(
                 cancelDownloadAndAwait(id, discardPartial = true)
             }
             inferenceEngine.unloadModel()
+            recoveryCorruptedFlow.value = emptyMap()
+            recoveryDiagnosticsListFlow.value = emptyList()
             store.clear()
+            store.notifyDiskStateChanged()
             transfersFlow.value = emptyMap()
             runCatching {
                 modelsDir.listFiles()?.forEach { child ->
