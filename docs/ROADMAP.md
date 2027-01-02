@@ -82,8 +82,14 @@ Sypher Labs is built incrementally around real, verified capabilities rather tha
 
 ---
 
-## Phase 15 — Final Android Device Acceptance & Product Readiness *(Pre-Device Preparation & Readiness Fixes Complete; Physical Moto E13 Test Pending)*
+## Phase 15 — Final Android Device Acceptance & Product Readiness *(Ready for Device; Code/CI Complete)*
 
 - [x] **Product Readiness Fixes & Lifecycle Hardening:** Separated `ChatUnavailableReason.LOCAL_CORRUPTED` (`Open Connections` recovery) from `LOCAL_INIT_FAILED` (`Retry Local Engine`), forwarded `SypherApplication.onLowMemory()` to `TRIM_MEMORY_COMPLETE`, added `MainActivity.onResume()` -> `refreshHardwareStatus()` foreground RAM/disk re-sampling, and disabled local import/accelerator chips cleanly on unsupported Go/low-RAM devices while keeping Cloud & BYOK available
-- [x] **Moto E13 Acceptance Checklist & Readiness Matrix ([`docs/MOTO_E13_ACCEPTANCE.md`](MOTO_E13_ACCEPTANCE.md)):** Verified post-merge `develop` (`e2aa6295`) CI results and debug APK SHA-256 (`sypher-labs-v0.5.0-debug-apk`), documented signing-identity checks for safe `adb install -r` updates, and recorded strict `PASS`/`BLOCKED` matrix boundaries
-- [ ] **Physical Moto E13 Hardware Verification:** Execute [`docs/MOTO_E13_ACCEPTANCE.md`](MOTO_E13_ACCEPTANCE.md) on physical Moto E13 hardware (Android 13 Go, `arm64-v8a`) — remains **`BLOCKED`** pending physical device access
+- [x] **Post-Merge `develop` CI (`f0754604`):** Android CI (`53287419146`, `suites=22 tests=208 failures=0`, `files=1 tests=3` emulator) and Backend CI (`53287419098`) passed
+
+---
+
+## Phase 16 — Physical Android Device Acceptance Support *(Phone-Only & ADB Support Ready; Physical Device Test Blocked)*
+
+- [x] **Updated Device Acceptance Guide & Phone-Only Procedure ([`docs/MOTO_E13_ACCEPTANCE.md`](MOTO_E13_ACCEPTANCE.md)):** Updated verified APK SHA-256 and CI baseline to `develop @ f0754604`, added a PC-free / ADB-free Moto E13 manual test procedure, documented on-phone SHA-256 and Package Installer signing-conflict safety rules, separated phone-only vs. ADB-only checks, and added a structured acceptance results template
+- [ ] **Physical Moto E13 Hardware Verification:** Execute [`docs/MOTO_E13_ACCEPTANCE.md`](MOTO_E13_ACCEPTANCE.md) on physical Moto E13 hardware (Android 13 Go, `arm64-v8a`) and fill out the results template — remains **`BLOCKED`** pending real-device results
