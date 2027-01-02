@@ -1003,7 +1003,7 @@ class Phase8LocalInferenceUiAndE2ETest {
         )
         val goLocalRepo = InMemoryLocalModelRepository(
             initialModels = listOf(goInstalled),
-            initialHardware = DeviceHardwareProfile(
+            hardware = DeviceHardwareProfile(
                 supportedAbis = listOf("arm64-v8a"),
                 isAbiSupported = true,
                 totalRamMb = 2048L,
@@ -1070,7 +1070,7 @@ class Phase8LocalInferenceUiAndE2ETest {
         )
         val goLocalRepo = InMemoryLocalModelRepository(
             initialModels = listOf(goInstalled),
-            initialHardware = DeviceHardwareProfile(
+            hardware = DeviceHardwareProfile(
                 supportedAbis = listOf("arm64-v8a"),
                 isAbiSupported = true,
                 totalRamMb = 2048L,
